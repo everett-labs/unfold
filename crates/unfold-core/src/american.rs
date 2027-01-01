@@ -26,6 +26,9 @@ use std::sync::Arc;
 
 use exn::bail;
 
+use crate::american::grid::Lattice;
+use crate::american::tangent::Tangent;
+use crate::american::tangent::trace_fits;
 use crate::carry::CarryCurve;
 use crate::carry::CashDividend;
 use crate::carry::TreeSchedule;
@@ -105,7 +108,7 @@ pub(crate) fn validate_tree_steps(steps: usize) -> Result<()> {
 // European surfaces can carry this setting through a snapshot without
 // ever allocating a tree. Check the triangular layout before calibration.
 pub(crate) fn validate_trace(steps: usize) -> Result<()> {
-    if !tangent::trace_fits(steps) {
+    if !trace_fits(steps) {
         bail!(UnfoldError::invalid_input(format!(
             "american.min_tree_steps is too large for the adjoint trace, got {steps}"
         )));
@@ -203,9 +206,9 @@ impl<'a> TreeMarket<'a> {
         )
     }
 
-    pub(crate) fn tangent_for_expiry(&self, j: usize, min_steps: usize) -> tangent::Tangent {
+    pub(crate) fn tangent_for_expiry(&self, j: usize, min_steps: usize) -> Tangent {
         let tree = self.for_expiry(j, min_steps);
-        tangent::Tangent::from_carry(self.carry, j, self.schedule(j), tree)
+        Tangent::from_carry(self.carry, j, self.schedule(j), tree)
     }
 }
 
@@ -397,7 +400,7 @@ pub(crate) struct ExerciseTree {
     discount: f64,
     // Time accumulated on the target expiry's variance clock at each earlier futures expiry.
     earlier_variance_times: Vec<f64>,
-    lattice: Option<grid::Lattice>,
+    lattice: Option<Lattice>,
 }
 
 /// Exercise today or at any earlier listed maturity, independent of volatility.

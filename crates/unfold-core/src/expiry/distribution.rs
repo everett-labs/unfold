@@ -38,6 +38,8 @@ use crate::expiry::Mixture;
 use crate::expiry::Ratio;
 use crate::expiry::Source;
 use crate::expiry::distribution::integration::Center;
+use crate::expiry::distribution::integration::exponential;
+use crate::expiry::distribution::integration::integrate;
 use crate::expiry::greeks::DualGreeks;
 use crate::expiry::greeks::StickyScale;
 use crate::expiry::greeks::StrikeScale;
@@ -593,13 +595,13 @@ fn bounded_exponential_moment(
 ) -> Result<f64> {
     let decay = lambda * width;
     if decay < 0.5 {
-        let mean = integration::integrate(|u| value(u * width) * (-decay * u).exp())?;
+        let mean = integrate(|u| value(u * width) * (-decay * u).exp())?;
         return Ok(scaled_product(
             &[m, call, lambda, lambda, width, mean],
             &[total],
         ));
     }
-    let mean = integration::exponential(decay, 1., |t| value(t / lambda))?;
+    let mean = exponential(decay, 1., |t| value(t / lambda))?;
     let mass = -(-decay).exp_m1();
     Ok(scaled_product(&[m, call, lambda, mass, mean], &[total]))
 }
@@ -629,8 +631,7 @@ fn log_exponential_moment(log_u: f64, s: f64) -> Result<f64> {
     if inv_u <= f64::EPSILON {
         return Ok((s * inv_u).ln_1p());
     }
-    integration::exponential(f64::INFINITY, 1., |t| (s * (t * inv_u).ln_1p()).exp_m1())
-        .map(f64::ln_1p)
+    exponential(f64::INFINITY, 1., |t| (s * (t * inv_u).ln_1p()).exp_m1()).map(f64::ln_1p)
 }
 
 enum ContractedPoint {

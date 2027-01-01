@@ -42,7 +42,16 @@ use crate::spline_qp::Probe;
 use crate::spline_qp::SplineConfig;
 use crate::spline_qp::SplineSolution;
 use crate::spline_qp::Surface;
+use crate::spline_qp::direct::book::Contrast;
+use crate::spline_qp::direct::book::reliability;
+use crate::spline_qp::direct::book::standalone_smoothing;
 use crate::spline_qp::direct::seed::SpotAnchor;
+use crate::spline_qp::direct::spot::fit as spot_fit;
+use crate::spline_qp::direct::step::DividendPrior;
+use crate::spline_qp::direct::step::Extrapolated;
+use crate::spline_qp::direct::step::FundingPrior;
+use crate::spline_qp::direct::step::Tangents;
+use crate::spline_qp::direct::step::Variables;
 use crate::spline_qp::qp::PredictorPolicy;
 use crate::spline_qp::quotes::Smoothing;
 use crate::spline_qp::quotes::selected_rows;
@@ -99,7 +108,7 @@ struct SpotMode<'a> {
 
 #[derive(Clone, Copy)]
 struct DynamicWeights<'a> {
-    contrast: &'a [Vec<book::Contrast>],
+    contrast: &'a [Vec<Contrast>],
     plateau_expiries: &'a [bool],
 }
 
@@ -156,7 +165,7 @@ pub(super) struct Step<'a> {
     calendar_limit: Option<CalendarLimit>,
     spot: Option<SpotMode<'a>>,
     pub(super) predictor: PredictorPolicy,
-    tangents: Option<&'a step::Tangents>,
+    tangents: Option<&'a Tangents>,
     pub(super) cuts: CutStatus,
     pub(super) current: &'a Surface,
     reliability: &'a [f64],
@@ -169,10 +178,10 @@ pub(super) struct Step<'a> {
     scaled: bool,
     basis: f64,
     basis_active: bool,
-    funding_prior: Option<&'a step::FundingPrior>,
-    dividend_prior: Option<&'a step::DividendPrior>,
+    funding_prior: Option<&'a FundingPrior>,
+    dividend_prior: Option<&'a DividendPrior>,
     fixed_curve_shift: Option<f64>,
-    model: step::Variables<'a>,
+    model: Variables<'a>,
 }
 
 // A nonincreasing curve must satisfy every earlier upper and later lower bound.
@@ -235,7 +244,7 @@ pub(crate) fn fit(
         propagate_bounds(&mut bounds);
     }
     if !chain.spec.is_futures() {
-        let (fit, passes) = spot::fit(chain, raw, cfg, selection, &bounds, anchor, cash_policy)?;
+        let (fit, passes) = spot_fit(chain, raw, cfg, selection, &bounds, anchor, cash_policy)?;
         return Ok(fit.into_direct_fit(listed, passes));
     }
     let groups = chain.calendar.groups();
@@ -663,7 +672,7 @@ impl<'a> FuturesBlock<'a> {
         );
         let standalone_smoothing = (chain.expiries.len() == 1 && cfg.spline.density_smooth > 0.)
             .then(|| {
-                book::standalone_smoothing(
+                standalone_smoothing(
                     chain,
                     &probe.observations[0],
                     &cfg.spline,
@@ -673,7 +682,7 @@ impl<'a> FuturesBlock<'a> {
                 )
             })
             .transpose()?;
-        let reliability = book::reliability(chain, &cfg.spline, &pilot, &selected, &[])?;
+        let reliability = reliability(chain, &cfg.spline, &pilot, &selected, &[])?;
         Ok(Self {
             probe,
             cfg,
@@ -826,8 +835,8 @@ fn pin_unpaired_published_discounts(
 
 struct Trial {
     candidate: Accepted,
-    funding_prior: Option<step::FundingPrior>,
-    dividend_prior: Option<step::DividendPrior>,
+    funding_prior: Option<FundingPrior>,
+    dividend_prior: Option<DividendPrior>,
     active_basis: bool,
     change: f64,
     residual: f64,
@@ -937,7 +946,7 @@ impl Trial {
         }
     }
 
-    fn adopt(&mut self, ext: step::Extrapolated) {
+    fn adopt(&mut self, ext: Extrapolated) {
         self.candidate.surface = ext.surface;
         self.candidate.basis = ext.basis;
         self.candidate.cache = ext.cache;
@@ -1022,7 +1031,7 @@ fn initial_predictor(chain: &PreparedChain<'_>, restart: bool) -> PredictorPolic
 // after a line search or extrapolation. Warm probes share no state.
 struct Iterate {
     fit: Accepted,
-    tangents: step::Tangents,
+    tangents: Tangents,
 }
 
 #[derive(Clone, Copy)]
@@ -1033,8 +1042,8 @@ enum AcceptedStep {
 
 struct Trust {
     accepted: Option<Iterate>,
-    funding_prior: Option<step::FundingPrior>,
-    dividend_prior: Option<step::DividendPrior>,
+    funding_prior: Option<FundingPrior>,
+    dividend_prior: Option<DividendPrior>,
     basis_active: bool,
     damping: f64,
     floor: f64,
@@ -1068,7 +1077,7 @@ impl Trust {
         &'a self,
         initial: &'a Surface,
         basis: f64,
-    ) -> (&'a Surface, f64, Option<&'a step::Tangents>) {
+    ) -> (&'a Surface, f64, Option<&'a Tangents>) {
         match &self.accepted {
             Some(a) => (&a.fit.surface, a.fit.basis, Some(&a.tangents)),
             None => (initial, basis, None),
@@ -1133,7 +1142,7 @@ impl Trust {
             }
             self.basis_active |= trial.active_basis;
             self.accepted = Some(Iterate {
-                tangents: step::Tangents::new(&trial.candidate.surface),
+                tangents: Tangents::new(&trial.candidate.surface),
                 fit: trial.candidate,
             });
         } else {

@@ -16,6 +16,9 @@ use std::collections::hash_map::RandomState;
 use std::env::consts::EXE_SUFFIX;
 use std::fs;
 use std::hash::BuildHasher;
+use std::num::NonZeroUsize;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process;
@@ -112,11 +115,8 @@ fn properties_binary(no_build: bool) -> PathBuf {
                     return None;
                 }
                 #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if meta.permissions().mode() & 0o111 == 0 {
-                        return None;
-                    }
+                if meta.permissions().mode() & 0o111 == 0 {
+                    return None;
                 }
                 Some((meta.modified().ok()?, path))
             })
@@ -141,14 +141,13 @@ fn properties_binary(no_build: bool) -> PathBuf {
 
 impl CommandProp {
     pub(crate) fn run(self) {
-        assert!(
-            self.seeds > 0 && self.cases > 0 && self.workers > 0,
-            "seeds, cases and workers must be positive"
-        );
+        for count in [self.seeds, self.cases, self.workers] {
+            NonZeroUsize::new(count).expect("seeds, cases and workers must be positive");
+        }
         let bin = properties_binary(self.no_build);
         let listing = stdout(Command::new(&bin).arg("--list"));
         let names = test_names(&listing, self.filter.as_deref());
-        assert!(!names.is_empty(), "no matching property tests");
+        names.first().expect("no matching property tests");
         let mut jobs = Vec::new();
         for i in 0..self.seeds {
             let mut seed = self.seed_base.wrapping_add(i as u64);

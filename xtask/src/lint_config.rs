@@ -28,6 +28,8 @@ use syn::Meta;
 use syn::Token;
 use syn::punctuated::Punctuated;
 
+use crate::ROOT;
+
 const CORE_LIB: &str = "crates/unfold-core/src/lib.rs";
 
 #[derive(Clone, Copy)]
@@ -69,7 +71,7 @@ fn rust_delta(binding: &str) -> TableDelta {
 }
 
 pub fn check() -> io::Result<()> {
-    let root = Path::new(super::ROOT);
+    let root = Path::new(ROOT);
     let mut errors = Vec::new();
     collect_errors(root, &mut errors)?;
     if !errors.is_empty() {

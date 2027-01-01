@@ -1,0 +1,205 @@
+// Copyright 2027 Everett Labs Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Shared token-stream scanner for macro bodies and verbatim AST fragments.
+
+use proc_macro2::Delimiter;
+use proc_macro2::Spacing;
+use proc_macro2::Span;
+use proc_macro2::TokenStream;
+use proc_macro2::TokenTree;
+use syn::ItemUse;
+
+pub(super) struct ScannedSegment {
+    pub name: String,
+    pub span: Span,
+}
+
+pub(super) struct ScannedPath {
+    pub in_visibility: bool,
+    pub leading_colon: bool,
+    pub preceded_by_dollar: bool,
+    pub segments: Vec<ScannedSegment>,
+}
+
+pub(super) enum ScannedItem<'a> {
+    Use(&'a ItemUse),
+    Path(&'a ScannedPath),
+}
+
+pub(super) fn normalize_ident(raw: &str) -> &str {
+    raw.strip_prefix("r#").unwrap_or(raw)
+}
+
+/// Scans a macro or verbatim token stream for `use` items and `::`-qualified paths,
+/// recursing into every delimited group.
+pub(super) fn scan_tokens(tokens: &TokenStream, on_item: &mut impl FnMut(ScannedItem<'_>)) {
+    scan_group(tokens, false, on_item);
+}
+
+fn scan_group(
+    tokens: &TokenStream,
+    in_visibility: bool,
+    on_item: &mut impl FnMut(ScannedItem<'_>),
+) {
+    let trees: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    let mut i = 0;
+    while i < trees.len() {
+        let previous = trees[..i].last();
+        if let TokenTree::Group(group) = &trees[i] {
+            // Restricted visibility on non-use items, e.g. pub(in crate::parent) fn.
+            let nested = group.stream();
+            let visibility = group.delimiter() == Delimiter::Parenthesis
+                && matches!(previous, Some(TokenTree::Ident(ident)) if ident == "pub")
+                && matches!(nested.clone().into_iter().next(), Some(TokenTree::Ident(ident)) if ident == "in");
+            scan_group(&nested, visibility, on_item);
+            i += 1;
+            continue;
+        }
+
+        if is_preceded_by_single_dot(&trees, i) {
+            i += 1;
+            continue;
+        }
+
+        let preceded_by_dollar = matches!(
+            previous,
+            Some(TokenTree::Punct(p)) if p.as_char() == '$'
+        );
+
+        if let Some(parsed) = (!preceded_by_dollar)
+            .then(|| try_parse_use_item(&trees, i))
+            .flatten()
+        {
+            if let Some(vis_tokens) = parsed.vis_group_tokens {
+                scan_group(&vis_tokens, true, on_item);
+            }
+            on_item(ScannedItem::Use(&parsed.item));
+            i = parsed.next_idx;
+            continue;
+        }
+
+        let leading_colon = is_double_colon(&trees, i);
+        let start = if leading_colon { i + 2 } else { i };
+
+        if let Some(TokenTree::Ident(first)) = trees.get(start) {
+            let mut segments = vec![ScannedSegment {
+                name: normalize_ident(&first.to_string()).to_owned(),
+                span: first.span(),
+            }];
+            let mut cursor = start + 1;
+            while is_double_colon(&trees, cursor) {
+                if let Some(TokenTree::Ident(next)) = trees.get(cursor + 2) {
+                    segments.push(ScannedSegment {
+                        name: normalize_ident(&next.to_string()).to_owned(),
+                        span: next.span(),
+                    });
+                    cursor += 3;
+                } else {
+                    break;
+                }
+            }
+            let has_trailing_colon = is_double_colon(&trees, cursor);
+            if segments.len() >= 2 || has_trailing_colon {
+                let path = ScannedPath {
+                    in_visibility,
+                    leading_colon,
+                    preceded_by_dollar,
+                    segments,
+                };
+                on_item(ScannedItem::Path(&path));
+            }
+            i = cursor;
+            continue;
+        }
+
+        i += 1;
+    }
+}
+
+struct ParsedUseItem {
+    item: ItemUse,
+    vis_group_tokens: Option<TokenStream>,
+    next_idx: usize,
+}
+
+fn try_parse_use_item(trees: &[TokenTree], start: usize) -> Option<ParsedUseItem> {
+    let (use_idx, vis_group_tokens) = match trees.get(start) {
+        Some(TokenTree::Ident(ident)) if ident == "use" => (start, None),
+        Some(TokenTree::Ident(ident)) if ident == "pub" => match trees.get(start + 1) {
+            Some(TokenTree::Ident(next)) if next == "use" => (start + 1, None),
+            Some(TokenTree::Group(group))
+                if group.delimiter() == Delimiter::Parenthesis
+                    && matches!(
+                        trees.get(start + 2),
+                        Some(TokenTree::Ident(next)) if next == "use"
+                    ) =>
+            {
+                (start + 2, Some(group.stream()))
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+
+    // Skip precise-capturing `use<...>` and other non-`ItemUse` forms quickly.
+    match trees.get(use_idx + 1) {
+        Some(TokenTree::Ident(_)) => {}
+        Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Brace => {}
+        Some(TokenTree::Punct(p)) if matches!(p.as_char(), ':' | '*') => {}
+        _ => return None,
+    }
+
+    let semi_idx = trees
+        .iter()
+        .enumerate()
+        .skip(use_idx + 1)
+        .find_map(|(idx, tree)| {
+            matches!(tree, TokenTree::Punct(p) if p.as_char() == ';').then_some(idx)
+        })?;
+
+    let stream: TokenStream = trees[start..=semi_idx].iter().cloned().collect();
+    let item = syn::parse2::<ItemUse>(stream).ok()?;
+    Some(ParsedUseItem {
+        item,
+        vis_group_tokens,
+        next_idx: semi_idx + 1,
+    })
+}
+
+fn is_preceded_by_single_dot(trees: &[TokenTree], idx: usize) -> bool {
+    let Some(prev_idx) = idx.checked_sub(1) else {
+        return false;
+    };
+    let is_dot = matches!(
+        trees.get(prev_idx),
+        Some(TokenTree::Punct(p)) if p.as_char() == '.'
+    );
+    if !is_dot {
+        return false;
+    }
+    let is_range_dot = matches!(
+        prev_idx.checked_sub(1).and_then(|pp| trees.get(pp)),
+        Some(TokenTree::Punct(p)) if p.as_char() == '.' && p.spacing() == Spacing::Joint
+    );
+    !is_range_dot
+}
+
+fn is_double_colon(trees: &[TokenTree], idx: usize) -> bool {
+    matches!(
+        (trees.get(idx), trees.get(idx + 1)),
+        (Some(TokenTree::Punct(a)), Some(TokenTree::Punct(b)))
+            if a.as_char() == ':' && a.spacing() == Spacing::Joint && b.as_char() == ':'
+    )
+}

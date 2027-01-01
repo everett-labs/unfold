@@ -42,14 +42,16 @@ use syn::TraitItem;
 use syn::Type;
 use syn::TypeParamBound;
 use syn::Variant;
+use syn::VisRestricted;
 use syn::punctuated::Punctuated;
 use syn::visit;
 use syn::visit::Visit;
 
-use super::Diagnostics;
-use super::FileContext;
-use super::Rule;
-use super::SourceScope;
+use crate::lint::Diagnostics;
+use crate::lint::FileContext;
+use crate::lint::Rule;
+use crate::lint::SourceScope;
+use crate::lint::tokens::normalize_ident;
 
 pub(super) struct WalkInput<'a> {
     pub scope: SourceScope,
@@ -64,6 +66,7 @@ pub(super) fn walk_file(file: &File, input: WalkInput<'_>, diagnostics: &mut Dia
     AstWalker {
         scope: input.scope,
         in_block: false,
+        in_visibility: false,
         has_test_rules: input
             .rules
             .iter()
@@ -81,6 +84,7 @@ pub(super) fn walk_file(file: &File, input: WalkInput<'_>, diagnostics: &mut Dia
 struct AstWalker<'a, 'b> {
     scope: SourceScope,
     in_block: bool,
+    in_visibility: bool,
     has_test_rules: bool,
     module_path: Vec<String>,
     crate_modules: &'a BTreeSet<Vec<String>>,
@@ -91,6 +95,26 @@ struct AstWalker<'a, 'b> {
 }
 
 impl AstWalker<'_, '_> {
+    fn dispatch(
+        &mut self,
+        mut check: impl FnMut(&dyn Rule, &FileContext<'_>, &mut Diagnostics<'_>),
+    ) {
+        let ctx = FileContext {
+            scope: self.scope,
+            in_block: self.in_block,
+            in_visibility: self.in_visibility,
+            module_path: &self.module_path,
+            crate_modules: self.crate_modules,
+            root_reexports: self.root_reexports,
+            source: self.source,
+        };
+        for rule in self.rules {
+            if rule.applies_to(ctx.scope) {
+                check(*rule, &ctx, self.diagnostics);
+            }
+        }
+    }
+
     fn in_cfg_scope(&mut self, attrs: &[Attribute], visit_node: impl FnOnce(&mut Self)) {
         if self.scope == SourceScope::Production && is_test_only(attrs) {
             if !self.has_test_rules {
@@ -105,28 +129,11 @@ impl AstWalker<'_, '_> {
     }
 
     fn check_items(&mut self, items: &[Item]) {
-        let ctx = FileContext {
-            scope: self.scope,
-            in_block: self.in_block,
-            module_path: &self.module_path,
-            crate_modules: self.crate_modules,
-            root_reexports: self.root_reexports,
-            source: self.source,
-        };
-        for rule in self.rules {
-            if rule.applies_to(ctx.scope) {
-                rule.check_items(items, &ctx, self.diagnostics);
-            }
-        }
+        self.dispatch(|rule, ctx, diagnostics| rule.check_items(items, ctx, diagnostics));
     }
 
     fn check_verbatim_tokens(&mut self, tokens: &proc_macro2::TokenStream) {
-        let scope = self.scope;
-        for rule in self.rules {
-            if rule.applies_to(scope) {
-                rule.check_verbatim(tokens, self.diagnostics);
-            }
-        }
+        self.dispatch(|rule, ctx, diagnostics| rule.check_verbatim(tokens, ctx, diagnostics));
     }
 }
 
@@ -221,7 +228,8 @@ impl<'ast> Visit<'ast> for AstWalker<'_, '_> {
     fn visit_item_mod(&mut self, item: &'ast ItemMod) {
         let prev_in_block = self.in_block;
         self.in_block = false;
-        self.module_path.push(item.ident.to_string());
+        self.module_path
+            .push(normalize_ident(&item.ident.to_string()).to_owned());
         if let Some((_, items)) = &item.content {
             self.check_items(items);
         }
@@ -231,36 +239,19 @@ impl<'ast> Visit<'ast> for AstWalker<'_, '_> {
     }
 
     fn visit_item_use(&mut self, item: &'ast ItemUse) {
-        let ctx = FileContext {
-            scope: self.scope,
-            in_block: self.in_block,
-            module_path: &self.module_path,
-            crate_modules: self.crate_modules,
-            root_reexports: self.root_reexports,
-            source: self.source,
-        };
-        for rule in self.rules {
-            if rule.applies_to(ctx.scope) {
-                rule.check_use(item, &ctx, self.diagnostics);
-            }
-        }
+        self.dispatch(|rule, ctx, diagnostics| rule.check_use(item, ctx, diagnostics));
         visit::visit_item_use(self, item);
     }
 
+    fn visit_vis_restricted(&mut self, vis: &'ast VisRestricted) {
+        let prev = self.in_visibility;
+        self.in_visibility = true;
+        visit::visit_vis_restricted(self, vis);
+        self.in_visibility = prev;
+    }
+
     fn visit_path(&mut self, path: &'ast Path) {
-        let ctx = FileContext {
-            scope: self.scope,
-            in_block: self.in_block,
-            module_path: &self.module_path,
-            crate_modules: self.crate_modules,
-            root_reexports: self.root_reexports,
-            source: self.source,
-        };
-        for rule in self.rules {
-            if rule.applies_to(ctx.scope) {
-                rule.check_path(path, &ctx, self.diagnostics);
-            }
-        }
+        self.dispatch(|rule, ctx, diagnostics| rule.check_path(path, ctx, diagnostics));
         visit::visit_path(self, path);
     }
 
@@ -315,12 +306,7 @@ impl<'ast> Visit<'ast> for AstWalker<'_, '_> {
     }
 
     fn visit_macro(&mut self, mac: &'ast Macro) {
-        let scope = self.scope;
-        for rule in self.rules {
-            if rule.applies_to(scope) {
-                rule.check_macro(mac, self.diagnostics);
-            }
-        }
+        self.dispatch(|rule, ctx, diagnostics| rule.check_macro(mac, ctx, diagnostics));
         visit::visit_macro(self, mac);
     }
 }

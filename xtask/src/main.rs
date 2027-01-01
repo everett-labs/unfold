@@ -27,6 +27,12 @@ use std::thread;
 use clap::Parser;
 use clap::Subcommand;
 
+use crate::docs::check as check_docs;
+use crate::fuzz::CommandFuzz;
+use crate::lint::check as check_sources;
+use crate::lint_config::check as check_lint_config;
+use crate::prop::CommandProp;
+
 const ROOT: &str = env!("CARGO_WORKSPACE_DIR");
 
 #[derive(Parser)]
@@ -39,7 +45,7 @@ impl Command {
     fn run(self) {
         match self.sub {
             SubCommand::Build(cmd) => cmd.run(),
-            SubCommand::CheckDocs => docs::check(),
+            SubCommand::CheckDocs => check_docs(),
             SubCommand::Fuzz(cmd) => cmd.run(),
             SubCommand::Lint(cmd) => cmd.run(),
             SubCommand::Prop(cmd) => cmd.run(),
@@ -55,11 +61,11 @@ enum SubCommand {
     #[clap(about = "Check README links and registry compatibility.")]
     CheckDocs,
     #[command(subcommand, about = "Run coverage-guided libFuzzer targets.")]
-    Fuzz(fuzz::CommandFuzz),
+    Fuzz(CommandFuzz),
     #[clap(about = "Run format, clippy, TOML, spellcheck, license, README, and rustdoc checks.")]
     Lint(CommandLint),
     #[command(about = "Run randomized property tests across multiple seeds.")]
-    Prop(prop::CommandProp),
+    Prop(CommandProp),
     #[clap(about = "Run workspace tests.")]
     Test(CommandTest),
 }
@@ -111,9 +117,9 @@ struct CommandLint {
 
 impl CommandLint {
     fn run(self) {
-        docs::check();
-        lint::check().expect("failed to read production sources");
-        lint_config::check().expect("failed to read lint configuration");
+        check_docs();
+        check_sources().expect("failed to read production sources");
+        check_lint_config().expect("failed to read lint configuration");
         run_command(make_clippy_cmd(self.fix));
         run_command(make_format_cmd(self.fix));
         run_command(make_taplo_cmd(self.fix));
@@ -132,21 +138,21 @@ fn stdout(cmd: &mut StdCommand) -> String {
         .stderr(Stdio::inherit())
         .output()
         .expect("failed to start command");
-    assert!(result.status.success(), "{cmd:?} failed: {}", result.status);
-    String::from_utf8(result.stdout).expect("expected UTF-8 command output")
+    let failure = format!("{cmd:?} failed: {}", result.status);
+    let output = result
+        .status
+        .success()
+        .then_some(result.stdout)
+        .expect(&failure);
+    String::from_utf8(output).expect("expected UTF-8 command output")
 }
 
 fn find_command(cmd: &str) -> StdCommand {
-    match which::which(cmd) {
-        Ok(exe) => {
-            let mut cmd = StdCommand::new(exe);
-            cmd.current_dir(ROOT);
-            cmd
-        }
-        Err(err) => {
-            panic!("{cmd} not found: {err}");
-        }
-    }
+    let missing = format!("{cmd} not found");
+    let exe = which::which(cmd).expect(&missing);
+    let mut cmd = StdCommand::new(exe);
+    cmd.current_dir(ROOT);
+    cmd
 }
 
 fn ensure_installed(bin: &str, crate_name: &str) {
@@ -160,7 +166,8 @@ fn ensure_installed(bin: &str, crate_name: &str) {
 fn run_command(mut cmd: StdCommand) {
     println!("{cmd:?}");
     let status = cmd.status().expect("failed to execute process");
-    assert!(status.success(), "command failed: {status}");
+    let failure = format!("command failed: {status}");
+    status.success().then_some(()).expect(&failure);
 }
 
 fn make_build_cmd(locked: bool) -> StdCommand {
