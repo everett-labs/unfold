@@ -21,7 +21,7 @@ fn scan_module(
     source: &str,
 ) -> Vec<String> {
     let mut errors = Vec::new();
-    let mut scan = CrateScan::new(Path::new("src"), &mut errors);
+    let mut scan = CrateScan::new("sample", Path::new("src"), &mut errors);
     scan.crate_modules.extend(
         crate_modules
             .iter()
@@ -29,7 +29,7 @@ fn scan_module(
     );
     let path: Vec<String> = module_path.iter().map(|s| (*s).to_owned()).collect();
     scan.collect_source(PathBuf::from("src/lib.rs"), scope, path, source);
-    scan.run();
+    scan.run(RULES);
     errors
 }
 
@@ -677,12 +677,12 @@ mod tests {
 
 fn scan_crate(files: &[(&str, SourceScope, &[&str], &str)]) -> Vec<String> {
     let mut errors = Vec::new();
-    let mut scan = CrateScan::new(Path::new("src"), &mut errors);
+    let mut scan = CrateScan::new("sample", Path::new("src"), &mut errors);
     for (relative, scope, module_path, source) in files {
         let path: Vec<String> = module_path.iter().map(|s| (*s).to_owned()).collect();
         scan.collect_source(PathBuf::from(relative), *scope, path, source);
     }
-    scan.run();
+    scan.run(RULES);
     errors
 }
 

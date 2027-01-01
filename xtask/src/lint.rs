@@ -18,6 +18,7 @@
 //! flagging assertions generated inside `debug_assert*!` or `self_cell!`.
 
 mod imports;
+mod layers;
 mod macros;
 mod tokens;
 mod walk;
@@ -38,29 +39,34 @@ use syn::ItemUse;
 use syn::Macro;
 use syn::UseTree;
 use syn::Visibility;
+use syn::spanned::Spanned;
 
 use crate::ROOT;
 use crate::lint::imports::ImportPaths;
+use crate::lint::layers::LayerBoundaries;
 use crate::lint::macros::ForbiddenMacros;
 use crate::lint::tokens::normalize_ident;
 use crate::lint::walk::WalkInput;
 use crate::lint::walk::is_test_only;
 use crate::lint::walk::walk_file;
 
-const RULES: &[&dyn Rule] = &[&ForbiddenMacros, &ImportPaths];
+const RULES: &[&dyn Rule] = &[&ForbiddenMacros, &ImportPaths, &LayerBoundaries];
 
 pub fn check() -> io::Result<()> {
     let mut errors = Vec::new();
     for parent in ["crates", "bindings"] {
         let dir = Path::new(ROOT).join(parent);
         for entry in fs::read_dir(dir)? {
-            let src = entry?.path().join("src");
+            let entry = entry?;
+            let crate_name = entry.file_name();
+            let crate_name = crate_name.to_string_lossy();
+            let src = entry.path().join("src");
             if src.is_dir() {
-                check_crate(&src, &mut errors)?;
+                check_crate(&crate_name, &src, &mut errors)?;
             }
         }
     }
-    check_crate(&Path::new(ROOT).join("xtask/src"), &mut errors)?;
+    check_crate("xtask", &Path::new(ROOT).join("xtask/src"), &mut errors)?;
     if !errors.is_empty() {
         errors.sort();
         for error in errors {
@@ -79,6 +85,7 @@ pub(super) enum SourceScope {
 }
 
 pub(super) struct FileContext<'a> {
+    pub crate_name: &'a str,
     pub scope: SourceScope,
     pub in_block: bool,
     pub in_visibility: bool,
@@ -97,6 +104,7 @@ struct ParsedSource {
 }
 
 struct CrateScan<'a> {
+    crate_name: &'a str,
     src_root: &'a Path,
     crate_modules: BTreeSet<Vec<String>>,
     root_reexports: BTreeSet<String>,
@@ -105,8 +113,9 @@ struct CrateScan<'a> {
 }
 
 impl<'a> CrateScan<'a> {
-    fn new(src_root: &'a Path, errors: &'a mut Vec<String>) -> Self {
+    fn new(crate_name: &'a str, src_root: &'a Path, errors: &'a mut Vec<String>) -> Self {
         Self {
+            crate_name,
             src_root,
             crate_modules: BTreeSet::new(),
             root_reexports: BTreeSet::new(),
@@ -177,7 +186,7 @@ impl<'a> CrateScan<'a> {
         }
     }
 
-    fn run(mut self) {
+    fn run(mut self, rules: &[&dyn Rule]) {
         self.root_reexports
             .retain(|name| !self.crate_modules.contains(&vec![name.clone()]));
         for entry in self.parsed {
@@ -188,12 +197,13 @@ impl<'a> CrateScan<'a> {
             walk_file(
                 &entry.file,
                 WalkInput {
+                    crate_name: self.crate_name,
                     scope: entry.scope,
                     module_path: entry.module_path,
                     crate_modules: &self.crate_modules,
                     root_reexports: &self.root_reexports,
                     source: &entry.source,
-                    rules: RULES,
+                    rules,
                 },
                 &mut diagnostics,
             );
@@ -201,10 +211,10 @@ impl<'a> CrateScan<'a> {
     }
 }
 
-fn check_crate(src: &Path, errors: &mut Vec<String>) -> io::Result<()> {
-    let mut scan = CrateScan::new(src, errors);
+fn check_crate(crate_name: &str, src: &Path, errors: &mut Vec<String>) -> io::Result<()> {
+    let mut scan = CrateScan::new(crate_name, src, errors);
     scan.collect_dir(src, SourceScope::Production)?;
-    scan.run();
+    scan.run(RULES);
     Ok(())
 }
 
@@ -316,8 +326,60 @@ impl Diagnostics<'_> {
     }
 }
 
+struct UseLeaf {
+    segments: Vec<String>,
+    span: Span,
+    is_glob: bool,
+}
+
+fn flatten_use_tree(tree: &UseTree, prefix: &mut Vec<String>, out: &mut Vec<UseLeaf>) {
+    match tree {
+        UseTree::Path(path) => {
+            prefix.push(path.ident.to_string());
+            flatten_use_tree(&path.tree, prefix, out);
+            prefix.pop();
+        }
+        UseTree::Name(name) => {
+            let mut segments = prefix.clone();
+            if name.ident != "self" || segments.is_empty() {
+                segments.push(name.ident.to_string());
+            }
+            out.push(UseLeaf {
+                segments,
+                span: name.span(),
+                is_glob: false,
+            });
+        }
+        UseTree::Rename(rename) => {
+            let mut segments = prefix.clone();
+            if rename.ident != "self" || segments.is_empty() {
+                segments.push(rename.ident.to_string());
+            }
+            out.push(UseLeaf {
+                segments,
+                span: rename.span(),
+                is_glob: false,
+            });
+        }
+        UseTree::Glob(glob) => {
+            out.push(UseLeaf {
+                segments: prefix.clone(),
+                span: glob.span(),
+                is_glob: true,
+            });
+        }
+        UseTree::Group(group) => {
+            for item in &group.items {
+                flatten_use_tree(item, prefix, out);
+            }
+        }
+    }
+}
+
 trait Rule {
     fn applies_to(&self, scope: SourceScope) -> bool;
+    fn check_file(&self, _file: &File, _ctx: &FileContext<'_>, _diagnostics: &mut Diagnostics<'_>) {
+    }
     fn check_items(
         &self,
         _items: &[Item],

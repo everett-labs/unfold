@@ -35,6 +35,7 @@ pub(super) struct ScannedPath {
 
 pub(super) enum ScannedItem<'a> {
     Use(&'a ItemUse),
+    Ident(&'a ScannedSegment),
     Path(&'a ScannedPath),
 }
 
@@ -42,7 +43,7 @@ pub(super) fn normalize_ident(raw: &str) -> &str {
     raw.strip_prefix("r#").unwrap_or(raw)
 }
 
-/// Scans a macro or verbatim token stream for `use` items and `::`-qualified paths,
+/// Scans a macro or verbatim token stream for `use` items, identifiers and qualified paths,
 /// recursing into every delimited group.
 pub(super) fn scan_tokens(tokens: &TokenStream, on_item: &mut impl FnMut(ScannedItem<'_>)) {
     scan_group(tokens, false, on_item);
@@ -119,6 +120,8 @@ fn scan_group(
                     segments,
                 };
                 on_item(ScannedItem::Path(&path));
+            } else if !preceded_by_dollar {
+                on_item(ScannedItem::Ident(&segments[0]));
             }
             i = cursor;
             continue;
