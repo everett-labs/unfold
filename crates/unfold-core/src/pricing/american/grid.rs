@@ -34,47 +34,47 @@ pub(super) const JUMP_DRIFT_MARGIN: f64 = 1.25;
 pub(super) const FINE: usize = 4 * FRONT;
 
 pub(super) struct Lattice {
-    pub fine_steps: usize,
-    pub escrowed_spot: f64,
-    pub escrow_pv: f64,
-    pub variance_dt: f64,
-    pub min_log_jump: f64,
-    pub steps: Vec<Step>,
-    pub end_time: f64,
-    pub last_dt: f64,
-    pub last_rate: f64,
-    pub last_yield: f64,
-    pub last_knots: Vec<TerminalKnot>,
+    pub(super) fine_steps: usize,
+    pub(super) escrowed_spot: f64,
+    pub(super) escrow_pv: f64,
+    pub(super) variance_dt: f64,
+    pub(super) min_log_jump: f64,
+    pub(super) steps: Vec<Step>,
+    pub(super) end_time: f64,
+    pub(super) last_dt: f64,
+    pub(super) last_rate: f64,
+    pub(super) last_yield: f64,
+    pub(super) last_knots: Vec<TerminalKnot>,
 }
 
 /// An earlier futures expiry inside the analytic final interval.
 pub(super) struct TerminalKnot {
-    pub time: f64,
-    pub discount: f64,
-    pub var_fraction: f64,
+    pub(super) time: f64,
+    pub(super) discount: f64,
+    pub(super) var_fraction: f64,
 }
 
 /// Discount and expected growth over a single calendar interval.
 pub(super) struct Step {
-    pub time: f64,
-    pub dt: f64,
-    pub discount: f64,
-    pub growth: f64,
+    pub(super) time: f64,
+    pub(super) dt: f64,
+    pub(super) discount: f64,
+    pub(super) growth: f64,
     /// Cash still escrowed immediately after this node.
-    pub remaining_pv: f64,
+    pub(super) remaining_pv: f64,
     /// Cash paid at this node, available only before the drop.
-    pub node_dividend: f64,
-    pub events: Vec<ExerciseEvent>,
+    pub(super) node_dividend: f64,
+    pub(super) events: Vec<ExerciseEvent>,
 }
 
 /// Exercise at an off-grid date (ex-dividend or carry knot) between nodes.
 /// Discount and growth run only from the preceding node to the event.
 pub(super) struct ExerciseEvent {
-    pub time: f64,
-    pub discount: f64,
-    pub growth: f64,
-    pub pv_before: f64,
-    pub pv_after: f64,
+    pub(super) time: f64,
+    pub(super) discount: f64,
+    pub(super) growth: f64,
+    pub(super) pv_before: f64,
+    pub(super) pv_after: f64,
 }
 
 impl<'a> DriftModel<'a> {

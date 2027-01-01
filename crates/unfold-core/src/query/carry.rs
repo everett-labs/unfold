@@ -21,7 +21,7 @@ use crate::ir::carry::dividend_ratio;
 use crate::ir::carry::log_discount_between;
 use crate::ir::carry::off_midpoint_log_jump;
 use crate::ir::carry::smooth_log_ratio;
-use crate::ir::chain::DeliveryGroup;
+use crate::ir::chain::delivery::DeliveryGroup;
 use crate::ir::contract::ContractSpec;
 use crate::ir::contract::PremiumStyle;
 use crate::ir::contract::SettlementKind;
@@ -96,7 +96,7 @@ pub(crate) fn interpolate_with(
     interpolate_in_group(carry, maturity, query).map(|(point, _)| point)
 }
 
-pub(crate) fn interpolate_in_group<'a>(
+pub(super) fn interpolate_in_group<'a>(
     carry: &'a Carry,
     maturity: f64,
     query: CarryQuery<'_>,

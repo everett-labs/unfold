@@ -43,14 +43,14 @@ pub(super) enum SpotAnchor {
 }
 
 pub(super) struct Seed {
-    pub anchor: SpotAnchor,
-    pub base: Carry,
-    pub plateau: bool,
-    pub plateau_expiries: Vec<bool>,
-    pub allowed: Vec<bool>,
-    pub endogenous_allowed: Vec<bool>,
-    pub selection_noise: Vec<f64>,
-    pub continuous: bool,
+    pub(super) anchor: SpotAnchor,
+    pub(super) base: Carry,
+    pub(super) plateau: bool,
+    pub(super) plateau_expiries: Vec<bool>,
+    pub(super) allowed: Vec<bool>,
+    pub(super) endogenous_allowed: Vec<bool>,
+    pub(super) selection_noise: Vec<f64>,
+    pub(super) continuous: bool,
 }
 
 impl Seed {

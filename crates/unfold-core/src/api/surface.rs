@@ -14,6 +14,8 @@
 
 use std::fmt;
 
+use exn::Exn;
+
 use crate::api::carry::CarryCurve;
 use crate::api::expiry::Expiry;
 use crate::api::expiry::InterpolatedExpiry;
@@ -35,7 +37,6 @@ use crate::query::expiry::listed_expiry;
 use crate::snapshot::SurfaceSnapshot;
 use crate::snapshot::export;
 use crate::snapshot::restore;
-use crate::support::error::Exn;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 

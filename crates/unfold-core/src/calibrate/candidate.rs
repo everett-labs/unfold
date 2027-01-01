@@ -26,7 +26,7 @@ use crate::pricing::clock::PricingSurface;
 use crate::pricing::clock::TreeClocks;
 
 #[derive(Clone, Debug)]
-pub(crate) struct Candidate {
+pub(super) struct Candidate {
     pub(super) data: FittedSurface,
     clocks: TreeClocks,
     pub(super) min_tree_steps: usize,

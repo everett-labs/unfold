@@ -16,7 +16,7 @@
 //!
 //! Public APIs return [`Result<T>`] (`exn::Result<T, UnfoldError>`), preserving both a flat,
 //! machine-readable [`ErrorKind`] at the crate boundary and the full causal context tree with
-//! source locations in [`Exn<UnfoldError>`].
+//! source locations in [`exn::Exn<UnfoldError>`].
 
 use core::error::Error;
 use core::fmt;
@@ -25,8 +25,6 @@ use std::sync::OnceLock;
 use exn::bail;
 use serde::Deserialize;
 use serde::Serialize;
-
-pub use exn::Exn;
 
 /// A value or an [`UnfoldError`] with its chain of causes.
 pub type Result<T> = exn::Result<T, UnfoldError>;
@@ -69,7 +67,7 @@ impl fmt::Display for ErrorKind {
 /// A fitting, validation or query error with a category and a message.
 ///
 /// Use [`Self::kind`] to decide how to handle an error. Format the enclosing
-/// [`Exn`] with `{:?}` to include causes and source locations.
+/// [`exn::Exn`] with `{:?}` to include causes and source locations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnfoldError {
     kind: ErrorKind,
@@ -155,7 +153,7 @@ impl fmt::Display for UnfoldError {
 
 impl Error for UnfoldError {}
 
-/// Internal helper to attach stage context to an [`Exn<UnfoldError>`] while preserving its
+/// Internal helper to attach stage context to an [`exn::Exn<UnfoldError>`] while preserving its
 /// [`ErrorKind`] and the most specific expiry attribution.
 pub(crate) trait ResultContextExt<T> {
     fn with_context(self, message: impl FnOnce() -> String) -> Result<T>;

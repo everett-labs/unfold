@@ -27,15 +27,15 @@ use crate::support::numerics::smoothstep;
 
 #[derive(Clone, Copy)]
 pub(super) struct WingGuide {
-    pub left: f64,
-    pub right: f64,
-    pub power: f64,
-    pub grade: f64,
-    pub coarse: bool,
+    pub(super) left: f64,
+    pub(super) right: f64,
+    pub(super) power: f64,
+    pub(super) grade: f64,
+    pub(super) coarse: bool,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Basis {
+pub(super) struct Basis {
     axis: Axis,
     calls: Vec<Row>,
     densities: Vec<Row>,
@@ -50,7 +50,7 @@ impl Basis {
         Self::build(qp, knots, power, rate, None, 0.)
     }
 
-    pub(in crate::calibrate) fn probe_like(qp: &mut Qp, curve: &CallSpline) -> Self {
+    pub(super) fn probe_like(qp: &mut Qp, curve: &CallSpline) -> Self {
         let (power, rate) = curve.tails();
         Self::new(qp, curve.breaks().to_vec(), power, rate)
     }
@@ -58,7 +58,7 @@ impl Basis {
     // Express deviations from the pilot in ticks. This removes the large
     // constant premium and keeps quote sensitivities near one even when
     // a tick is a tiny fraction of the forward.
-    pub(crate) fn around(qp: &mut Qp, pilot: &CallSpline, tick: f64, margin: f64) -> Self {
+    pub(super) fn around(qp: &mut Qp, pilot: &CallSpline, tick: f64, margin: f64) -> Self {
         let (power, rate) = pilot.tails();
         Self::build(
             qp,

@@ -34,7 +34,7 @@ pub(crate) use crate::calibrate::american::AmericanFitConfig;
 pub(crate) use crate::calibrate::american::AmericanSeed;
 pub(crate) use crate::calibrate::american::CashPolicy;
 pub(crate) use crate::calibrate::american::fit as fit_american;
-pub(crate) use crate::calibrate::american::supported_term;
+pub(crate) use crate::calibrate::american::seed::supported_term;
 pub(crate) use crate::calibrate::probe::Probe;
 
 #[cfg(test)]

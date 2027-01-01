@@ -27,9 +27,7 @@ use crate::support::numerics::norm_cdf;
 use crate::support::numerics::norm_pdf;
 use crate::support::numerics::scaled_product;
 
-pub(crate) const MIN_VARIANCE: f64 = 1e-16;
-pub(crate) const INVERSION_MARGIN: f64 = 1e-14;
-
+pub(super) const MIN_VARIANCE: f64 = 1e-16;
 pub(crate) fn black_forward_delta(kind: OptionKind, x: f64, s: f64) -> f64 {
     let sign = if kind == OptionKind::Call { 1. } else { -1. };
     black_slopes(sign, x, s).0
@@ -66,7 +64,7 @@ pub(crate) fn normalized_call_from_w(x: f64, w: f64) -> f64 {
 }
 
 /// Undiscounted forward delta and standard deviation sensitivity per unit forward.
-pub(crate) fn black_slopes(sign: f64, x: f64, s: f64) -> (f64, f64) {
+pub(super) fn black_slopes(sign: f64, x: f64, s: f64) -> (f64, f64) {
     let terms = BlackTerms::new(x.ln(), s);
     (sign * norm_cdf(sign * terms.d1), norm_pdf(terms.d1))
 }
@@ -104,7 +102,7 @@ pub(crate) fn black_price(
 
 /// Invert a normalized call to s = σ√T. Allow rounding at intrinsic value.
 /// Return NaN outside the usable price range or too close to the upper bound.
-pub(crate) fn implied_s_from_normalized_call(x: f64, c: NormalizedCall) -> f64 {
+pub(super) fn implied_s_from_normalized_call(x: f64, c: NormalizedCall) -> f64 {
     let c = c.value();
     if !(x.is_finite() && c.is_finite()) || x <= 0.0 {
         return f64::NAN;
@@ -214,12 +212,12 @@ pub struct BlackGreeks {
 /// is the spot for BSM and the forward for both Black-76 conventions.
 #[derive(Clone, Copy)]
 pub(crate) struct GreekScale {
-    pub basis: DeltaBasis,
-    pub multiplier: f64,
-    pub underlying: f64,
-    pub discount: f64,
-    pub rate: f64,
-    pub yield_rate: Option<f64>,
+    pub(crate) basis: DeltaBasis,
+    pub(crate) multiplier: f64,
+    pub(crate) underlying: f64,
+    pub(crate) discount: f64,
+    pub(crate) rate: f64,
+    pub(crate) yield_rate: Option<f64>,
 }
 
 impl GreekScale {
@@ -277,6 +275,8 @@ impl GreekScale {
         }
     }
 }
+
+const INVERSION_MARGIN: f64 = 1e-14;
 
 impl BlackTerms {
     fn next_s(&self, s: f64, price: f64, target: f64) -> Option<f64> {

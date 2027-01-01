@@ -54,24 +54,24 @@ use crate::support::error::Result;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct ExerciseGradient {
-    pub spot: f64,
-    pub forward: f64,
-    pub discount: f64,
+    pub(crate) spot: f64,
+    pub(crate) forward: f64,
+    pub(crate) discount: f64,
     /// Present value of the published payment in this expiry window.
-    pub payment_pv: f64,
-    pub volatility: f64,
+    pub(crate) payment_pv: f64,
+    pub(crate) volatility: f64,
 }
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct TangentPrice {
-    pub price: f64,
+    pub(crate) price: f64,
     /// Derivative of the premium, or of the binding exercise floor.
-    pub gradient: ExerciseGradient,
+    pub(crate) gradient: ExerciseGradient,
     /// Earlier knots in delivery order. Empty columns are identically zero.
-    pub earlier_discounts: Vec<f64>,
-    pub earlier_forwards: Vec<f64>,
-    pub earlier_payments: Vec<f64>,
-    pub floor_active: bool,
+    pub(crate) earlier_discounts: Vec<f64>,
+    pub(crate) earlier_forwards: Vec<f64>,
+    pub(crate) earlier_payments: Vec<f64>,
+    pub(crate) floor_active: bool,
 }
 
 impl ExerciseGradient {

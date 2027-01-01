@@ -40,7 +40,7 @@ pub(super) fn taper_threshold(strike: f64, american: f64, intrinsic: f64) -> f64
 }
 
 pub(crate) struct TreePrices {
-    pub american: f64,
+    pub(crate) american: f64,
     european: f64,
 }
 

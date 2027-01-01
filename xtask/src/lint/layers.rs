@@ -187,6 +187,9 @@ impl Rule for LayerBoundaries {
         if ctx.crate_name != TARGET_CRATE {
             return;
         }
+        if !matches!(item.vis, Visibility::Inherited) {
+            check_export_location(item.vis.span(), ctx, diagnostics);
+        }
         let mut leaves = Vec::new();
         flatten_use_tree(&item.tree, &mut Vec::new(), &mut leaves);
         for leaf in leaves {
@@ -279,6 +282,7 @@ impl Rule for LayerBoundaries {
         scan_tokens(tokens, &mut |item| match item {
             ScannedItem::Impl(item) => self.check_impl(item, ctx, diagnostics),
             ScannedItem::Use(item) => self.check_use(item, ctx, diagnostics),
+            ScannedItem::UnparsedExport(span) => check_export_location(span, ctx, diagnostics),
             ScannedItem::Ident(ident) => {
                 check_ident(&ident.name, ident.span, diagnostics);
             }
@@ -312,7 +316,15 @@ impl Rule for LayerBoundaries {
     }
 }
 
-const TARGET_CRATE: &str = "unfold-core";
+pub(super) const TARGET_CRATE: &str = "unfold-core";
+
+pub(super) fn is_facade(module: &str) -> bool {
+    matches!(policy_for(module).map(|p| p.kind), Some(Facade))
+}
+
+pub(super) fn is_crate_visibility(vis: &Visibility) -> bool {
+    matches!(vis, Visibility::Restricted(v) if v.in_token.is_none() && v.path.is_ident("crate"))
+}
 
 const LAYER_POLICIES: &[LayerPolicy] = &[
     LayerPolicy {
@@ -436,7 +448,7 @@ const LAYER_POLICIES: &[LayerPolicy] = &[
             Module("engine"),
             Module("api"),
         ],
-        kind: Facade,
+        kind: Library(Ordered(&["carry", "expiry", "surface", "engine"])),
         forbidden_external: &["clarabel"],
     },
 ];
@@ -594,8 +606,13 @@ fn check_include(ident: &proc_macro2::Ident, diagnostics: &mut Diagnostics<'_>) 
     }
 }
 
-fn is_crate_visibility(vis: &Visibility) -> bool {
-    matches!(vis, Visibility::Restricted(v) if v.in_token.is_none() && v.path.is_ident("crate"))
+fn check_export_location(span: Span, ctx: &FileContext<'_>, diagnostics: &mut Diagnostics<'_>) {
+    if !ctx.is_crate_root && !matches!(ctx.module_path, [top] if is_facade(top)) {
+        diagnostics.report(
+            span,
+            "re-exports are only allowed in lib.rs and facade entries",
+        );
+    }
 }
 
 fn is_public_use(item: &Item) -> bool {
@@ -721,9 +738,7 @@ fn check_facade_access(
 ) {
     let rel = &path.segments[1..];
     let Some(facade) = rel.first() else { return };
-    if (!ctx.is_crate_root && ctx.module_path.first() == Some(facade))
-        || !matches!(policy_for(facade).map(|p| p.kind), Some(Facade))
-    {
+    if (!ctx.is_crate_root && ctx.module_path.first() == Some(facade)) || !is_facade(facade) {
         return;
     }
 
@@ -1499,6 +1514,7 @@ fn inline_uses() {
             ("pricing", "american"),
             ("support", "error"),
             ("query", "expiry"),
+            ("api", "engine"),
         ] {
             accepts(&[library], &format!("pub(crate) mod {child};"));
             for source in [
@@ -1538,7 +1554,7 @@ fn inline_uses() {
 
     #[test]
     fn facades_reject_implementation_items_even_in_test_scope() {
-        for facade in ["book", "parity", "calibrate", "snapshot", "engine", "api"] {
+        for facade in ["book", "parity", "calibrate", "snapshot", "engine"] {
             for source in [
                 "fn run() {}",
                 "struct Data;",
@@ -1733,10 +1749,12 @@ fn inline_uses() {
 
     #[test]
     fn api_assembles_lower_layers_without_creating_reverse_edges() {
-        accepts(&[], "mod api; pub use crate::api::Surface;");
-        accepts(
-            &["api"],
-            "mod surface; pub use crate::api::surface::Surface;",
+        accepts(&[], "mod api; pub use crate::api::surface::Surface;");
+        accepts(&["api"], "pub(crate) mod surface;");
+        rejects(
+            &["api", "expiry"],
+            "use crate::api::surface::Surface;",
+            "reverse internal dependency",
         );
         accepts(
             &["api", "surface"],
@@ -1744,7 +1762,7 @@ fn inline_uses() {
         );
         rejects(
             &["engine", "fit"],
-            "use crate::api::Surface;",
+            "use crate::api::surface::Surface;",
             "not an allowed dependency",
         );
         rejects(

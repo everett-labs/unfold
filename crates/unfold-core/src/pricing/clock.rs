@@ -19,8 +19,8 @@ use std::iter;
 use std::ops::Deref;
 use std::sync::OnceLock;
 
-use crate::ir::chain::DeliveryGroup;
-use crate::ir::chain::DeliveryGroupId;
+use crate::ir::chain::delivery::DeliveryGroup;
+use crate::ir::chain::delivery::DeliveryGroupId;
 use crate::ir::prices::NormalizedCall;
 use crate::ir::surface::SurfaceRef;
 use crate::pricing::black::implied_s_from_normalized_call;
@@ -31,13 +31,13 @@ use crate::support::numerics::median;
 /// Calendar time and cumulative ATM variance from the valuation date.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TreeClock {
-    pub(crate) times: Vec<f64>,
+    times: Vec<f64>,
     pub(crate) variances: Vec<f64>,
 }
 
 impl TreeClock {
     /// Bound the spot variance rate relative to the median annualized variance.
-    pub(crate) fn bound_spot_rates(&mut self) {
+    fn bound_spot_rates(&mut self) {
         let mut rates: Vec<_> = self.variances[1..]
             .iter()
             .zip(&self.times[1..])
@@ -112,7 +112,7 @@ impl<'a> PricingSurface<'a> {
         self.tree_clock_for(group.id()).times.len() > 2
     }
 
-    pub(crate) fn delivery_tree_times(&self, group: DeliveryGroupId) -> &'a [f64] {
+    pub(super) fn delivery_tree_times(&self, group: DeliveryGroupId) -> &'a [f64] {
         debug_assert!(self.spec().is_american());
         &self.tree_clock_for(group).times
     }
@@ -169,7 +169,7 @@ pub(crate) fn iv_at_ratio(surface: SurfaceRef<'_>, j: usize, x: f64) -> Option<f
 /// Use fitted IV for the exercise tree, falling back to the reference IV
 /// where the spline price has no usable Black inverse.
 #[inline]
-pub(crate) fn exercise_iv(surface: SurfaceRef<'_>, j: usize, strike: f64) -> f64 {
+pub(super) fn exercise_iv(surface: SurfaceRef<'_>, j: usize, strike: f64) -> f64 {
     exercise_iv_status(surface, j, strike).0
 }
 

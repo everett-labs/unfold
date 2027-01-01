@@ -29,8 +29,8 @@ impl RawPrice {
 
 #[derive(Clone, Copy)]
 pub(crate) struct RawSpread {
-    pub bid: RawPrice,
-    pub ask: RawPrice,
+    pub(crate) bid: RawPrice,
+    pub(crate) ask: RawPrice,
 }
 
 impl RawSpread {

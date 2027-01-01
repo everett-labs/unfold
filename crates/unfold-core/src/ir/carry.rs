@@ -16,9 +16,9 @@
 
 use exn::bail;
 
-use crate::ir::chain::DeliveryCalendar;
-use crate::ir::chain::DeliveryGroup;
 use crate::ir::chain::PreparedChain;
+use crate::ir::chain::delivery::DeliveryCalendar;
+use crate::ir::chain::delivery::DeliveryGroup;
 use crate::ir::contract::ContractSpec;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
@@ -208,9 +208,9 @@ impl DividendSchedule {
 /// Exercise-plateau dividend and discount observation extracted from deep-ITM wings.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ExercisePlateau {
-    pub expiry: usize,
-    pub discount: f64,
-    pub dividend_pv: f64,
+    pub(crate) expiry: usize,
+    pub(crate) discount: f64,
+    pub(crate) dividend_pv: f64,
 }
 
 pub(crate) fn rate_floor(allow_negative_rates: bool) -> f64 {
@@ -259,10 +259,10 @@ pub(crate) fn prepaid_cap(t: f64) -> f64 {
 
 /// Fitted linear carry quantities in contract units, before deriving forwards and yields.
 pub(crate) struct LinearCarry {
-    pub prepaid: Vec<f64>,
-    pub spot: f64,
-    pub discounts: Vec<f64>,
-    pub dividend_steps: Vec<f64>,
+    pub(crate) prepaid: Vec<f64>,
+    pub(crate) spot: f64,
+    pub(crate) discounts: Vec<f64>,
+    pub(crate) dividend_steps: Vec<f64>,
 }
 
 pub(crate) enum Publication {
@@ -465,12 +465,12 @@ impl Carry {
 
 /// Forward observations on the delivery calendar, common to linear and inverse curves.
 pub(crate) struct ForwardCurve {
-    pub spec: ContractSpec,
-    pub calendar: DeliveryCalendar,
-    pub expiries: Vec<Option<String>>,
-    pub times: Vec<f64>,
-    pub forwards: Vec<f64>,
-    pub sources: Vec<CarrySource>,
+    pub(crate) spec: ContractSpec,
+    pub(crate) calendar: DeliveryCalendar,
+    pub(crate) expiries: Vec<Option<String>>,
+    pub(crate) times: Vec<f64>,
+    pub(crate) forwards: Vec<f64>,
+    pub(crate) sources: Vec<CarrySource>,
 }
 
 impl ForwardCurve {

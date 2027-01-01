@@ -124,17 +124,17 @@ impl Axis {
 /// Differentiate the actual price polynomials and integrate the raw
 /// density. Using the query CDF here would hide mass and convexity errors.
 pub(crate) struct SplineMeasurement {
-    pub all_finite: bool,
-    pub unbounded_negative_left_tail: bool,
-    pub join_price_error: f64,
-    pub join_slope_error: f64,
-    pub join_density_error: f64,
-    pub min_premium: f64,
-    pub min_slope: f64,
-    pub max_slope: f64,
-    pub min_density: f64,
-    pub mass: f64,
-    pub mean: f64,
+    pub(crate) all_finite: bool,
+    pub(crate) unbounded_negative_left_tail: bool,
+    pub(crate) join_price_error: f64,
+    pub(crate) join_slope_error: f64,
+    pub(crate) join_density_error: f64,
+    pub(crate) min_premium: f64,
+    pub(crate) min_slope: f64,
+    pub(crate) max_slope: f64,
+    pub(crate) min_density: f64,
+    pub(crate) mass: f64,
+    pub(crate) mean: f64,
 }
 
 #[derive(Clone, Debug)]

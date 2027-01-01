@@ -308,7 +308,7 @@ fn run() {
 "#;
     let errors = scan_module(
         SourceScope::Production,
-        &["sample"],
+        &["sample", "nested", "leaf"],
         &[&["black"], &["spline_qp", "direct"], &["sample", "child"]],
         source,
     );
@@ -353,7 +353,11 @@ pub(self) use crate::sample::child;
         3,
         "{errors:?}"
     );
-    assert_eq!(errors.len(), 10, "{errors:?}");
+    assert_eq!(
+        errors.iter().filter(|e| e.contains("noncanonical")).count(),
+        2
+    );
+    assert_eq!(errors.len(), 12, "{errors:?}");
 }
 
 #[test]
@@ -489,8 +493,10 @@ mod helper {}
 "#,
     )
     .unwrap();
-    let mut modules = BTreeSet::new();
-    collect_inline_mods(&file.items, &["sample".to_owned()], &mut modules);
+    let mut errors = Vec::new();
+    let mut scan = CrateScan::new("sample", Path::new("src"), &mut errors);
+    scan.collect_modules(&file.items, &["sample".to_owned()]);
+    let modules = scan.crate_modules;
     assert!(modules.contains(&vec!["sample".to_owned(), "live_mod".to_owned()]));
     assert!(!modules.contains(&vec!["sample".to_owned(), "helper".to_owned()]));
 }
@@ -679,8 +685,12 @@ mod tests {
 }
 
 fn scan_crate(files: &[(&str, SourceScope, &[&str], &str)]) -> Vec<String> {
+    scan_named_crate("sample", files)
+}
+
+fn scan_named_crate(name: &str, files: &[(&str, SourceScope, &[&str], &str)]) -> Vec<String> {
     let mut errors = Vec::new();
-    let mut scan = CrateScan::new("sample", Path::new("src"), &mut errors);
+    let mut scan = CrateScan::new(name, Path::new("src"), &mut errors);
     for (relative, scope, module_path, source) in files {
         let path: Vec<String> = module_path.iter().map(|s| (*s).to_owned()).collect();
         scan.collect_source(PathBuf::from(relative), *scope, path, source);
@@ -917,7 +927,12 @@ macro_rules! items {
     };
 }
 "#;
-    let errors = scan_module(SourceScope::Production, &["sample"], &[], source);
+    let errors = scan_module(
+        SourceScope::Production,
+        &["sample", "inner", "leaf"],
+        &[],
+        source,
+    );
     assert!(errors.is_empty(), "{errors:?}");
 }
 
@@ -932,7 +947,10 @@ fn restricted_visibility_still_checks_relative_paths_and_following_inline_paths(
             items.clone(),
             format!("macro_rules! m {{ () => {{ {items} }} }}"),
         ] {
-            let errors = diagnostics(&source);
+            let mut errors = Vec::new();
+            let mut scan = CrateScan::new("sample", Path::new("src"), &mut errors);
+            scan.collect_source("lib.rs".into(), SourceScope::Production, vec![], &source);
+            scan.run(&[&ImportPaths]);
             assert_eq!(errors.len(), 3, "{source}: {errors:?}");
             assert_eq!(
                 errors.iter().filter(|e| e.contains("relative")).count(),
@@ -1202,4 +1220,183 @@ macro_rules! test_helper {
         "{errors:?}"
     );
     assert_eq!(errors.len(), 4, "{errors:?}");
+}
+
+#[test]
+fn core_rejects_nested_reexports_in_source_and_macro_templates() {
+    for vis in ["pub", "pub(crate)", "pub(super)", "pub(in crate::query)"] {
+        let export = format!("{vis} use crate::query::carry::CarryPoint;");
+        for source in [
+            export.clone(),
+            format!("macro_rules! m {{ () => {{ {export} }} }}"),
+            format!("macro m() {{ {export} }}"),
+            format!("macro_rules! m {{ ($p:path) => {{ {vis} use $p; }} }}"),
+        ] {
+            let errors = scan_named_crate(
+                "unfold-core",
+                &[(
+                    "src/query/expiry/delta.rs",
+                    SourceScope::Production,
+                    &["query", "expiry", "delta"],
+                    &source,
+                )],
+            );
+            assert_eq!(errors.len(), 1, "{source}: {errors:?}");
+            assert!(
+                errors[0].contains("re-exports are only allowed"),
+                "{errors:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn facade_exports_match_the_defining_path_and_visibility() {
+    let errors = scan_named_crate(
+        "unfold-core",
+        &[
+            (
+                "src/lib.rs",
+                SourceScope::Production,
+                &[],
+                r#"
+            mod engine;
+            pub mod config { pub use crate::engine::Settings; }
+            pub use exn::Exn;
+
+            pub use crate::engine::Settings;
+        "#,
+            ),
+            (
+                "src/engine/fit.rs",
+                SourceScope::Production,
+                &["engine", "fit"],
+                r#"
+            mod nested { pub struct Settings; }
+            pub struct Settings;
+            pub(crate) struct ResultData;
+            pub(crate) fn fixture() {}
+            pub(super) fn helper() {}
+            pub fn internal() {}
+            pub(crate) static UNLISTED: u8 = 0;
+
+            #[cfg(test)] pub fn test_only() {}
+        "#,
+            ),
+            (
+                "src/engine.rs",
+                SourceScope::Production,
+                &["engine"],
+                r#"
+            mod fit;
+            pub use crate::engine::fit::Settings;
+
+            pub(crate) use crate::engine::fit::ResultData as Data;
+            pub(crate) use crate::engine::fit::internal;
+            #[cfg(test)] pub(crate) use crate::engine::fit::fixture;
+        "#,
+            ),
+        ],
+    );
+    assert_eq!(errors.len(), 3, "{errors:?}");
+    for name in ["fit::internal", "fit::UNLISTED", "fit::nested::Settings"] {
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains(name) && e.contains("re-export in facade")),
+            "{errors:?}"
+        );
+    }
+}
+
+#[test]
+fn named_and_tuple_fields_cannot_outscope_their_struct() {
+    let errors = scan_module(
+        SourceScope::Production,
+        &["a", "b", "c", "d"],
+        &[],
+        r#"
+        pub struct Public(pub u8);
+        pub(crate) struct Internal { pub wide: u8, pub(crate) equal: u8, pub(super) local: u8 }
+        pub(super) struct Parent(pub u8, pub(crate) u8, pub(super) u8, u8);
+        pub(in crate::a::b) struct Branch(pub(in crate::a) u8, pub(in crate::a::b) u8, pub(super) u8);
+        struct Local { pub wide: u8, #[cfg(test)] pub test_only: u8, local: u8 }
+    "#,
+    );
+    assert_eq!(errors.len(), 5, "{errors:?}");
+    assert!(
+        errors
+            .iter()
+            .all(|e| e.contains("field visibility is wider")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn inherent_members_use_the_defining_type_scope_across_files() {
+    let errors = scan_crate(&[
+        (
+            "src/a/ops.rs",
+            SourceScope::Production,
+            &["a", "ops"],
+            r#"
+            use crate::a::data::Record as Local;
+            impl Local {
+                pub fn too_wide() {}
+                pub(crate) const C: u8 = 1;
+                pub type Output = u8;
+                pub(super) fn equal() {}
+                fn helper() {}
+                #[cfg(test)] pub fn test_only() {}
+            }
+            impl SomeTrait for Local { fn method() {} }
+        "#,
+        ),
+        (
+            "src/a/data.rs",
+            SourceScope::Production,
+            &["a", "data"],
+            r#"
+            mod child {
+                use crate::a::data::Hidden;
+                impl Hidden { pub(super) fn equal() {} }
+            }
+            pub(super) enum Record {}
+            struct Hidden;
+            impl Hidden { pub(super) fn too_wide() {} }
+        "#,
+        ),
+    ]);
+    assert_eq!(errors.len(), 4, "{errors:?}");
+    assert!(
+        errors
+            .iter()
+            .all(|e| e.contains("associated item visibility is wider")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn restricted_visibility_is_canonical_at_the_declaration_site() {
+    let errors = scan_module(
+        SourceScope::Production,
+        &["a", "b", "c"],
+        &[],
+        r#"
+        pub(in crate::a::b) mod child {}
+        pub(in crate) struct Data(pub(self) u8, pub(in crate::a::b::c) u8);
+        impl Data { pub(in super::super) fn f() {} }
+        pub(in self) const BAD: u8 = 0;
+        pub(super) fn parent() {}
+        pub(in crate::a) fn ancestor() {}
+        #[cfg(test)] pub(self) fn test_only() {}
+    "#,
+    );
+    let canonical: Vec<_> = errors
+        .iter()
+        .filter(|e| e.contains("noncanonical visibility"))
+        .collect();
+    assert_eq!(canonical.len(), 6, "{errors:?}");
+    assert!(canonical[0].ends_with("use pub(super)"), "{errors:?}");
+    assert!(canonical[1].ends_with("use pub(crate)"), "{errors:?}");
 }

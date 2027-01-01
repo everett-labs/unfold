@@ -22,17 +22,17 @@ use crate::ir::contract::DeltaBasis;
 use crate::ir::contract::OptionKind;
 use crate::pricing::black::BlackGreeks;
 use crate::query::carry::CarryPoint;
-use crate::query::expiry::DeltaPoint;
-use crate::query::expiry::DistributionView;
-use crate::query::expiry::DualGreeks;
-use crate::query::expiry::ExpectationEstimate;
-use crate::query::expiry::ExpectationOptions;
 use crate::query::expiry::ExpiryView;
 use crate::query::expiry::InterpolatedExpiryView;
-use crate::query::expiry::ModelFreeVariance;
-use crate::query::expiry::Moments;
-use crate::query::expiry::PricerView;
-use crate::query::expiry::SurfaceGreeks;
+use crate::query::expiry::delta::DeltaPoint;
+use crate::query::expiry::distribution::DistributionView;
+use crate::query::expiry::distribution::expectation::ExpectationEstimate;
+use crate::query::expiry::distribution::expectation::ExpectationOptions;
+use crate::query::expiry::distribution::moments::Moments;
+use crate::query::expiry::distribution::variance::ModelFreeVariance;
+use crate::query::expiry::greeks::DualGreeks;
+use crate::query::expiry::greeks::SurfaceGreeks;
+use crate::query::expiry::pricer::PricerView;
 use crate::support::error::Result;
 
 macro_rules! smile_queries {

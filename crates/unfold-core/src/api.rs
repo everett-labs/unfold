@@ -14,20 +14,7 @@
 
 //! Public handles assembled from the fitting, pricing, query and snapshot layers.
 
-mod carry;
-mod engine;
-mod expiry;
-mod surface;
-
-pub use crate::api::carry::CarryCurve;
-pub use crate::api::engine::Engine;
-pub use crate::api::engine::Fit;
-pub use crate::api::engine::audit_surface;
-pub use crate::api::engine::score_quotes;
-pub use crate::api::engine::unfold;
-pub use crate::api::engine::unfold_with;
-pub use crate::api::expiry::Distribution;
-pub use crate::api::expiry::Expiry;
-pub use crate::api::expiry::InterpolatedExpiry;
-pub use crate::api::expiry::Pricer;
-pub use crate::api::surface::Surface;
+pub(crate) mod carry;
+pub(crate) mod engine;
+pub(crate) mod expiry;
+pub(crate) mod surface;
