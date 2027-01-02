@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::contract::ContractSpec;
-use crate::pricing::carry::discount_bounds;
+use crate::pricing::carry::DiscountBounds;
 use crate::pricing::carry::rate_bounds;
 use crate::pricing::carry::rate_floor;
 use crate::support::error::Result;
@@ -62,7 +62,7 @@ impl CarryConfig {
         spec: ContractSpec,
         t: f64,
         published: bool,
-    ) -> (f64, f64) {
-        discount_bounds(self.rate_bounds(spec, published), t)
+    ) -> Result<DiscountBounds> {
+        DiscountBounds::try_new(self.rate_bounds(spec, published), t)
     }
 }

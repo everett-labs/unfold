@@ -63,7 +63,12 @@ fn futures(forward: f64, discount: Vec<f64>) -> DecodedCarry {
 const SPOT_TIMES: [f64; 3] = [0.25, 0.5, 0.75];
 
 fn bounded(raw: DecodedCarry, monotone: bool) -> Result<DecodedCarry> {
-    raw.bounded(None, Some(&SPOT_TIMES), monotone, &[(0.9, 1.); 3])
+    raw.bounded(
+        None,
+        Some(&SPOT_TIMES),
+        monotone,
+        &[DiscountBounds::from_pair(0.9, 1.); 3],
+    )
 }
 
 #[test]
@@ -201,15 +206,22 @@ fn spot_bounds_check_raw_and_snapped_cash() -> Result<()> {
     let dd = (max_a - at.a[0] - at.d[0] * df) / at.f[0];
     let mut bilinear = levels(100., at.f[0] + df, vec![at.d[0] + dd; 3], vec![0.; 3]);
     assert!(bilinear.forward[0] * bilinear.discount[0] > max_a + 0.01);
-    let projected =
-        bilinear
-            .clone()
-            .bounded(Some(&at), Some(&SPOT_TIMES), true, &[(0.9, 1.); 3])?;
+    let projected = bilinear.clone().bounded(
+        Some(&at),
+        Some(&SPOT_TIMES),
+        true,
+        &[DiscountBounds::from_pair(0.9, 1.); 3],
+    )?;
     assert!((projected.forward[0] * projected.discount[0] - max_a).abs() < 1e-12);
     bilinear.forward[0] += 0.02 / bilinear.discount[0];
     assert!(
         bilinear
-            .bounded(Some(&at), Some(&SPOT_TIMES), true, &[(0.9, 1.); 3])
+            .bounded(
+                Some(&at),
+                Some(&SPOT_TIMES),
+                true,
+                &[DiscountBounds::from_pair(0.9, 1.); 3],
+            )
             .is_err_and(|e| e.kind() == SolverFailure)
     );
     for bad in [0., -1., f64::INFINITY, f64::NAN] {
@@ -248,8 +260,14 @@ fn realized_merit_uses_snapped_forward_and_payment() -> Result<()> {
 
 #[test]
 fn decoded_carry_only_snaps_within_one_basis_point() -> Result<()> {
-    let decode =
-        |f, a, b, monotone| futures(f, vec![a, b]).bounded(None, None, monotone, &[(0.9, 1.); 2]);
+    let decode = |f, a, b, monotone| {
+        futures(f, vec![a, b]).bounded(
+            None,
+            None,
+            monotone,
+            &[DiscountBounds::from_pair(0.9, 1.); 2],
+        )
+    };
     assert_eq!(decode(100., 1.00009, 0.89991, true)?.discount, [1., 0.9]);
     assert_eq!(decode(100., 0.95, 0.95009, true)?.discount, [0.95; 2]);
     assert_eq!(decode(100., 0.95, 0.98, false)?.discount, [0.95, 0.98]);
@@ -266,7 +284,9 @@ fn decoded_carry_only_snaps_within_one_basis_point() -> Result<()> {
 
 #[test]
 fn decoded_carry_requires_finite_positive_levels() {
-    let decode = |f, d| futures(f, vec![d]).bounded(None, None, false, &[(0., 1.)]);
+    let decode = |f, d| {
+        futures(f, vec![d]).bounded(None, None, false, &[DiscountBounds::from_pair(1e-6, 1.)])
+    };
     assert!(decode(100., 0.94).is_ok());
     for bad in [0., -1., f64::NAN, f64::INFINITY] {
         assert!(decode(bad, 0.94).is_err());
@@ -277,7 +297,11 @@ fn decoded_carry_requires_finite_positive_levels() {
 #[test]
 fn decoded_carry_snaps_to_propagated_bounds() -> Result<()> {
     for fixed in [0.98, 0.985] {
-        let bounds = [(fixed, 1.), (fixed, fixed), (0.95, fixed)];
+        let bounds = [
+            DiscountBounds::from_pair(fixed, 1.),
+            DiscountBounds::from_pair(fixed, fixed),
+            DiscountBounds::from_pair(0.95, fixed),
+        ];
         let raw = futures(100., vec![fixed - 0.00001, fixed, fixed + 0.00001]);
         assert_eq!(raw.bounded(None, None, true, &bounds)?.discount, [fixed; 3]);
     }
@@ -300,7 +324,7 @@ fn snapped_discount_uses_realized_carry_merit() -> Result<()> {
     let raw = futures(100., vec![0.97998, 0.98005]);
     let cost = |d: &[f64]| d.iter().map(|v| (1. - v).powi(2)).sum::<f64>();
     let predicted = cost(&raw.discount) - cost(&at);
-    let bounded = raw.bounded(None, None, true, &[(0.9, 1.); 2])?;
+    let bounded = raw.bounded(None, None, true, &[DiscountBounds::from_pair(0.9, 1.); 2])?;
     let actual = cost(&bounded.discount) - cost(&at);
     assert!(predicted < 0. && actual > 0.);
     model.evaluate(&x, 1., &futures(100., at.to_vec()), &bounded);
@@ -338,7 +362,7 @@ fn futures_step<'a>(
     probe: &'a Probe<'a>,
     cfg: &'a AmericanFitConfig,
     current: &'a Candidate,
-    bounds: &'a [(f64, f64)],
+    bounds: &'a [DiscountBounds],
     selected: &'a [bool],
     reliability: &'a [f64],
 ) -> Step<'a> {
@@ -392,7 +416,8 @@ fn line_search_checks_repriced_gain_and_full_step_convergence() -> crate::Result
     let tol = cfg.spline.solver_tol;
     let make = |s, c| Candidate::new(s, c, selection.to_vec(), steps, tol);
     let current = make(probe.solution(), base.clone());
-    let mut step = futures_step(&probe, &cfg, &current, &[(0.9, 1.)], &[false; 2], &[1.; 2]);
+    let bounds = [DiscountBounds::from_pair(0.9, 1.)];
+    let mut step = futures_step(&probe, &cfg, &current, &bounds, &[false; 2], &[1.; 2]);
     step.damping = Trust::INITIAL;
     // Isolate a quadratic loss on a one-unit forward move.
     let start = base.f[0];
@@ -525,12 +550,14 @@ fn calendar_probe<'a>(
     Ok((probe, current))
 }
 
+const CALENDAR_BOUNDS: [DiscountBounds; 2] = [DiscountBounds::from_pair(0.9, 1.); 2];
+
 fn calendar_step<'a>(
     probe: &'a Probe<'a>,
     cfg: &'a AmericanFitConfig,
     current: &'a Candidate,
 ) -> Step<'a> {
-    futures_step(probe, cfg, current, &[(0.9, 1.); 2], &[true; 4], &[1.; 4])
+    futures_step(probe, cfg, current, &CALENDAR_BOUNDS, &[true; 4], &[1.; 4])
 }
 
 #[test]
@@ -764,7 +791,7 @@ fn check_step(case: StepCase) -> Result<()> {
         .iter()
         .map(|r| if r.kind == Put { 0.5 } else { 1. })
         .collect::<Vec<_>>();
-    let bounds = [(fixed, fixed)];
+    let bounds = [DiscountBounds::from_pair(fixed, fixed)];
     let mut step = futures_step(&probe, &cfg, &current, &bounds, &selected, &reliability);
     let mut qp = Qp::default();
     let tick = input.tick / carry.premium_scale(0);
@@ -1034,7 +1061,10 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
         let steps = cfg.american.min_tree_steps;
         let make = |s, c| Candidate::new(s, c, selection.clone(), steps, tol);
         let current = make(probe.solution(), at_carry.clone());
-        let bounds = times.map(|t| cfg.discount_bounds(spec, t, false));
+        let bounds = times
+            .iter()
+            .map(|&t| cfg.discount_bounds(spec, t, false))
+            .collect::<Result<Vec<_>>>()?;
         let reliability = vec![1.; chain.rows.len()];
         let new_step = |surface| {
             let mut step = futures_step(&probe, &cfg, surface, &bounds, &selected, &reliability);
@@ -1172,7 +1202,7 @@ fn single_expiry_funding_prior_freeze_preserves_potential_and_converges() -> Res
     let carry_above = trial_carry(raw, book, raw.s0, vec![100.1], vec![d0 + 2e-4], vec![])?;
     let surface_below = make(probe.solution(), carry_below);
     let surface_above = make(probe.solution(), carry_above);
-    let bounds = [cfg.discount_bounds(spec, t, false)];
+    let bounds = [cfg.discount_bounds(spec, t, false)?];
     let reliability = vec![1.0; book.rows.len()];
 
     let build = |surface, prior| -> Result<_> {

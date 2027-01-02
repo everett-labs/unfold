@@ -97,7 +97,7 @@ fn financing_retry_reserves_later_cash_and_only_recovers_publishable_amounts() {
 
 struct Setup<'a> {
     screened: ScreenedCarry<'a>,
-    bounds: Vec<(f64, f64)>,
+    bounds: Vec<DiscountBounds>,
     selection: Vec<ResolvedQuoteSelection>,
 }
 
@@ -110,7 +110,7 @@ impl<'a> Setup<'a> {
             .times
             .iter()
             .map(|&t| cfg.discount_bounds(listed.spec, t, false))
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         let selection = vec![ResolvedQuoteSelection::All; listed.expiries.len()];
         Ok(Self {
             screened,

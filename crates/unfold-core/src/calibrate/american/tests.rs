@@ -309,12 +309,24 @@ fn sparse_one_sided_american_futures_sqp_converges_under_strong_smoothing() -> R
 }
 
 #[test]
-fn fixed_discount_and_heterogeneous_bounds() {
+fn fixed_discount_and_heterogeneous_bounds() -> Result<()> {
     for fixed in [0.98, 0.985] {
-        let mut bounds = [(0.9, 1.), (fixed, fixed), (0.95, 0.99)];
-        propagate_bounds(&mut bounds);
-        assert_eq!(bounds, [(fixed, 1.), (fixed, fixed), (0.95, fixed)]);
+        let mut bounds = [
+            DiscountBounds::from_pair(0.9, 1.),
+            DiscountBounds::from_pair(fixed, fixed),
+            DiscountBounds::from_pair(0.95, 0.99),
+        ];
+        propagate_bounds(&mut bounds)?;
+        assert_eq!(
+            bounds,
+            [
+                DiscountBounds::from_pair(fixed, 1.),
+                DiscountBounds::from_pair(fixed, fixed),
+                DiscountBounds::from_pair(0.95, fixed),
+            ]
+        );
     }
+    Ok(())
 }
 
 #[test]

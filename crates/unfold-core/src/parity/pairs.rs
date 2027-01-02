@@ -32,6 +32,7 @@ use crate::ir::chain::RawSpread;
 use crate::ir::chain::Row;
 use crate::ir::chain::StrikePair;
 use crate::parity::config::CarryConfig;
+use crate::pricing::carry::DiscountBounds;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
 use crate::support::error::UnfoldError;
@@ -64,11 +65,12 @@ pub(super) fn collect_with(
         .iter()
         .enumerate()
         .map(|(j, expiry)| {
-            let bounds =
-                cfg.discount_bounds(chain.spec, expiry.maturity, expiry.public_forward.is_some());
-            DiscountScreen::new(chain, j, bounds)
+            let bounds = cfg
+                .discount_bounds(chain.spec, expiry.maturity, expiry.public_forward.is_some())
+                .at_expiries([expiry.input_index])?;
+            Ok(DiscountScreen::new(chain, j, bounds))
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     let references = initial_references(chain, &screens)?;
     // Without another expiry there is no independent observation of
     // spot. Use a supplied spot exactly at the exercise boundary.
@@ -205,7 +207,7 @@ pub(super) struct ParitySlice {
     pub(super) pairs: Vec<Interval>,
     precision_cap: f64,
     cap_support: f64,
-    pub(super) discount_bounds: (f64, f64),
+    pub(super) discount_bounds: DiscountBounds,
     overlap_discount: f64,
     pub(super) reference: ForwardReference,
     pub(super) published: Option<ForwardAnchor>,
@@ -228,7 +230,7 @@ impl ParitySlice {
         let Some(anchor) = self.published.filter(ForwardAnchor::is_active) else {
             return prior;
         };
-        let (mut lower, mut upper) = self.discount_bounds;
+        let (mut lower, mut upper) = (self.discount_bounds.lo(), self.discount_bounds.hi());
         for p in active_pairs(&self.pairs) {
             let (a, b) = implied_discounts(
                 anchor.price - p.strike,
@@ -526,19 +528,22 @@ impl ForwardReference {
 fn implied_discounts(
     distance: f64,
     spread: &Interval,
-    (lo, hi): (f64, f64),
+    bounds: DiscountBounds,
     width_floor: f64,
     reliability: f64,
 ) -> (f64, f64) {
-    let leverage = distance.abs() * (hi - lo);
+    let leverage = distance.abs() * bounds.width();
     let weight = reliability * smoothstep(leverage, 0.0, spread.spread.max(width_floor));
     if weight == 0.0 {
-        return (lo, hi);
+        return (bounds.lo(), bounds.hi());
     }
 
-    let a = project_discount(spread.lo() / distance, lo, hi);
-    let b = project_discount(spread.hi() / distance, lo, hi);
-    (lo + weight * (a.min(b) - lo), hi + weight * (a.max(b) - hi))
+    let a = bounds.clamp(spread.lo() / distance);
+    let b = bounds.clamp(spread.hi() / distance);
+    (
+        bounds.lo() + weight * (a.min(b) - bounds.lo()),
+        bounds.hi() + weight * (a.max(b) - bounds.hi()),
+    )
 }
 
 /// At a fixed discount all active intervals must share some A >= 0.
@@ -555,7 +560,7 @@ fn prepaid_bounds(pairs: &[Interval], discount: f64) -> (f64, f64) {
 
 // Ordering the endpoints even after they cross keeps the projection continuous.
 fn project_discount(discount: f64, lower: f64, upper: f64) -> f64 {
-    discount.clamp(lower.min(upper), lower.max(upper))
+    DiscountBounds::ordered(lower, upper).map_or(f64::NAN, |bounds| bounds.clamp(discount))
 }
 
 /// If there is no exact majority, find the least widening that brings
@@ -564,7 +569,7 @@ fn consensus_gaps(
     pairs: &[Interval],
     voters: &[usize],
     d: f64,
-    bounds: (f64, f64),
+    bounds: DiscountBounds,
     tick: f64,
 ) -> (f64, Vec<f64>, f64) {
     let sweep = |padding| overlap_gaps(pairs, voters, d, bounds, padding);
@@ -647,12 +652,12 @@ fn overlap_gaps(
     pairs: &[Interval],
     voters: &[usize],
     d: f64,
-    bounds: (f64, f64),
+    bounds: DiscountBounds,
     padding: f64,
 ) -> Option<(f64, Vec<f64>, usize)> {
     // Form A bounds exactly as prepaid_bounds does. Sweeping changes in D
     // avoids dividing tiny differences between coincident point quotes.
-    let (lo, hi) = (bounds.0 - d, bounds.1 - d);
+    let (lo, hi) = (bounds.lo() - d, bounds.hi() - d);
     let mut overlap: f64 = 0.0;
     let bands: Vec<_> = pairs
         .iter()
@@ -818,14 +823,14 @@ fn exercise_windows(
     for (i, books) in books.windows(3).enumerate() {
         let expiry = i + 1;
         let slice = &slices[expiry];
-        let (lo, hi) = slice.discount_bounds;
+        let bounds = slice.discount_bounds;
         let wing = |kind, discount| exercise_wing(chain, i, books, slices, spot, kind, discount);
         // C = S - D Kc and P = D Kp - S + PV at the payment date.
         let Some(call) = wing(OptionKind::Call, None) else {
             continue;
         };
         let discount = (spot - call.mid.0) / call.strike;
-        if discount < lo || discount > hi {
+        if !bounds.contains(discount) {
             continue;
         }
         let Some(put) = wing(OptionKind::Put, Some(discount)) else {
@@ -886,8 +891,8 @@ fn exercise_wing(
     let mid_expiry = start_expiry + 1;
     let later_expiry = start_expiry + 2;
     let slice = &slices[mid_expiry];
-    let mid_max_d = slice.discount_bounds.1.max(1.0);
-    let later_max_d = slices[later_expiry].discount_bounds.1.max(1.0);
+    let mid_max_d = slice.discount_bounds.hi().max(1.0);
+    let later_max_d = slices[later_expiry].discount_bounds.hi().max(1.0);
     let candidates = books[1]
         .values()
         .filter_map(|&row| {
@@ -1063,7 +1068,7 @@ fn edge_reference<'a>(
 
 struct DiscountScreen {
     impossible: bool,
-    bounds: (f64, f64),
+    bounds: DiscountBounds,
     discount: f64,
     max_discount: f64,
     uncertainty: f64,
@@ -1071,10 +1076,10 @@ struct DiscountScreen {
 }
 
 impl DiscountScreen {
-    fn new(chain: &PreparedChain<'_>, j: usize, bounds: (f64, f64)) -> Self {
+    fn new(chain: &PreparedChain<'_>, j: usize, bounds: DiscountBounds) -> Self {
         let american = chain.spec.is_american() && !chain.spec.is_futures_style_margin();
-        let uncertainty = if american { bounds.1 - bounds.0 } else { 0. };
-        let max_discount = bounds.1;
+        let uncertainty = if american { bounds.width() } else { 0. };
+        let max_discount = bounds.hi();
         let t = chain.expiries[j].maturity;
         let mut impossible = false;
         let pairs =
@@ -1133,14 +1138,12 @@ impl DiscountScreen {
             .zip(&points[points.len().div_ceil(2)..])
             .map(|(&(a, x), &(b, y))| (x - y) / (b - a));
         let slope = (points.len() >= 2).then(|| sample_median(slopes));
-        let discount = slope
-            .unwrap_or_else(|| {
-                chain
-                    .rate_curve
-                    .as_ref()
-                    .map_or_else(|| futures_discount_prior(chain.spec, t), |c| c.discount(t))
-            })
-            .clamp(bounds.0, bounds.1);
+        let discount = bounds.clamp(slope.unwrap_or_else(|| {
+            chain
+                .rate_curve
+                .as_ref()
+                .map_or_else(|| futures_discount_prior(chain.spec, t), |c| c.discount(t))
+        }));
         Self {
             impossible,
             bounds,
@@ -1320,7 +1323,7 @@ fn futures_weight(published: f64, rough: f64, screen: &DiscountScreen) -> f64 {
     let mut discrepancy = discrepancy_at(screen.discount);
     // A bad endpoint can tilt the preliminary slope. Give each pair one
     // vote over the legal range and check all pairs at one common discount.
-    if discrepancy > 0.012 && screen.bounds.0 != screen.bounds.1 {
+    if discrepancy > 0.012 && !screen.bounds.is_fixed() {
         let votes = pairs.iter().map(|&(distance, interval, pair_tick)| {
             let (lo, hi) = implied_discounts(distance, interval, screen.bounds, pair_tick, 1.0);
             project_discount(screen.discount, lo, hi)
@@ -1379,7 +1382,7 @@ fn select_pairs(
                 if chain.spec.is_american() {
                     1.
                 } else {
-                    screen.bounds.0
+                    screen.bounds.lo()
                 },
             )
         })

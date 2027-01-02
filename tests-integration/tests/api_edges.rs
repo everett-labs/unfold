@@ -450,10 +450,17 @@ fn extreme_magnitude_inputs_preserve_invariants() {
             format!("scale={scale:e}"),
         );
     }
-    for rate in [-50., -10., 10., 50., 100.] {
+    for rate in [-50., -10., 10., 50.] {
         let mut chain = base.clone();
         chain.rate_curve = vec![RatePoint::new(0.01, rate), RatePoint::new(0.5, rate)];
         check(&chain, format!("rate={rate}"));
     }
+    let mut excess_rate = base;
+    excess_rate.rate_curve = vec![RatePoint::new(0.01, 100.), RatePoint::new(0.5, 100.)];
+    assert_invalid(excess_rate.validate(), "rate=100 extrapolates |r*T|=85>50");
+    assert_invalid(
+        unfold_with(&excess_rate, &config),
+        "rate=100 extrapolates |r*T|=85>50",
+    );
     assert!(ok_count > 0, "{ctx} no extreme input solved");
 }

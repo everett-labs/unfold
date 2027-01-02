@@ -57,7 +57,7 @@ pub(super) fn estimate(
     }
     fill_missing_forwards(&times, &mut forwards, &mut sources, chain.spot_ref)?;
 
-    Ok(ForwardCurve {
+    ForwardCurve {
         spec: chain.spec,
         calendar: chain.calendar.clone(),
         expiries,
@@ -65,7 +65,7 @@ pub(super) fn estimate(
         forwards,
         sources,
     }
-    .inverse(chain.spot_ref))
+    .inverse(chain.spot_ref)
 }
 
 #[derive(Clone, Copy)]

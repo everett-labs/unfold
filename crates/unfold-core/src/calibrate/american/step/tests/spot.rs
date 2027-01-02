@@ -41,7 +41,7 @@ const ACTIVE: DividendMode<'static> = Select {
     continuous: true,
 };
 const SUPPORT: DividendMode<'static> = Debias(&[None, Some(2.5), None]);
-const BOUNDS: [(f64, f64); 3] = [(0.9, 1.); 3];
+const BOUNDS: [DiscountBounds; 3] = [DiscountBounds::from_pair(0.9, 1.); 3];
 
 fn make(solution: Vec<ExpirySpline>, carry: Carry) -> Candidate {
     let steps = CONFIG.american.min_tree_steps;
@@ -305,9 +305,10 @@ fn short_bend_boost_attenuates_symmetrically_on_funding_and_yield() -> Result<()
     };
     let prec = precision(&chain, 2);
     assert!(prec > 0.);
+    let bounds = [DiscountBounds::from_pair(0.9, 1.); 6];
     for mode in [select, Debias(&[None; 6])] {
         let mut step = spot_step(&probe, &reference, mode);
-        step.bounds = &[(0.9, 1.); 6];
+        step.bounds = &bounds;
         step.selected = &[true; 2 * ROWS];
         step.reliability = &[1.; 2 * ROWS];
         step.variables(&mut Qp::default())?;
@@ -400,7 +401,11 @@ fn debias_removes_stale_cash_without_shrinking_the_supported_event() -> Result<(
     let (chain, mut cfg) = (input.prepare()?, AmericanFitConfig::default());
     cfg.spline.noise_floor_vp = 0.;
     let target = reference.carry();
-    let bounds = target.d.iter().map(|&d| (d, d)).collect::<Vec<_>>();
+    let bounds = target
+        .d
+        .iter()
+        .map(|&d| DiscountBounds::from_pair(d, d))
+        .collect::<Vec<_>>();
     let with_cash = |pv, stale| {
         let (f, d) = (target.f.clone(), target.d.clone());
         trial_carry(target, &chain, 100., f, d, vec![0., pv, stale])
@@ -545,7 +550,7 @@ fn adjacent_pairs_price_each_candidate_like_an_independent_audit_and_scorer() ->
     let probe = fit(&chain, base, &CONFIG)?;
     let mode = Debias(&[None, Some(2.5), None, None, None]);
     let step = Step {
-        bounds: &[(0.9, 1.); MATURITIES.len()],
+        bounds: &[DiscountBounds::from_pair(0.9, 1.); MATURITIES.len()],
         selected: &[true; QUOTES],
         reliability: &[1.; QUOTES],
         ..spot_step(&probe, &reference, mode)
@@ -912,7 +917,7 @@ fn spot_build_rejects_misaligned_windows_and_invalid_priors() -> Result<()> {
     let (input, reference) = fixture()?;
     let chain = input.prepare()?;
     let probe = fit(&chain, reference.carry(), &CONFIG)?;
-    let rejects = |limits: &[(f64, f64)], mode: DividendMode<'_>| {
+    let rejects = |limits: &[DiscountBounds], mode: DividendMode<'_>| {
         let mut step = spot_step(&probe, &reference, mode);
         step.bounds = limits;
         assert!(build(&mut step).is_err_and(|e| e.kind() == ErrorKind::InvalidInput));

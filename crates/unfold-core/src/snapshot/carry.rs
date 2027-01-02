@@ -83,9 +83,6 @@ pub(super) fn restore_carry(
     } else {
         inputs.restore_spot()?
     };
-    if !has_finite_rates(&curve) {
-        bail!(UnfoldError::invalid_input("non-finite carry rates"));
-    }
     Ok(curve)
 }
 
@@ -117,15 +114,6 @@ struct CarryInputs<'a> {
     spot: Option<f64>,
 }
 
-fn has_finite_rates(carry: &Carry) -> bool {
-    carry
-        .r
-        .iter()
-        .chain(&carry.q)
-        .chain(&carry.q_cont)
-        .all(|x| x.is_finite())
-}
-
 impl CarryInputs<'_> {
     fn restore_inverse(self) -> Result<Carry> {
         let Self { nodes, rows, spot } = self;
@@ -154,7 +142,9 @@ impl CarryInputs<'_> {
                 bail!(UnfoldError::invalid_input("invalid inverse carry"));
             }
         }
-        Ok(nodes.inverse(spot))
+        nodes
+            .inverse(spot)
+            .map_err(|_| UnfoldError::invalid_input("non-finite carry rates").into())
     }
 
     fn restore_spot(self) -> Result<Carry> {
@@ -199,12 +189,14 @@ impl CarryInputs<'_> {
         let dividends = published_dividend_schedule(&nodes.times, &discounts, steps, ex_times)?;
         validate_interpolation(&dividends, &nodes.times, &discounts, &prepaid, spot)?;
         let names = vec![None; rows.len()];
-        Ok(nodes.linear(
-            names,
-            discounts,
-            prepaid,
-            LinearUnderlying::Spot { spot, dividends },
-        ))
+        nodes
+            .linear(
+                names,
+                discounts,
+                prepaid,
+                LinearUnderlying::Spot { spot, dividends },
+            )
+            .map_err(|_| UnfoldError::invalid_input("non-finite carry rates").into())
     }
 
     fn restore_futures(self) -> Result<Carry> {
@@ -248,7 +240,9 @@ impl CarryInputs<'_> {
             bail!(UnfoldError::invalid_input("invalid margin discount factor"));
         }
         let deliveries = rows.iter().map(|e| e.delivery.map(str::to_owned)).collect();
-        Ok(nodes.linear(deliveries, discounts, prepaid, LinearUnderlying::Futures))
+        nodes
+            .linear(deliveries, discounts, prepaid, LinearUnderlying::Futures)
+            .map_err(|_| UnfoldError::invalid_input("non-finite carry rates").into())
     }
 }
 

@@ -103,7 +103,7 @@ fn spread_shortcut_matches_huber_through_dividend_reweighting() -> crate::Result
             let (huber, q) = problem.program(Form::Huber, None, PriceBounds::Full);
             let solution =
                 fit_dividends(q, cols, spec, |cost| huber.solve("Huber reference", cost))?;
-            let reference = cols.estimates(&solution, &data);
+            let reference = cols.estimates(&solution, &data)?;
             let fitted = fit(&data, &times, &chain, &cfg)?;
             assert!(reference.dividend_steps[1] > 1.0);
             let value = reference.prepaid[1] - 100. * reference.discounts[1];

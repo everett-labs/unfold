@@ -331,13 +331,29 @@ fn total_variance_reprices_european_equivalents_across_expiries() -> Result<()> 
 fn subnormal_maturity_preserves_total_variance_through_snapshot_restore() -> Result<()> {
     let spec = ContractSpec::linear_futures(European, Upfront);
     let forward = 9.99;
-    let mut book = ExpiryQuotes::new(1.4e-309, vec![Quote::call(forward, 3.88, 3.883)]);
+    let subnormal = 1.4e-309;
+    let mut subnormal_book = ExpiryQuotes::new(subnormal, vec![Quote::call(forward, 3.88, 3.883)]);
+    subnormal_book.public_forward = Some(forward);
+    let subnormal_chain = OptionChain::new(spec, 0.001, vec![subnormal_book]);
+    assert_eq!(
+        unfold_with(&subnormal_chain, &FitConfig::default())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+
+    let mut book = ExpiryQuotes::new(1e-9, vec![Quote::call(forward, 3.88, 3.883)]);
     book.public_forward = Some(forward);
     let chain = OptionChain::new(spec, 0.001, vec![book]);
     let fit = unfold_with(&chain, &FitConfig::default())?;
     assert_audit_passed(&fit);
-    let restored = Surface::from_snapshot(fit.surface.to_snapshot())?;
-    let audit = audit_surface(&restored, Some(&chain), 1e-6, 1e-3)?;
+    let mut payload = serde_json::to_value(fit.surface.to_snapshot()).unwrap();
+    let row = &mut payload["expiries"][0];
+    row["maturity"] = serde_json::json!(subnormal);
+    row["discount_factor"] = serde_json::json!(1.0);
+    row["prepaid_forward"] = serde_json::json!(row["forward"]);
+    let restored = Surface::from_snapshot(serde_json::from_value(payload).unwrap())?;
+    let audit = audit_surface(&restored, None, 1e-6, 1e-3)?;
     assert!(audit.passed, "{audit:?}");
 
     for surface in [&fit.surface, &restored] {

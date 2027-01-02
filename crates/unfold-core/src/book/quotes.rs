@@ -30,6 +30,7 @@ use crate::ir::chain::PreparedExpiry;
 use crate::ir::chain::RawPrice;
 use crate::ir::chain::Row;
 use crate::ir::chain::StrikePair;
+use crate::pricing::carry::validate_maturity;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
 use crate::support::error::UnfoldError;
@@ -52,7 +53,7 @@ impl OptionChain {
     /// may still lack enough bid/ask pairs for a fit.
     pub fn validate(&self) -> Result<()> {
         let sorted = self.validated_expiries()?;
-        prepare_rates(self.spec, &self.rate_curve)?;
+        prepare_rates(self.spec, &sorted, &self.rate_curve)?;
         prepare_declared_dividends(self.spec, &sorted, &self.declared_dividends)?;
         Ok(())
     }
@@ -69,7 +70,7 @@ impl OptionChain {
 
     pub(crate) fn prepare(&self) -> Result<PreparedChain<'_>> {
         let sorted = self.validated_expiries()?;
-        let rate_curve = prepare_rates(self.spec, &self.rate_curve)?;
+        let rate_curve = prepare_rates(self.spec, &sorted, &self.rate_curve)?;
         let declared_dividends =
             prepare_declared_dividends(self.spec, &sorted, &self.declared_dividends)?;
         let mut rows = Vec::with_capacity(sorted.iter().map(|(_, e)| e.quotes.len()).sum());
@@ -194,9 +195,10 @@ fn positive(x: f64) -> bool {
 }
 
 fn validate_terms(expiry: &ExpiryQuotes, j: usize, spec: ContractSpec) -> Result<()> {
-    if !positive(expiry.maturity) || expiry.public_forward.is_some_and(|v| !positive(v)) {
+    validate_maturity(&format!("expiries[{j}].maturity"), expiry.maturity)?;
+    if expiry.public_forward.is_some_and(|v| !positive(v)) {
         exn::bail!(UnfoldError::invalid_input(format!(
-            "expiries[{j}]: maturity and any supplied forward must be finite and positive"
+            "expiries[{j}]: supplied forward must be finite and positive"
         )));
     }
 

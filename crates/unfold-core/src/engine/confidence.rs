@@ -1126,7 +1126,8 @@ fn rank_expiry(
     let max_discount = cfg
         .carry
         .discount_bounds(chain.spec, expiry.maturity, expiry.public_forward.is_some())
-        .1
+        .ok()?
+        .hi()
         .max(1.0);
     let parity_scores = (!is_inverse).then(|| Contrast::scores(chain, expiry_index));
     // Broken verticals and one-sidedness distinguish tied scores without a live pair.

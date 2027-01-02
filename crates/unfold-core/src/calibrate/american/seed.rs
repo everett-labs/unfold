@@ -30,6 +30,7 @@ use crate::calibrate::quotes::sort_nearest;
 use crate::contract::OptionKind;
 use crate::ir::carry::Carry;
 use crate::ir::chain::PreparedChain;
+use crate::pricing::carry::DiscountBounds;
 use crate::pricing::carry::carry_caps;
 use crate::pricing::carry::log_discount_between;
 use crate::support::error::Result;
@@ -102,13 +103,13 @@ pub(super) fn clamp_feasible(
     f: &mut [f64],
     d: &mut [f64],
     times: &[f64],
-    bounds: &[(f64, f64)],
+    bounds: &[DiscountBounds],
     monotone: bool,
 ) {
     let mut prev = f64::INFINITY;
     for (j, value) in d.iter_mut().enumerate() {
-        let (lo, hi) = bounds[j];
-        *value = value.clamp(lo, hi.min(prev));
+        let limit = bounds[j].with_upper_cap(prev).unwrap_or(bounds[j]);
+        *value = limit.clamp(*value);
         if monotone {
             prev = *value;
             f[j] = f[j].min(carry_caps(times[j]).0 * spot / *value);
@@ -120,7 +121,7 @@ pub(super) fn spot_seed(
     chain: &PreparedChain<'_>,
     seed: AmericanSeed<'_>,
     cfg: &AmericanFitConfig,
-    bounds: &[(f64, f64)],
+    bounds: &[DiscountBounds],
     cash_policy: CashPolicy,
 ) -> Result<Seed> {
     let raw = seed.carry;
@@ -130,7 +131,7 @@ pub(super) fn spot_seed(
     let books = (0..n)
         .map(|j| Parity::collect(chain, j))
         .collect::<Vec<_>>();
-    let (pilot, support, anchor) = crossings(chain, raw, cfg, &books, tick)?;
+    let (pilot, support, anchor) = crossings(chain, raw, cfg, bounds, &books, tick)?;
     if cash_policy == CashPolicy::NoPayments {
         let mut forwards = pilot.f;
         let mut discounts = pilot.d;
@@ -226,7 +227,9 @@ pub(super) fn spot_seed(
     {
         // A declared ex-date identifies the window even at a single expiry.
         // Both exercise plateaus must still support the spot and cash amount.
-        if let Some((before, after)) = front_window_unanchored(chain, cfg, f[0], &selected) {
+        if let Some((before, after)) =
+            front_window_unanchored(chain, cfg, bounds[0], f[0], &selected)
+        {
             let front_excess = before * (yield_rate * pilot.times[0]).exp() - after;
             if front_excess > (4. * tick).max(0.0005 * before) {
                 spot = before;
@@ -606,6 +609,7 @@ fn front_window_anchored(
 fn rejects_smooth_carry(
     chain: &PreparedChain<'_>,
     cfg: &AmericanFitConfig,
+    bounds: DiscountBounds,
     spot: f64,
     forward: f64,
 ) -> bool {
@@ -613,7 +617,7 @@ fn rejects_smooth_carry(
         return false;
     }
     let t = chain.expiries[0].maturity;
-    let max_discount = cfg.discount_bounds(chain.spec, t, false).1;
+    let max_discount = bounds.hi();
     let tree = ExerciseTree::continuous_spot(spot, forward, t, 0., cfg.american.min_tree_steps);
     chain.pairs[0].iter().any(|pair| {
         let k = pair.strike;
@@ -647,6 +651,7 @@ struct Level {
 fn front_window_unanchored(
     chain: &PreparedChain<'_>,
     cfg: &AmericanFitConfig,
+    bounds: DiscountBounds,
     forward: f64,
     selected: &[bool],
 ) -> Option<(f64, f64)> {
@@ -711,7 +716,9 @@ fn front_window_unanchored(
     }
     if single {
         let spread_noise = 0.5 * (call_ask_level - lower).hypot(upper - put_ask_level);
-        if gap <= 3. * spread_noise || !rejects_smooth_carry(chain, cfg, lower, put_ask_level) {
+        if gap <= 3. * spread_noise
+            || !rejects_smooth_carry(chain, cfg, bounds, lower, put_ask_level)
+        {
             return None;
         }
     }
@@ -909,6 +916,7 @@ fn crossings(
     chain: &PreparedChain<'_>,
     raw: &Carry,
     cfg: &AmericanFitConfig,
+    bounds: &[DiscountBounds],
     books: &[Vec<Parity>],
     tick: f64,
 ) -> Result<(Carry, Vec<bool>, SpotAnchor)> {
@@ -933,9 +941,8 @@ fn crossings(
     let mut rate = rate_for(chain.spot_ref);
     let discount = |j: usize, rate: f64| {
         let t = raw.times[j];
-        let (lo, hi) = cfg.discount_bounds(chain.spec, t, false);
         if rate.is_finite() {
-            (-rate * t).exp().clamp(lo, hi)
+            bounds[j].clamp((-rate * t).exp())
         } else {
             raw.d[j]
         }
@@ -971,8 +978,7 @@ fn crossings(
         .enumerate()
         .map(|(j, &t)| {
             if let Some(curve) = curve_seed {
-                let (lo, hi) = cfg.discount_bounds(chain.spec, t, false);
-                curve.discount(t).clamp(lo, hi)
+                bounds[j].clamp(curve.discount(t))
             } else {
                 discount(j, rate)
             }
@@ -1364,7 +1370,7 @@ mod tests {
             .times
             .iter()
             .map(|&t| cfg.discount_bounds(screened.working.spec, t, false))
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
         spot_seed(
             &screened.working,
             pipeline.american_seed(&screened),
@@ -1430,7 +1436,11 @@ mod tests {
     #[test]
     fn forward_cap_never_pushes_discounts_below_their_bounds() {
         let times = [0.1, 0.3, 0.5];
-        let bounds = [(0.99, 1.), (0.97, 1.), (0.95, 1.)];
+        let bounds = [
+            DiscountBounds::from_pair(0.99, 1.),
+            DiscountBounds::from_pair(0.97, 1.),
+            DiscountBounds::from_pair(0.95, 1.),
+        ];
         let mut f = [140.; 3];
         let mut d = [0.9, 1.1, 0.8];
         clamp_feasible(100., &mut f, &mut d, &times, &bounds, true);

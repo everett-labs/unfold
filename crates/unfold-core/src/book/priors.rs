@@ -23,11 +23,15 @@ use crate::ir::chain::PreparedExpiry;
 use crate::ir::chain::PreparedRateCurve;
 use crate::ir::chain::RateNode;
 use crate::pricing::american::MIN_DIVIDEND_EX_TIME;
+use crate::pricing::carry::validate_maturity;
+use crate::pricing::carry::validate_rate_time;
 use crate::support::error::Result;
+use crate::support::error::ResultContextExt;
 use crate::support::error::UnfoldError;
 
 pub(super) fn prepare_rates(
     spec: ContractSpec,
+    sorted: &[(usize, &ExpiryQuotes)],
     points: &[RatePoint],
 ) -> Result<Option<PreparedRateCurve>> {
     if points.is_empty() {
@@ -38,20 +42,17 @@ pub(super) fn prepare_rates(
             "rate_curve requires an upfront linear contract"
         ));
     }
-    let mut sorted = Vec::with_capacity(points.len());
+    let mut nodes = Vec::with_capacity(points.len());
     for (i, point) in points.iter().enumerate() {
-        if !positive(point.maturity) || !point.zero_rate.is_finite() {
+        validate_maturity(&format!("rate_curve[{i}].maturity"), point.maturity)?;
+        if !point.zero_rate.is_finite() {
             exn::bail!(UnfoldError::invalid_input(format!(
-                "rate_curve[{i}]: maturity must be finite and positive and zero_rate must be finite"
+                "rate_curve[{i}]: zero_rate must be finite"
             )));
         }
         let log_discount = -point.zero_rate * point.maturity;
-        if !log_discount.is_finite() || !positive(log_discount.exp()) {
-            exn::bail!(UnfoldError::invalid_input(format!(
-                "rate_curve[{i}]: implied discount factor must be finite and positive"
-            )));
-        }
-        sorted.push((
+        validate_rate_time(&format!("rate_curve[{i}]"), log_discount)?;
+        nodes.push((
             i,
             RateNode {
                 maturity: point.maturity,
@@ -60,8 +61,8 @@ pub(super) fn prepare_rates(
             },
         ));
     }
-    sorted.sort_by(|(_, a), (_, b)| a.maturity.total_cmp(&b.maturity));
-    for pair in sorted.windows(2) {
+    nodes.sort_by(|(_, a), (_, b)| a.maturity.total_cmp(&b.maturity));
+    for pair in nodes.windows(2) {
         let (i, a) = pair[0];
         let (j, b) = pair[1];
         if PreparedExpiry::same_maturity(a.maturity, b.maturity) {
@@ -70,9 +71,15 @@ pub(super) fn prepare_rates(
             )));
         }
     }
-    Ok(Some(PreparedRateCurve::from_nodes(
-        sorted.into_iter().map(|(_, node)| node).collect(),
-    )))
+    let curve = PreparedRateCurve::from_nodes(nodes.into_iter().map(|(_, node)| node).collect());
+    for &(input_index, expiry) in sorted {
+        validate_rate_time(
+            &format!("rate_curve at expiries[{input_index}]"),
+            curve.log_discount(expiry.maturity),
+        )
+        .at_expiries([input_index])?;
+    }
+    Ok(Some(curve))
 }
 
 pub(super) fn prepare_declared_dividends(
@@ -159,7 +166,7 @@ mod tests {
             RatePoint::from_discount(0.25, (-0.03_f64 * 0.25).exp()),
             RatePoint::new(0.5, 0.04),
         ];
-        let curve = prepare_rates(spec, &points)?.unwrap();
+        let curve = prepare_rates(spec, &[], &points)?.unwrap();
         // Flat zero-rate extrapolation before the first node and after the last node.
         assert_eq!(curve.zero_rate(0.0), points[1].zero_rate);
         assert_eq!(curve.log_discount(0.0).to_bits(), (-0.0_f64).to_bits());

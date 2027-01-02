@@ -59,6 +59,7 @@ use crate::contract::ResolvedQuoteSelection;
 use crate::ir::carry::Carry;
 use crate::ir::chain::PreparedChain;
 use crate::ir::spline::ExpirySpline;
+use crate::pricing::carry::DiscountBounds;
 use crate::pricing::carry::MIN_PUBLISHED_DIVIDEND_RATIO;
 use crate::pricing::carry::carry_caps;
 use crate::pricing::clock::Anchor;
@@ -72,7 +73,7 @@ pub(super) fn fit(
     carry_seed: AmericanSeed<'_>,
     cfg: &AmericanFitConfig,
     selection: &[ResolvedQuoteSelection],
-    bounds: &[(f64, f64)],
+    bounds: &[DiscountBounds],
     anchor: Option<Anchor<'_>>,
     cash_policy: CashPolicy,
 ) -> Result<(Accepted, usize)> {
@@ -143,7 +144,7 @@ struct Driver<'a> {
     pilot: Candidate,
     cfg: &'a AmericanFitConfig,
     selection: &'a [ResolvedQuoteSelection],
-    bounds: &'a [(f64, f64)],
+    bounds: &'a [DiscountBounds],
     anchor: Option<Anchor<'a>>,
     spot_anchor: SpotAnchor,
     selected: Vec<bool>,
@@ -161,7 +162,7 @@ impl<'a> Driver<'a> {
         cfg: &'a AmericanFitConfig,
         selection: &'a [ResolvedQuoteSelection],
         seed: &'a Seed,
-        bounds: &'a [(f64, f64)],
+        bounds: &'a [DiscountBounds],
         anchor: Option<Anchor<'a>>,
     ) -> Result<Self> {
         let base = &seed.base;

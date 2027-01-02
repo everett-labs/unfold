@@ -113,7 +113,7 @@ pub(super) fn american_seed_with_plateaus(
         forwards,
         sources,
     }
-    .linear(deliveries, discounts, prepaid, LinearUnderlying::Futures);
+    .linear(deliveries, discounts, prepaid, LinearUnderlying::Futures)?;
     Ok((curve, Vec::new()))
 }
 
