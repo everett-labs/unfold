@@ -18,6 +18,12 @@
 use std::iter;
 
 use crate::OptionKind;
+use crate::american::grid::JUMP_DRIFT_MARGIN;
+use crate::american::grid::MAX_STEP_DISCOUNT;
+use crate::american::grid::MAX_STEP_GROWTH;
+use crate::american::grid::MIN_SCALE;
+use crate::american::grid::MIN_STEP_DISCOUNT;
+use crate::american::grid::MIN_STEP_GROWTH;
 use crate::american::lattice::MIN_PROB;
 use crate::american::tangent::forward::Decision;
 use crate::american::tangent::forward::Earlier;
@@ -30,12 +36,6 @@ use crate::american::tangent::spot::Point;
 use crate::american::tangent::spot::Raw;
 use crate::american::tangent::spot::SpotAdjointInput;
 use crate::american::tangent::spot::SpotKnot;
-use crate::american::tree::JUMP_DRIFT_MARGIN;
-use crate::american::tree::MAX_STEP_DISCOUNT;
-use crate::american::tree::MAX_STEP_GROWTH;
-use crate::american::tree::MIN_SCALE;
-use crate::american::tree::MIN_STEP_DISCOUNT;
-use crate::american::tree::MIN_STEP_GROWTH;
 
 pub(super) struct SpotAdjoint {
     expiry: usize,

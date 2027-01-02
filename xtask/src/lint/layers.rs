@@ -302,7 +302,7 @@ layer_table! {
 layer_table! {
     PRICING_POLICIES {
         black L1: Leaf => &["black", OPTION], KERNEL_FORBIDDEN;
-        american L2: Branch(&["lattice", "tree", "tangent"]) =>
+        american L2: Branch(&["grid", "lattice", "tree", "tangent"]) =>
             &["black", "american", OPTION], KERNEL_FORBIDDEN;
     }
 }
@@ -877,7 +877,7 @@ fn check_internal_dependency(
         let target = relative_path.get(1).map(String::as_str);
         if matches!(
             (stage, top.as_str(), target),
-            ("jet", "american", Some("lattice" | "tree"))
+            ("jet", "american", Some("grid" | "lattice" | "tree"))
                 | ("jet" | "spot" | "adjoint", "black", _)
         ) {
             let target = relative_path.join("::");

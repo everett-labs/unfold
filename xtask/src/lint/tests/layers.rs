@@ -300,7 +300,7 @@ fn stage_dependency_matrices_enforce_order_and_independence() {
         (CORE, "ir/", "chain carry spline surface", reverse),
         (CORE, "pricing/", pricing, reverse),
         (MATH, "", "arithmetic gaussian interp stats", DENIED),
-        (PRICING, "american/", "lattice tree tangent", reverse),
+        (PRICING, "american/", "grid lattice tree tangent", reverse),
         (
             PRICING,
             "american/tangent/",
@@ -429,10 +429,11 @@ fn kernel_dependencies_are_checked_in_imports_types_macros_and_attributes() {
 #[test]
 fn american_entry_exports_only_named_items_from_private_direct_children() {
     let entry = r#"
+        mod grid;
         mod lattice;
         mod tree;
         mod tangent;
-        pub use crate::american::{lattice::TreePrices, tree::ExerciseTree, tangent::Tangent};
+        pub use crate::american::{grid::TreeSchedule, tree::{ExerciseTree, TreePrices}, tangent::Tangent};
         #[cfg(test)] mod tests;
     "#;
     accepts(&scan_pricing("american", entry));
@@ -571,6 +572,8 @@ fn tangent_orchestrates_and_reexports_direct_children() {
 fn only_registered_external_children_are_allowed_in_branches() {
     for (parent, child) in [
         ("american", "extra"),
+        ("american/grid", "extra"),
+        ("american/lattice", "extra"),
         ("american/tree", "extra"),
         ("american/tangent", "extra"),
         ("american/tangent/spot", "extra"),
@@ -599,6 +602,7 @@ fn only_registered_external_children_are_allowed_in_branches() {
 #[test]
 fn branch_children_cannot_depend_on_ancestor_items_or_reexports() {
     for (module, source) in [
+        ("american/grid", "use crate::american::TreeSchedule;"),
         ("american/tree", "use crate::american::TreePrices;"),
         ("american/lattice", "use crate::american as tree;"),
         ("american/tangent", "use crate::american::ExerciseTree;"),
@@ -645,10 +649,10 @@ fn american_stages_can_use_preceding_stages() {
         use crate::black::black_price;
         use unfold_math::log_ratio;
     "#;
-    for stage in ["lattice", "tree", "tangent", "tangent/forward"] {
+    for stage in ["grid", "lattice", "tree", "tangent", "tangent/forward"] {
         accepts(&scan_pricing(&format!("american/{stage}"), shared));
     }
-    for target in ["lattice::Lattice", "tree::ExerciseTree"] {
+    for target in ["grid::Grid", "lattice::rollback", "tree::ExerciseTree"] {
         let import = format!("use crate::american::{target};");
         assert_one(&scan_pricing("american/tangent/jet", &import), DENIED);
     }
@@ -662,7 +666,7 @@ fn american_stages_can_use_preceding_stages() {
             DENIED,
         );
     }
-    let stages = "use crate::american::{lattice::Lattice, tree::ExerciseTree};";
+    let stages = "use crate::american::{grid::Grid, lattice::rollback, tree::ExerciseTree};";
     for module in [
         "american/tangent",
         "american/tangent/spot",
@@ -681,7 +685,7 @@ fn american_stages_can_use_preceding_stages() {
         );
         assert_one(
             &scan_pricing("american/tree", source),
-            "lattice -> tree -> tangent",
+            "grid -> lattice -> tree -> tangent",
         );
     }
 }
@@ -700,16 +704,16 @@ fn kernel_inherent_impls_must_resolve_to_the_defining_module() {
             PRICING,
             &[
                 ("src/american/tree.rs", source),
-                ("src/american/lattice.rs", "pub(super) struct Step;"),
+                ("src/american/grid.rs", "pub(super) struct Step;"),
             ],
         )
     };
-    let import = "use crate::american::lattice::Step as Imported;";
+    let import = "use crate::american::grid::Step as Imported;";
     accepts(&tree(&format!("{import} impl Display for Imported {{}}")));
     for block in [
         "impl Imported {}",
         "type Alias = Imported; impl Alias {}",
-        "impl crate::american::lattice::Step {}",
+        "impl crate::american::grid::Step {}",
         "wrap!(impl Imported {});",
     ] {
         assert_one(

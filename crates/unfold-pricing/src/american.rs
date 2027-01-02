@@ -15,24 +15,24 @@
 //! Estimate early exercise premiums with a binomial Black–Scholes tree and a European control.
 //! All strikes at an expiry share the time grid, carry and cash dividends.
 
+mod grid;
 mod lattice;
 mod tree;
-
 mod tangent;
 
-pub use crate::american::lattice::TreePrices;
+pub use crate::american::grid::CashDividend;
+pub use crate::american::grid::DriftModel;
+pub use crate::american::grid::TreeSchedule;
 pub use crate::american::tangent::DividendSpec;
 pub use crate::american::tangent::ExerciseGradient;
 pub use crate::american::tangent::SpotKnot;
 pub use crate::american::tangent::Tangent;
 pub use crate::american::tangent::TangentPrice;
 pub use crate::american::tangent::TraceUnavailable;
-pub use crate::american::tree::CashDividend;
-pub use crate::american::tree::DriftModel;
 pub use crate::american::tree::ExerciseFloor;
 pub use crate::american::tree::ExerciseTree;
 pub use crate::american::tree::TreeInputs;
-pub use crate::american::tree::TreeSchedule;
+pub use crate::american::tree::TreePrices;
 
 #[cfg(test)]
 mod tests;
