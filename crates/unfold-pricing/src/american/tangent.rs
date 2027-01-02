@@ -31,8 +31,8 @@ use crate::american::tangent::jet::Jet;
 use crate::american::tree::ExerciseTree;
 use crate::american::tree::TreeSchedule;
 use crate::black::MIN_VARIANCE;
-use crate::black::black_price;
-use crate::black::black_slopes;
+use crate::black::delta_and_density;
+use crate::black::normalized_price;
 use crate::black::total_variance;
 
 pub use crate::american::tangent::forward::TraceUnavailable;
@@ -118,7 +118,7 @@ impl Tangent {
         sigma: f64,
         european: f64,
     ) -> Result<TangentPrice, TraceUnavailable> {
-        let sign = if kind == OptionKind::Call { 1.0 } else { -1.0 };
+        let sign = kind.sign();
         let tree = &self.tree;
         let underlying = match self.underlying {
             Underlying::Spot => Jet::spot(tree.floor.underlying),
@@ -151,21 +151,15 @@ impl Tangent {
         } else {
             intrinsic
         };
-        let reference = self.reference(kind, strike, sigma, sign);
+        let reference = self.black_tangent(kind, strike, sigma, tree.maturity, tree.discount);
         let mut fallback = reference;
         fallback.try_exercise(intrinsic, strike);
         let lattice = self.lattice.as_ref().zip(tree.lattice.as_ref());
         let mut earlier = Earlier::default();
         let mut american = if let Some((lattice, grid)) = lattice {
             let volatility = Jet::volatility(sigma).clamp(MIN_VOL, MAX_VOL);
-            let (root, slopes, trace) = lattice.rollback(
-                grid,
-                kind,
-                sign,
-                strike,
-                volatility,
-                self.spot_adjoint.is_some(),
-            )?;
+            let (root, slopes, trace) =
+                lattice.rollback(grid, kind, strike, volatility, self.spot_adjoint.is_some())?;
             let taper = Taper::new(
                 strike,
                 root.american.value,
@@ -240,7 +234,7 @@ impl Tangent {
         for (i, (time, exercise)) in tree.earlier_exercises(kind, strike, sigma).enumerate() {
             if american.try_exercise(Jet::constant(exercise), strike) {
                 let discount = tree.floor.earlier[i].1;
-                american = self.black_tangent(kind, strike, sigma, sign, time, discount);
+                american = self.black_tangent(kind, strike, sigma, time, discount);
                 earlier.discounts.clear();
                 earlier.discounts.resize(tree.floor.earlier.len(), 0.);
                 earlier.discounts[i] = american.grad.discount;
@@ -269,19 +263,9 @@ impl Tangent {
             earlier_payments: earlier.payments,
             price: total.value,
             gradient: total.grad,
+            black: reference.grad,
             floor_active,
         })
-    }
-
-    fn reference(&self, kind: OptionKind, strike: f64, sigma: f64, sign: f64) -> Jet {
-        self.black_tangent(
-            kind,
-            strike,
-            sigma,
-            sign,
-            self.tree.maturity,
-            self.tree.discount,
-        )
     }
 
     fn black_tangent(
@@ -289,25 +273,24 @@ impl Tangent {
         kind: OptionKind,
         strike: f64,
         sigma: f64,
-        sign: f64,
         maturity: f64,
         discount: f64,
     ) -> Jet {
         let forward = self.tree.forward;
         let variance = total_variance(sigma, maturity);
         let moneyness = strike / forward;
-        let mut price = Jet::constant(black_price(
-            kind, forward, strike, maturity, sigma, discount,
-        ));
-        price.grad.discount = black_price(kind, forward, strike, maturity, sigma, 1.0);
+        let normalized = normalized_price(kind, moneyness, variance);
+        let mut price = Jet::constant(discount * forward * normalized);
+        price.grad.discount = forward * normalized;
         if variance <= MIN_VARIANCE || moneyness <= 0.0 {
+            let sign = kind.sign();
             if forward == strike {
                 price.grad.forward = discount * 0.5 * sign;
             } else if sign * (forward - strike) > 0.0 {
                 price.grad.forward = discount * sign;
             }
         } else {
-            let (delta, density) = black_slopes(sign, moneyness, variance.sqrt());
+            let (delta, density) = delta_and_density(kind, moneyness, variance.sqrt());
             price.grad.forward = discount * delta;
             price.grad.volatility = discount * forward * maturity.sqrt() * density * sigma.signum();
         }
@@ -320,6 +303,8 @@ pub struct TangentPrice {
     pub price: f64,
     /// Derivative of the premium, or of the binding exercise floor.
     pub gradient: ExerciseGradient,
+    /// Gradient of the Black control subtracted from the tree price.
+    pub black: ExerciseGradient,
     /// Earlier knots in delivery order. Empty columns are identically zero.
     pub earlier_discounts: Vec<f64>,
     pub earlier_forwards: Vec<f64>,
@@ -362,12 +347,12 @@ mod tests {
             f64::NEG_INFINITY,
             f64::NAN,
         ];
-        for sign in [-1., 1.] {
+        for (kind, sign) in [(Put, -1.), (Call, 1.)] {
             for spot in values {
                 for strike in values {
                     let expected =
                         knot.discount * Jet::forward(spot).payoff(sign, strike).grad.forward;
-                    let (delta, vega) = knot.slopes(sign, strike, spot, 0.);
+                    let (delta, vega) = knot.slopes(kind, strike, spot, 0.);
                     assert_eq!(delta.to_bits(), expected.to_bits());
                     assert_eq!(vega.to_bits(), 0.0_f64.to_bits());
                 }
@@ -412,7 +397,7 @@ mod tests {
         for (kind, sign) in [(Call, 1.), (Put, -1.)] {
             let strike = spot - sign * 2.5e-7;
             let value = |s| knot.value(kind, strike, spot, s);
-            let (delta, vega) = knot.slopes(sign, strike, spot, 5e-9);
+            let (delta, vega) = knot.slopes(kind, strike, spot, 5e-9);
             assert_eq!(
                 value(5e-9),
                 knot.discount * kind.intrinsic(spot, strike),
@@ -422,7 +407,7 @@ mod tests {
             assert_eq!(vega, 0., "{kind:?}");
             let s = 2e-8;
             let h = 1e-10;
-            let (_, vega) = knot.slopes(sign, strike, spot, s);
+            let (_, vega) = knot.slopes(kind, strike, spot, s);
             let fd = (value(s + h) - value(s - h)) / (2. * h);
             assert!(
                 fd > 0. && abs_diff_eq!(vega, fd, epsilon = 1e-4),

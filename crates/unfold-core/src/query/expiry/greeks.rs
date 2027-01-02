@@ -17,6 +17,7 @@
 use exn::bail;
 use unfold_math::log_ratio;
 use unfold_math::scaled_product;
+use unfold_pricing::BlackGreeks as KernelGreeks;
 
 use crate::contract::DeltaBasis;
 use crate::contract::OptionKind;
@@ -70,21 +71,44 @@ pub(super) fn black(
     scale: GreekScale,
     kind: OptionKind,
     strike: f64,
-    forward: f64,
     maturity: f64,
     iv: f64,
 ) -> Result<BlackGreeks> {
     // The strict IV query has already validated both strike and K/F.
-    let g = scale.black(kind, forward, strike / forward, maturity, iv);
-    let adjusted = g.premium_adjusted_delta;
+    let KernelGreeks {
+        delta,
+        gamma,
+        vega,
+        theta,
+        vanna,
+        volga,
+        premium_adjusted_delta,
+    } = scale.hedge.greeks(kind.pricing(), strike, maturity, iv);
     let values = [
-        g.iv, g.delta, g.gamma, g.vega, g.theta, g.vanna, g.volga, adjusted,
+        iv,
+        delta,
+        gamma,
+        vega,
+        theta,
+        vanna,
+        volga,
+        premium_adjusted_delta,
     ];
     if !values.into_iter().all(f64::is_finite) {
         bail!(UnfoldError::solver_failure("non-finite Black Greek"));
     }
 
-    Ok(g)
+    Ok(BlackGreeks {
+        basis: scale.basis,
+        iv,
+        delta,
+        gamma,
+        vega,
+        theta,
+        vanna,
+        volga,
+        premium_adjusted_delta,
+    })
 }
 
 pub(super) fn surface(
@@ -97,8 +121,8 @@ pub(super) fn surface(
     let sticky = StickyScale {
         basis: scale.basis,
         kind,
-        multiplier: scale.multiplier,
-        underlying: scale.underlying,
+        multiplier: scale.hedge.delta_multiplier(),
+        underlying: scale.hedge.underlying(),
         weight: 1.,
     };
     let g = match source {

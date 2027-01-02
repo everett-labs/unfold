@@ -20,7 +20,7 @@ use std::collections::BTreeSet;
 
 use exn::bail;
 use unfold_math::log_ratio;
-use unfold_pricing::usable_iv;
+use unfold_pricing::BlackInversion;
 
 use crate::contract::OptionKind;
 use crate::ir::carry::Carry;
@@ -28,6 +28,7 @@ use crate::ir::chain::DeliveryPair;
 use crate::ir::chain::PreparedChain;
 use crate::ir::spline::CallSpline;
 use crate::ir::surface::SurfaceRef;
+use crate::pricing::black::usable_iv;
 use crate::pricing::clock::PricingSurface;
 use crate::pricing::pricer::ContractPrice;
 use crate::pricing::pricer::ContractPricer;
@@ -479,7 +480,10 @@ fn calendar_step(call: f64, scale: f64, x: f64, maturity: f64, gap: f64) -> Opti
             if !(lower < trial && trial < scale) || trial == call {
                 return None;
             }
-            let sigma = usable_iv(x, trial / scale, maturity)?;
+            let sigma = usable_iv(
+                BlackInversion::from_normalized_call(x, trial / scale),
+                maturity,
+            )?;
             Some((trial - call, sigma))
         })
 }

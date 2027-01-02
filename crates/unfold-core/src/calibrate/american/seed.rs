@@ -15,8 +15,8 @@
 use unfold_math::clamp_to;
 use unfold_math::log_ratio;
 use unfold_math::median;
+use unfold_pricing::BlackInversion;
 use unfold_pricing::american::ExerciseTree;
-use unfold_pricing::implied_s_from_time_value;
 
 use crate::book::Parity;
 use crate::calibrate::american::AmericanFitConfig;
@@ -631,7 +631,7 @@ fn rejects_smooth_carry(
             return false;
         };
         let time_value = p.bid.0 / (max_discount * forward);
-        let sigma = implied_s_from_time_value(k / forward, time_value) / t.sqrt();
+        let sigma = BlackInversion::from_time_value(k / forward, time_value).implied_vol(t);
         // The call must be cheaper than smooth continuation even across
         // the executable spread and three ticks of combined quote noise.
         sigma.is_finite()

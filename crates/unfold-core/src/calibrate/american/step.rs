@@ -23,9 +23,6 @@ use unfold_math::BinaryScale;
 use unfold_math::clamp_to;
 use unfold_math::log_ratio;
 use unfold_math::median;
-use unfold_math::norm_cdf;
-use unfold_pricing::normalized_vega_sigma;
-use unfold_pricing::total_variance;
 
 use crate::calibrate::american::DIVIDEND_FLOOR_TOL;
 use crate::calibrate::american::DividendMode;
@@ -1211,7 +1208,7 @@ impl<'a> Step<'a> {
     fn price_tangents(&self, market: &TreeMarket<'_>, j: usize) -> Result<Vec<QuoteTangent>> {
         let chain = self.probe.chain;
         let at = self.current.carry();
-        let (f, t) = (at.f[j], at.times[j]);
+        let f = at.f[j];
         let tangent = market.tangent_for_expiry(j, self.current.min_tree_steps);
         let curve = self.current.curve(j);
         let pricer = ContractPricer::try_new(self.current.pricing(), j)?;
@@ -1226,30 +1223,31 @@ impl<'a> Step<'a> {
             let k = chain.rows[group[0]].strike;
             let x = k / f;
             let (sigma, inverted) = exercise_iv_status(self.current.data.as_ref(), j, k);
-            let vega = normalized_vega_sigma(x, total_variance(sigma, t), t) * at.a[j];
             let call = curve.call(x);
-            let delta = call - x * curve.slope(x);
-            let v = (sigma * t.sqrt()).max(1e-12);
-            let black_delta = norm_cdf(-x.ln() / v + v / 2.);
+            let call_delta = call - x * curve.slope(x);
             for &i in group {
                 let r = &chain.rows[i];
                 let eu = pricer.european_price(r.kind, k)?;
                 let price = tangent.price(r.kind, k, sigma, eu)?;
                 let g = price.gradient;
+                let vega = price.black.volatility;
                 // When immediate exercise sets the price, only the floor moves.
                 let (slope, df, dd) = if price.floor_active {
                     (0., g.forward, g.discount)
                 } else {
-                    let ratio = if inverted && vega > 1e-10 * f {
-                        g.volatility / vega
-                    } else {
-                        0.
-                    };
                     let put = if r.kind == OptionKind::Put { 1. } else { 0. };
-                    let delta = at.d[j] * (delta - put);
-                    let black_delta = at.d[j] * (black_delta - put);
-                    let df = delta + g.forward + ratio * (delta - black_delta);
-                    ((1. + ratio).clamp(0., 2.), df, eu / at.d[j] + g.discount)
+                    let delta = at.d[j] * (call_delta - put);
+                    let dd = eu / at.d[j] + g.discount;
+                    if inverted && vega > 1e-10 * f {
+                        // Recover the tree delta before applying the smile response.
+                        // Both terms vanish exactly for a put exercised at an earlier knot.
+                        let slope = 1. + g.volatility / vega;
+                        let tree_delta = g.forward + price.black.forward;
+                        let df = tree_delta + slope * (delta - price.black.forward);
+                        (slope.clamp(0., 2.), df, dd)
+                    } else {
+                        (1., delta + g.forward, dd)
+                    }
                 };
                 // Spot verifies listed rights independently. Futures only verify selected rows.
                 let opposite = if r

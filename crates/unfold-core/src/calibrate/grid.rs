@@ -20,17 +20,17 @@ use exn::bail;
 use unfold_math::erfcx;
 use unfold_math::log_ratio;
 use unfold_math::median;
-use unfold_pricing::implied_s_from_time_value;
+use unfold_pricing::BlackInversion;
+use unfold_pricing::OptionKind::Put;
+use unfold_pricing::normalized_price;
 
 use crate::calibrate::SplineConfig;
 use crate::calibrate::quotes::ExpiryObservations;
 use crate::calibrate::quotes::LOG_STRIKE_TOLERANCE;
 use crate::calibrate::quotes::Observation;
-use crate::contract::OptionKind;
 use crate::ir::carry::Carry;
 use crate::ir::chain::DeliverySlice;
 use crate::ir::chain::PreparedChain;
-use crate::pricing::black::black_price;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
 use crate::support::error::UnfoldError;
@@ -347,7 +347,7 @@ fn put_power(expiry: &ExpiryObservations, distance: f64) -> f64 {
         let mut widths = puts
             .iter()
             .map(|&(_, x, put)| {
-                implied_s_from_time_value(x, put.midpoint().0 / expiry.premium_scale)
+                BlackInversion::from_time_value(x, put.midpoint().0 / expiry.premium_scale).width()
             })
             .filter(|w| w.is_finite() && *w > expiry.width)
             .collect::<Vec<_>>();
@@ -360,8 +360,8 @@ fn put_power(expiry: &ExpiryObservations, distance: f64) -> f64 {
         // A secant across flat-volatility prices is naturally shallower
         // than the derivative farther out at the join. Keep the reference
         // if the spreads admit a price ratio at least as steep as Black's.
-        let flat =
-            |strike| black_price(OptionKind::Put, 1., strike, 1., width, expiry.premium_scale);
+        let variance = width * width;
+        let flat = |x| expiry.premium_scale * normalized_price(Put, x, variance);
         let flat_outer = flat(*x);
         // Overlapping spreads do not establish a rise. Convex puts
         // through zero also require P/K to increase with strike.

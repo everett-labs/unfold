@@ -34,7 +34,7 @@ use crate::american::tree::MIN_SCALE;
 use crate::american::tree::MIN_STEP_DISCOUNT;
 use crate::american::tree::MIN_STEP_GROWTH;
 use crate::american::tree::TreeSchedule;
-use crate::black::black_slopes;
+use crate::black::delta_and_density;
 
 /// The triangular exercise trace cannot be represented or allocated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,11 +238,11 @@ impl TangentLattice {
         &self,
         grid: &Lattice,
         kind: OptionKind,
-        sign: f64,
         strike: f64,
         sigma: Jet,
         record_trace: bool,
     ) -> Result<(Node, Vec<f64>, Option<Trace>), TraceUnavailable> {
+        let sign = kind.sign();
         let scale = grid.variance_dt.sqrt();
         let jump = sigma.scale(scale).max(self.min_log_jump);
         let up = jump.exp();
@@ -282,8 +282,8 @@ impl TangentLattice {
             }
             let value = grid.last_continuation(kind, strike, spot.value, volatility);
             let forward = spot * terminal.growth;
-            let (delta, density) = black_slopes(
-                sign,
+            let (delta, density) = delta_and_density(
+                kind,
                 strike / forward.value,
                 volatility * grid.last_dt.sqrt(),
             );
@@ -296,7 +296,7 @@ impl TangentLattice {
                 let scale = (knot.var_fraction * grid.variance_dt).sqrt();
                 let s = sigma.value * scale;
                 let value = knot.value(kind, strike, spot.value, s);
-                let (delta, vega) = knot.slopes(sign, strike, spot.value, s);
+                let (delta, vega) = knot.slopes(kind, strike, spot.value, s);
                 let exercise = spot.map(value, delta) + sigma.map(0.0, vega * scale);
                 if continuation.try_exercise(exercise, strike) {
                     chosen = Some(k);

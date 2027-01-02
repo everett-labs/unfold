@@ -24,8 +24,8 @@ use exn::bail;
 use unfold_math::central_half;
 use unfold_math::median;
 use unfold_math::smoothstep;
-use unfold_pricing::implied_s_from_time_value;
-use unfold_pricing::normalized_vega_sigma;
+use unfold_pricing::BlackInversion;
+use unfold_pricing::normalized_vega;
 
 use crate::book::Contrast;
 use crate::calibrate::SplineConfig;
@@ -287,7 +287,7 @@ impl LocalWidth {
             let Some(w) = group
                 .iter()
                 .filter_map(|s| {
-                    let w = implied_s_from_time_value(x, s.wing_price?);
+                    let w = BlackInversion::from_time_value(x, s.wing_price?).width();
                     (w.is_finite() && w < atm).then_some(w)
                 })
                 .reduce(f64::max)
@@ -538,8 +538,7 @@ pub(super) fn observations(
                 .into_iter()
                 .map(|s| {
                     let mut q = s.quote;
-                    let vega = carry.premium_scale(j)
-                        * normalized_vega_sigma(q.x, width.powi(2), samples.time);
+                    let vega = carry.premium_scale(j) * normalized_vega(q.x, width, samples.time);
                     q.noise = q.noise.hypot((cfg.noise_floor_vp / 100.) * vega);
                     q
                 })
@@ -1169,7 +1168,7 @@ fn atm_width(samples: &[Sample]) -> Option<(f64, f64)> {
     // sample. Search farther only if this whole neighborhood has no price.
     let mut strikes = near.chunk_by(|a, b| a.0 == b.0);
     let usable = |&(x, tv, weight, smile): &(f64, f64, f64, bool)| {
-        let w = implied_s_from_time_value(x, tv);
+        let w = BlackInversion::from_time_value(x, tv).width();
         (weight > 0. && w.is_finite() && w > 0.).then_some((w, weight, smile))
     };
     let mut points = strikes

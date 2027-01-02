@@ -20,9 +20,10 @@ use std::collections::HashSet;
 use std::collections::btree_map::Entry;
 
 use exn::bail;
-use unfold_pricing::implied_s_from_time_value;
-use unfold_pricing::normalized_call_from_w;
-use unfold_pricing::normalized_vega_sigma;
+use unfold_pricing::BlackInversion;
+use unfold_pricing::OptionKind::Call as BlackCall;
+use unfold_pricing::normalized_price;
+use unfold_pricing::normalized_vega;
 
 use crate::calibrate::SplineConfig;
 use crate::calibrate::american::Step;
@@ -172,8 +173,8 @@ impl<'a> Probe<'a> {
                     let xr = core.1.max(w).exp();
                     let pl = (pilot.call(xl) - (1. - xl)).max(0.);
                     let cr = pilot.call(xr).max(0.);
-                    let wl = implied_s_from_time_value(xl, pl);
-                    let wr = implied_s_from_time_value(xr, cr);
+                    let wl = BlackInversion::from_time_value(xl, pl).width();
+                    let wr = BlackInversion::from_time_value(xr, cr).width();
                     let wl = if wl.is_finite() && wl > 0. {
                         wl.max(expiry.local.at(xl))
                     } else {
@@ -323,10 +324,10 @@ impl<'a> Probe<'a> {
                 qp.tag_vars(start, self.input_index(j));
                 if let Some(target) = targets[j] {
                     let weight = cfg.anchor_weight / pilot.breaks().len() as f64;
-                    let variance = obs[j].width.powi(2);
-                    let floor = 0.002 * normalized_vega_sigma(1., variance, carry.times[j]);
+                    let width = obs[j].width;
+                    let floor = 0.002 * normalized_vega(1., width, carry.times[j]);
                     for &x in pilot.breaks() {
-                        let scale = normalized_vega_sigma(x, variance, carry.times[j]).max(floor);
+                        let scale = normalized_vega(x, width, carry.times[j]).max(floor);
                         qp.penalty(
                             basis.call(x) - Row::constant(target.call(x)),
                             weight / scale.powi(2),
@@ -362,7 +363,7 @@ impl<'a> Probe<'a> {
             let adjustment = |j: usize, z: f64| {
                 let w = obs[j].width;
                 let x = (z * w).exp();
-                let reference = normalized_call_from_w(x, w * w);
+                let reference = normalized_price(BlackCall, x, w * w);
                 (bases[j].call(x) - Row::constant(reference)) * (1. / w)
             };
             let proximity = carry.times[i] / carry.times[j];

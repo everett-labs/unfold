@@ -31,18 +31,16 @@ mod black;
 
 pub mod american;
 
-pub use crate::black::BlackTerms;
+pub use crate::black::BlackGreeks;
+pub use crate::black::BlackHedge;
+pub use crate::black::BlackInversion;
+pub use crate::black::DeltaError;
+pub use crate::black::FixedDelta;
 pub use crate::black::black_forward_delta;
-pub use crate::black::black_otm_price_at_fixed_d1;
 pub use crate::black::black_price;
-pub use crate::black::filter_iv;
-pub use crate::black::implied_s_from_normalized_call;
-pub use crate::black::implied_s_from_time_value;
-pub use crate::black::implied_vol_from_normalized_call;
-pub use crate::black::normalized_call_from_w;
-pub use crate::black::normalized_vega_sigma;
+pub use crate::black::normalized_price;
+pub use crate::black::normalized_vega;
 pub use crate::black::total_variance;
-pub use crate::black::usable_iv;
 
 /// The right to buy or sell the underlying at the strike.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +56,13 @@ impl OptionKind {
         match self {
             Self::Call => (underlying - strike).max(0.0),
             Self::Put => (strike - underlying).max(0.0),
+        }
+    }
+
+    pub(crate) fn sign(self) -> f64 {
+        match self {
+            Self::Call => 1.,
+            Self::Put => -1.,
         }
     }
 }

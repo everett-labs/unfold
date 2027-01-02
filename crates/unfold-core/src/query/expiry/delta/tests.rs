@@ -16,11 +16,10 @@ use approx::assert_abs_diff_eq;
 use unfold_math::norm_cdf;
 use unfold_math::norm_cdf_inv;
 use unfold_math::norm_pdf;
+use unfold_pricing::BlackInversion;
+use unfold_pricing::FixedDelta;
 use unfold_pricing::black_forward_delta;
-use unfold_pricing::black_otm_price_at_fixed_d1;
-use unfold_pricing::implied_s_from_time_value;
 
-use crate::OptionKind;
 use crate::OptionKind::Call;
 use crate::OptionKind::Put;
 use crate::Result;
@@ -30,9 +29,7 @@ use crate::query::expiry::Mixture;
 use crate::query::expiry::Source;
 use crate::query::expiry::delta::Candidate;
 use crate::query::expiry::delta::Query;
-use crate::query::expiry::delta::fixed_d1;
 use crate::query::expiry::delta::intervals;
-use crate::query::expiry::delta::log_moneyness;
 use crate::query::expiry::delta::probe_strikes;
 use crate::query::expiry::delta::representable;
 use crate::query::expiry::delta::spline_cuts;
@@ -75,8 +72,8 @@ fn blended_wing_keeps_the_strict_put_next_to_the_join() -> Result<()> {
     assert!(x < 0.25);
     let vol = e.iv(k)?.unwrap();
     let d = black_forward_delta(Put.pricing(), x, vol * e.maturity().sqrt());
-    let z = fixed_d1(Put, d, 1.)?.unwrap();
-    let query = Query { source, z };
+    let fixed = FixedDelta::from_signed(Put.pricing(), d, 1.).unwrap();
+    let query = Query { source, fixed };
     // Both ratios round to the same intrinsic. Clamping first inflates the wing limit.
     assert_eq!(mix.wing_limit(0.25), query.price(x)?);
     assert!(query.candidates(0.)?.iter().any(|c| c.2 == Some(0.25)));
@@ -97,12 +94,13 @@ fn candidate_search_finds_all_three_crossings_including_the_decreasing_one() -> 
     let e = listed_expiry(surface.view(), 0).unwrap();
     let z = norm_cdf_inv(1.32e-4);
     let source = Source::Mixture(Mixture::Fitted(e));
-    let query = Query { source, z };
+    let fixed = FixedDelta::from_d1(z);
+    let query = Query { source, fixed };
     let roots = query.candidates(e.atm_iv().unwrap_or_default() * e.maturity().sqrt())?;
     assert_eq!(roots.len(), 3);
     let expected = [1.495124056872, 1.667784013444, 1.818866054416];
     for (Candidate(s, _, _, _), expected) in roots.into_iter().zip(expected) {
-        let x = log_moneyness(z, s).exp();
+        let x = fixed.log_moneyness(s).exp();
         assert!((x - expected).abs() < 1e-10);
         let iv = e.iv(x * e.forward())?.unwrap();
         let delta = black_forward_delta(Call.pricing(), x, iv * e.maturity().sqrt());
@@ -126,11 +124,11 @@ fn decreasing_crossing_at_a_continuous_right_join_is_kept() -> Result<()> {
     let e = listed_expiry(surface.view(), 0).unwrap();
     let z = -4.957167309482986;
     let source = Source::Mixture(Mixture::Fitted(e));
-    let query = Query { source, z };
+    let fixed = FixedDelta::from_d1(z);
+    let query = Query { source, fixed };
     let roots = query.candidates(e.atm_iv().unwrap_or_default() * e.maturity().sqrt())?;
     let Candidate(lo, hi, _, jump) = roots.iter().find(|c| c.2 == Some(5.)).unwrap();
-    let residual =
-        |s| black_otm_price_at_fixed_d1(z, s) - query.price(log_moneyness(z, s).exp()).unwrap();
+    let residual = |s| fixed.otm_price(s) - query.price(fixed.log_moneyness(s).exp()).unwrap();
     assert!(!jump && residual(*lo) > 0. && residual(*hi) < 0.);
     Ok(())
 }
@@ -154,7 +152,9 @@ fn stationary_cuts_isolate_three_turns_in_one_span() {
     // but positive in the middle, so finding all turns requires G''.
     let mut cuts = Vec::new();
     let piece = [0., 0.61, -0.9, 1.45 / 3.];
-    stationary_cuts(piece, None, 1., 2., 0., |x, _| cuts.push(x));
+    stationary_cuts(piece, None, 1., 2., FixedDelta::from_d1(0.), |x, _| {
+        cuts.push(x)
+    });
     for root in [1.13273451332208, 1.33559499673896, 1.73898533149943] {
         assert!(cuts.iter().any(|x| (x - root).abs() < 1e-12));
     }
@@ -163,15 +163,22 @@ fn stationary_cuts_isolate_three_turns_in_one_span() {
 #[test]
 fn tiny_span_preserves_the_zero_of_the_scaled_second_derivative() {
     let z = 27.;
-    let a = log_moneyness(z, z).exp();
+    let a = FixedDelta::from_d1(z).minimum_ratio();
     // With width a, c''' = 0.6 / a² overflows while a * c''' is finite.
     let piece = [0., 0., 0., 0.1 * a];
     let mut cuts = Vec::new();
-    stationary_cuts(piece, None, a, 2. * a, z, |x, positive_d2| {
-        if !positive_d2 {
-            cuts.push(x / a);
-        }
-    });
+    stationary_cuts(
+        piece,
+        None,
+        a,
+        2. * a,
+        FixedDelta::from_d1(z),
+        |x, positive_d2| {
+            if !positive_d2 {
+                cuts.push(x / a);
+            }
+        },
+    );
     assert!(cuts.iter().any(|y| (y - 1.583502896657097).abs() < 1e-12));
 }
 
@@ -192,23 +199,13 @@ fn wide_strike_search_follows_both_delta_directions() -> Result<()> {
 }
 
 #[test]
-fn normalization_preserves_the_smaller_tail_before_division() -> Result<()> {
-    let m = 1.3_f64;
-    let d = f64::from_bits(m.to_bits() - 1);
-    let z = -norm_cdf_inv((m - d) / m);
-    assert_eq!(fixed_d1(Call, d, m)?, Some(z));
-    assert_eq!(fixed_d1(OptionKind::Put, -d, m)?, Some(-z));
-    assert_eq!(fixed_d1(Call, f64::from_bits(1), 3.)?, None);
-    Ok(())
-}
-
-#[test]
 fn feasible_intervals_exclude_unrepresentable_strikes_on_both_branches() {
     for (f, z, count) in [(1., -38., 1), (f64::MAX, 3., 1), (1e-300, 20., 2)] {
-        let ranges = intervals(f, z);
+        let fixed = FixedDelta::from_d1(z);
+        let ranges = intervals(f, fixed);
         assert_eq!(ranges.len(), count);
         for (a, b) in ranges {
-            let valid = |s| representable(f, f * log_moneyness(z, s).exp());
+            let valid = |s| representable(f, f * fixed.log_moneyness(s).exp());
             assert!(a < b && valid(a) && valid(b));
             assert!(a == 0. || !valid(f64::from_bits(a.to_bits() - 1)));
             assert!(!valid(f64::from_bits(b.to_bits() + 1)));
@@ -232,7 +229,7 @@ fn mixed_spans_find_three_crossings_on_each_side_of_the_short_spline() -> Result
     // (u - 0.2)(u - 0.5)(u - 0.8) alternates across the three thirds.
     let span = |x: f64, z: f64| {
         let q = (z * z + 2. * x.ln()).sqrt();
-        let level = 2. * black_otm_price_at_fixed_d1(z, (z.abs() - q).abs());
+        let level = 2. * FixedDelta::from_d1(z).otm_price((z.abs() - q).abs());
         let scale = 6. * level;
         let mut piece = [level - 0.08 * scale, 0.66 * scale, -1.5 * scale, scale];
         if x < 1. {
@@ -263,11 +260,12 @@ fn mixed_spans_find_three_crossings_on_each_side_of_the_short_spline() -> Result
         Surface::from_test_curves(&load_fixture("ext_bimodal_event"), vec![narrow, wide], 1e-8);
     let source = Source::Mixture(equal_blend(&surface));
     for (kind, z, a, b) in [(Put, 4., 0.34, 0.36), (Call, -4., 1.64, 1.66)] {
-        let query = Query { source, z };
+        let fixed = FixedDelta::from_d1(z);
+        let query = Query { source, fixed };
         let mut roots = query
             .candidates(0.)?
             .into_iter()
-            .map(|c| log_moneyness(z, c.0).exp())
+            .map(|c| fixed.log_moneyness(c.0).exp())
             .filter(|&x| a < x && x < b)
             .collect::<Vec<_>>();
         roots.sort_unstable_by(f64::total_cmp);
@@ -278,7 +276,7 @@ fn mixed_spans_find_three_crossings_on_each_side_of_the_short_spline() -> Result
                 i,
                 "{kind:?}: {x}"
             );
-            let s = implied_s_from_time_value(x, query.price(x)?);
+            let s = BlackInversion::from_time_value(x, query.price(x)?).width();
             let d = black_forward_delta(kind.pricing(), x, s);
             assert_abs_diff_eq!(d.abs(), norm_cdf(-4.), epsilon = 1e-12);
         }
@@ -327,7 +325,8 @@ fn inner_wings_create_crossings_even_with_bounded_outer_slopes() -> Result<()> {
         (Put, 5.9, [0.1, 0.25, 0.6, 0.8]),
         (Call, -5.5, [1.1, 1.5, 3., 6.]),
     ] {
-        let query = Query { source, z };
+        let fixed = FixedDelta::from_d1(z);
+        let query = Query { source, fixed };
         let roots = query.candidates(0.)?;
         let residual = |x: f64| {
             let q = (z * z + 2. * x.ln()).sqrt();
@@ -339,10 +338,10 @@ fn inner_wings_create_crossings_even_with_bounded_outer_slopes() -> Result<()> {
             assert!(residual(a) * residual(b) < 0., "{z}: {pair:?}");
             let x = roots
                 .iter()
-                .map(|c| log_moneyness(z, c.0).exp())
+                .map(|c| fixed.log_moneyness(c.0).exp())
                 .find(|&x| a < x && x < b)
                 .unwrap_or_else(|| panic!("missing crossing for {kind:?} in {pair:?}"));
-            let s = implied_s_from_time_value(x, query.price(x)?);
+            let s = BlackInversion::from_time_value(x, query.price(x)?).width();
             let delta = black_forward_delta(kind.pricing(), x, s);
             assert_abs_diff_eq!(delta.abs(), norm_cdf(-z.abs()), epsilon = 1e-12);
         }
@@ -428,7 +427,7 @@ fn common_wing_turns_use_both_slopes_even_with_opposite_residuals() {
             residual(b)
         );
         let mut cuts = Vec::new();
-        spline_cuts(mix, z, |x, side| {
+        spline_cuts(mix, FixedDelta::from_d1(z), |x, side| {
             if positive == side && a < x && x < b {
                 cuts.push(x);
             }
