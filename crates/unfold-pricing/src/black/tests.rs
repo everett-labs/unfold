@@ -106,6 +106,21 @@ fn otm_price_preserves_width_when_the_coordinates_round_together() {
 }
 
 #[test]
+fn deep_put_delta_survives_when_call_delta_rounds_to_one() {
+    let x = 0.1;
+    let width = 0.2;
+    let call = black_forward_delta(Call, x, width);
+    let put = black_forward_delta(Put, x, width);
+
+    // Reflect d1 about zero to price the same small tail on the call side.
+    let mirror = (width * width).exp() / x;
+    let reflected = black_forward_delta(Call, mirror, width);
+    assert_eq!(call, 1.);
+    assert!(put < 0.);
+    assert_abs_diff_eq!(reflected / -put, 1., epsilon = 1e-12);
+}
+
+#[test]
 fn signed_delta_preserves_the_smaller_tail_before_division() {
     let m = 1.3_f64;
     let d = f64::from_bits(m.to_bits() - 1);

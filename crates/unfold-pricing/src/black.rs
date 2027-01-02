@@ -433,8 +433,10 @@ impl BlackTerms {
 
     #[inline]
     fn forward_delta(&self, kind: OptionKind) -> f64 {
-        let sign = kind.sign();
-        sign * norm_cdf(sign * self.d1)
+        match kind {
+            Call => norm_cdf(self.d1),
+            Put => -norm_cdf(-self.d1),
+        }
     }
 
     fn premium_adjusted_delta(&self, kind: OptionKind) -> f64 {
