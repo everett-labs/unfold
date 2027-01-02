@@ -30,15 +30,6 @@ pub(crate) enum ScheduleOrder {
     Reverse,
 }
 
-impl ScheduleOrder {
-    fn index(self, n: usize, step: usize) -> usize {
-        match self {
-            Self::Forward => step,
-            Self::Reverse => n - 1 - step,
-        }
-    }
-}
-
 /// Number of host workers to use for at most `max_jobs` independent tasks.
 ///
 /// Returns `0` when `max_jobs == 0`, at most `1` on WebAssembly, and otherwise
@@ -124,6 +115,15 @@ pub(crate) fn map_slice<J: Sync, T: Send>(items: &[J], f: impl Fn(&J) -> T + Syn
         ScheduleOrder::Forward,
         |idx| f(&items[idx]),
     )
+}
+
+impl ScheduleOrder {
+    fn index(self, n: usize, step: usize) -> usize {
+        match self {
+            Self::Forward => step,
+            Self::Reverse => n - 1 - step,
+        }
+    }
 }
 
 #[cfg(test)]

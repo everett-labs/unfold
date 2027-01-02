@@ -431,12 +431,6 @@ pub(super) struct ForwardAnchor {
     pub(super) weight: f64,
 }
 
-impl ForwardAnchor {
-    fn is_active(&self) -> bool {
-        self.weight > 0.0
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct Interval {
     pub(super) pair_tick: f64,
@@ -449,29 +443,6 @@ pub(super) struct Interval {
     pub(super) risk: f64,
     pub(super) time_value: f64,
     pub(super) reliability: f64,
-}
-
-impl Interval {
-    fn is_active(&self) -> bool {
-        self.reliability > 0.0
-    }
-
-    // Unbounded ends participate in intersections but never generate sweep edges.
-    fn lo(&self) -> f64 {
-        self.lower.unwrap_or(f64::NEG_INFINITY)
-    }
-
-    fn hi(&self) -> f64 {
-        self.upper.unwrap_or(f64::INFINITY)
-    }
-
-    fn prepaid(&self, discount: f64) -> Option<f64> {
-        self.midpoint.map(|m| m + discount * self.strike)
-    }
-
-    fn observed(&self, d: f64) -> Option<(f64, f64)> {
-        Some((self.strike, self.midpoint? / d))
-    }
 }
 
 // A deep call exercised just before a payment and a deep put exercised
@@ -517,6 +488,35 @@ impl ForwardReference {
             | Self::SpotAnchor(forward)
             | Self::SpotFallback(forward) => forward,
         }
+    }
+}
+
+impl ForwardAnchor {
+    fn is_active(&self) -> bool {
+        self.weight > 0.0
+    }
+}
+
+impl Interval {
+    fn is_active(&self) -> bool {
+        self.reliability > 0.0
+    }
+
+    // Unbounded ends participate in intersections but never generate sweep edges.
+    fn lo(&self) -> f64 {
+        self.lower.unwrap_or(f64::NEG_INFINITY)
+    }
+
+    fn hi(&self) -> f64 {
+        self.upper.unwrap_or(f64::INFINITY)
+    }
+
+    fn prepaid(&self, discount: f64) -> Option<f64> {
+        self.midpoint.map(|m| m + discount * self.strike)
+    }
+
+    fn observed(&self, d: f64) -> Option<(f64, f64)> {
+        Some((self.strike, self.midpoint? / d))
     }
 }
 
