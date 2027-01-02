@@ -289,7 +289,11 @@ fn earlier_put_exercise_identifies_funding_without_a_terminal_discount() -> Resu
     rows.retain(|q| q.row.strike >= 115.);
     assert_eq!(rows.len(), 4);
     let (local, common) = expiry_discount_information(rows, None);
+    // Fixing the terminal forward cannot reveal more funding information
+    // when both puts have already exercised.
+    let (_, pinned) = expiry_discount_information(rows, Some(0.));
     let scale = (at.times[1] * at.d[1] * RATE_DEADBAND).powi(2);
+    assert_abs_diff_eq!(common * scale, pinned * scale, epsilon = 1e-10);
     assert!(
         common * scale > 1. && local * scale < 1.,
         "information {local}, {common}"

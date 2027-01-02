@@ -424,6 +424,8 @@ impl<'a> DeliverySchedule<'a> {
 fn tangent_price_is_finite(price: &TangentPrice) -> bool {
     let g = price.gradient;
     price.price.is_finite()
+        && price.black.forward.is_finite()
+        && price.black.volatility.is_finite()
         && g.spot.is_finite()
         && g.forward.is_finite()
         && g.discount.is_finite()

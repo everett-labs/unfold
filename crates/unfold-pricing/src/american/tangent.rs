@@ -263,6 +263,7 @@ impl Tangent {
             earlier_payments: earlier.payments,
             price: total.value,
             gradient: total.grad,
+            black: reference.grad,
             floor_active,
         })
     }
@@ -302,6 +303,8 @@ pub struct TangentPrice {
     pub price: f64,
     /// Derivative of the premium, or of the binding exercise floor.
     pub gradient: ExerciseGradient,
+    /// Gradient of the Black control subtracted from the tree price.
+    pub black: ExerciseGradient,
     /// Earlier knots in delivery order. Empty columns are identically zero.
     pub earlier_discounts: Vec<f64>,
     pub earlier_forwards: Vec<f64>,
