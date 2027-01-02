@@ -635,7 +635,7 @@ fn rejects_smooth_carry(
         // The call must be cheaper than smooth continuation even across
         // the executable spread and three ticks of combined quote noise.
         sigma.is_finite()
-            && tree.price(OptionKind::Call.pricing(), k, sigma).american
+            && tree.price(OptionKind::Call.pricing(), k, sigma).american()
                 > c.ask.0 + 3. * call.tick.hypot(put.tick)
     })
 }

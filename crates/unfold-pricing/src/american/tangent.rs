@@ -28,7 +28,6 @@ use crate::american::tangent::forward::Earlier;
 use crate::american::tangent::forward::TangentLattice;
 use crate::american::tangent::forward::Trace;
 use crate::american::tangent::jet::Jet;
-use crate::american::tangent::spot::SpotSchedule;
 use crate::american::tree::ExerciseTree;
 use crate::american::tree::TreeSchedule;
 use crate::black::MIN_VARIANCE;
@@ -42,7 +41,7 @@ pub use crate::american::tangent::spot::DividendSpec;
 pub use crate::american::tangent::spot::SpotKnot;
 
 pub struct Tangent {
-    pub tree: ExerciseTree,
+    tree: ExerciseTree,
     underlying: Underlying,
     lattice: Option<TangentLattice>,
     spot_adjoint: Option<SpotAdjoint>,
@@ -63,17 +62,16 @@ impl Tangent {
         knots: Vec<SpotKnot>,
         dividends: impl Iterator<Item = DividendSpec>,
     ) -> Self {
-        let spot = SpotSchedule {
-            has_published_payment: knots.get(expiry).is_some_and(|knot| knot.published),
-            escrow: Jet::default(),
-            knots,
-            expiry,
-            schedule,
-            spot: Jet::spot(tree.floor.underlying),
-        };
         let (lattice, spot_adjoint) = match &tree.lattice {
             Some(grid) => {
-                let (lattice, input) = TangentLattice::spot(grid, spot, dividends);
+                let (lattice, input) = TangentLattice::spot(
+                    grid,
+                    tree.floor.underlying,
+                    expiry,
+                    schedule,
+                    knots,
+                    dividends,
+                );
                 let adjoint = input.map(|input| SpotAdjoint::new(&lattice.steps, input));
                 (Some(lattice), adjoint)
             }
@@ -106,6 +104,10 @@ impl Tangent {
             lattice,
             spot_adjoint: None,
         }
+    }
+
+    pub fn tree(&self) -> &ExerciseTree {
+        &self.tree
     }
 
     /// The supplied European value is independent of the tree's Black control.
@@ -206,13 +208,13 @@ impl Tangent {
                 } else {
                     earlier.discounts = slopes
                         .into_iter()
-                        .zip(&lattice.earlier)
-                        .map(|(slope, path)| {
+                        .zip(lattice.earlier_controls())
+                        .map(|(slope, control)| {
                             corrected(
                                 Jet::with_discount(root.american.value, slope),
                                 Jet::with_discount(
                                     root.european.value,
-                                    root.european.value * path.control,
+                                    root.european.value * control,
                                 ),
                                 Jet::constant(immediate.value),
                                 Jet::constant(reference.value),

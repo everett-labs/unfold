@@ -94,7 +94,7 @@ fn nonfinite_strikes_invalidate_prices_without_a_lattice() {
     assert!(tree.lattice.is_none());
     for strike in [f64::NAN, f64::INFINITY] {
         for kind in [Call, Put] {
-            assert!(tree.price(kind, strike, 0.2).american.is_nan());
+            assert!(tree.price(kind, strike, 0.2).american().is_nan());
             assert!(tree.exercise_premium(kind, strike, 0.2).is_nan());
         }
     }
@@ -103,11 +103,11 @@ fn nonfinite_strikes_invalidate_prices_without_a_lattice() {
 #[test]
 fn signed_zero_strikes_have_identical_prices_and_gradients() {
     let tree = futures_inputs(100.0, 1.0, 0.05, 75).prepare();
-    let discount = tree.discount;
+    let discount = tree.discount();
     let tangent = Tangent::futures(tree, None, discount);
     for kind in [Call, Put] {
         let black = black_price(kind, 100.0, 0.0, 1.0, 0.2, discount);
-        let price = |strike| tangent.tree.price(kind, strike, 0.2).american;
+        let price = |strike| tangent.tree().price(kind, strike, 0.2).american();
         let result = |strike| tangent.price(kind, strike, 0.2, black).unwrap();
         assert_eq!(price(-0.0), price(0.0));
         assert_eq!(result(-0.0), result(0.0));
@@ -119,7 +119,7 @@ fn overflowing_terminal_spots_invalidate_uniform_and_refined_prices() {
     let inputs = || futures_inputs(100.0, 6.0, 0.05, 4096);
     for tree in [inputs().prepare(), inputs().prepare_refined()] {
         for kind in [Call, Put] {
-            assert!(tree.price(kind, 90.0, 5.0).american.is_nan());
+            assert!(tree.price(kind, 90.0, 5.0).american().is_nan());
             assert!(tree.exercise_premium(kind, 90.0, 5.0).is_nan());
         }
     }
@@ -131,17 +131,24 @@ fn scalar_and_tangent_share_both_taper_branches() {
     // a premium above the roundoff threshold.
     for (rate, sigma, weighted) in [(1e-6, 0.011, true), (1e-13, 0.008, false)] {
         let tree = futures_inputs(1.05, 1.0, rate, 2).prepare();
-        let intrinsic = Call.intrinsic(tree.forward, 1.0);
+        let intrinsic = Call.intrinsic(tree.forward(), 1.0);
         let root = tree.lattice.as_ref().unwrap().rollback(Call, 1.0, sigma);
-        let taper = Taper::new(1.0, root.american, root.european, intrinsic);
+        let taper = Taper::new(1.0, root.american(), root.european, intrinsic);
         assert!(matches!(
             (taper, weighted),
             (Taper::Weighted { .. }, true) | (Taper::Full, false)
         ));
-        let black = black_price(Call, tree.forward, 1.0, tree.maturity, sigma, tree.discount);
-        let scalar = tree.price(Call, 1.0, sigma).american;
-        assert!((intrinsic.max(black)..=tree.forward).contains(&scalar));
-        let discount = tree.discount;
+        let black = black_price(
+            Call,
+            tree.forward(),
+            1.0,
+            tree.maturity(),
+            sigma,
+            tree.discount(),
+        );
+        let scalar = tree.price(Call, 1.0, sigma).american();
+        assert!((intrinsic.max(black)..=tree.forward()).contains(&scalar));
+        let discount = tree.discount();
         let tangent = Tangent::futures(tree, None, discount);
         let result = tangent.price(Call, 1.0, sigma, black).unwrap();
         assert_eq!(result.price, scalar);
@@ -205,8 +212,8 @@ fn refined_root_keeps_both_american_children_and_the_european_control() {
             let price = tree.price(kind, k, 0.2);
             assert!(price.premium() > 0.0);
             assert_abs_diff_eq!(
-                price.american,
-                reference.price(kind, k, 0.2).american,
+                price.american(),
+                reference.price(kind, k, 0.2).american(),
                 epsilon = tol
             );
         }
@@ -240,12 +247,12 @@ fn cash_at_a_front_substep_or_join_is_paid_exactly_once() {
     for time in [1.0 / 300.0, t_join, t_join + 1e-6] {
         let (discount, escrow, tree) = make(time);
         assert_abs_diff_eq!(
-            tree.price(Call, 60.0, 0.01).american,
+            tree.price(Call, 60.0, 0.01).american(),
             100.0 - 60.0 * discount,
             epsilon = 1e-5
         );
         assert_abs_diff_eq!(
-            tree.price(Put, 140.0, 0.01).american,
+            tree.price(Put, 140.0, 0.01).american(),
             140.0 * discount - escrow,
             epsilon = 1e-5
         );
@@ -257,8 +264,8 @@ fn cash_at_a_front_substep_or_join_is_paid_exactly_once() {
     for sigma in [0.15, 0.25, 0.35] {
         for k in [95.0, 105.0, 115.0, 125.0, 135.0] {
             for kind in [Call, Put] {
-                let p_at = at_join.price(kind, k, sigma).american;
-                let p_past = past_join.price(kind, k, sigma).american;
+                let p_at = at_join.price(kind, k, sigma).american();
+                let p_past = past_join.price(kind, k, sigma).american();
                 assert_abs_diff_eq!(p_past, p_at, epsilon = 1e-3);
             }
         }
@@ -289,8 +296,11 @@ fn off_grid_carry_schedule_knot_preserves_exercise_value() {
             variance_clock: variances.as_ref().map(|vars| (&times[..], &vars[..])),
             min_steps: 75,
         };
-        let refined = inputs().prepare_refined().price(Put, strike, 0.01).american;
-        let coarse = inputs().prepare().price(Put, strike, 0.01).american;
+        let refined = inputs()
+            .prepare_refined()
+            .price(Put, strike, 0.01)
+            .american();
+        let coarse = inputs().prepare().price(Put, strike, 0.01).american();
         assert_abs_diff_eq!(refined, expected, epsilon = 1e-8);
         if index == Some(36.) {
             assert_abs_diff_eq!(coarse, expected, epsilon = 1e-8);

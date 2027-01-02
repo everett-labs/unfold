@@ -165,8 +165,9 @@ impl Tangent {
         european: f64,
     ) -> Result<f64> {
         let right = kind.pricing();
-        let american = european + self.0.tree.exercise_premium(right, strike, sigma);
-        let floor = self.0.tree.exercise_floor(right, strike);
+        let tree = self.0.tree();
+        let american = european + tree.exercise_premium(right, strike, sigma);
+        let floor = tree.exercise_floor(right, strike);
         let premium = american.max(floor) - european;
         if !american.is_finite() || !floor.is_finite() || !premium.is_finite() {
             bail!(UnfoldError::solver_failure(
@@ -437,7 +438,7 @@ fn tangent_price_is_finite(price: &TangentPrice) -> bool {
 impl Tangent {
     // Expose the underlying tree only to tests that compare tangent and scalar rollbacks.
     pub(crate) fn tree(&self) -> &ExerciseTree {
-        &self.0.tree
+        self.0.tree()
     }
 }
 

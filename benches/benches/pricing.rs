@@ -191,9 +191,15 @@ fn futures_tangent() -> Tangent {
 }
 
 fn tangent_quote(tangent: Tangent) -> (Tangent, f64) {
-    let tree = &tangent.tree;
-    let european =
-        unfold_pricing::black_price(KIND, tree.forward, STRIKE, MATURITY, SIGMA, tree.discount);
+    let tree = tangent.tree();
+    let european = unfold_pricing::black_price(
+        KIND,
+        tree.forward(),
+        STRIKE,
+        MATURITY,
+        SIGMA,
+        tree.discount(),
+    );
     (tangent, european)
 }
 

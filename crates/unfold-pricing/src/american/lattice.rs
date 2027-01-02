@@ -23,7 +23,7 @@ use crate::black::black_price;
 use crate::black::black_slopes;
 
 pub struct TreePrices {
-    pub american: f64,
+    american: f64,
     european: f64,
 }
 
@@ -32,6 +32,10 @@ impl TreePrices {
         american: f64::NAN,
         european: f64::NAN,
     };
+
+    pub fn american(&self) -> f64 {
+        self.american
+    }
 
     pub fn premium(&self) -> f64 {
         finite_max(self.american - self.european, 0.0)

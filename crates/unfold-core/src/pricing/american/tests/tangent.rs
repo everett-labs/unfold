@@ -115,7 +115,7 @@ impl Case {
         let reference = tangent
             .tree()
             .price(kind.pricing(), strike, self.sigma)
-            .american;
+            .american();
         let black = black_price(
             kind,
             self.forward,
@@ -372,7 +372,10 @@ fn exercise_taper_preserves_prices_and_gradients_across_price_units() -> crate::
             }
             .build();
             let european = black_price(Call, forward, strike, 1.0, sigma, discount);
-            let scalar = tangent.tree().price(Call.pricing(), strike, sigma).american;
+            let scalar = tangent
+                .tree()
+                .price(Call.pricing(), strike, sigma)
+                .american();
             let result = tangent.price(Call, strike, sigma, european)?;
             assert_eq!(result.price, scalar, "strike={strike} discount={discount}");
             let g = result.gradient;
@@ -477,16 +480,16 @@ fn check_earlier(
     let scalar = tree.price(kind.pricing(), strike, sigma);
     let black = black_price(
         kind,
-        tree.forward,
+        tree.forward(),
         strike,
-        tree.maturity,
+        tree.maturity(),
         sigma,
-        tree.discount,
+        tree.discount(),
     );
     let result = tangent.price(kind, strike, sigma, black + 1.).unwrap();
     let context = format!("{kind:?} K={strike} sigma={sigma} steps={steps} expiry={expiry}");
     assert!(!result.floor_active, "{context} {result:?}");
-    assert_abs_diff_eq!(result.price, scalar.american + 1., epsilon = 1e-12);
+    assert_abs_diff_eq!(result.price, scalar.american() + 1., epsilon = 1e-12);
 
     // The target Black price and supplied European stay fixed. Rebuild the
     // scalar tree, including its dividends and exercise floor, after every bump.
@@ -505,7 +508,7 @@ fn check_earlier(
             let carry = carry(&bumped);
             let schedule = DeliverySchedule::Spot(tree_schedule(&carry, &times));
             let tree = from_carry(&carry, expiry, &schedule, clock, steps);
-            tree.price(kind.pricing(), strike, sigma).american
+            tree.price(kind.pricing(), strike, sigma).american()
         };
         let check = |name: &str, actual: f64, h: f64, bump: &dyn Fn(f64) -> f64| {
             let fd = (bump(h) - bump(-h)) / (2. * h);
@@ -545,7 +548,10 @@ fn prepaid_gradients_follow_the_same_relative_floor_across_price_units() -> crat
         let strike = 1.2 * unit;
         let sigma = 0.35;
         let black = black_price(Put, forward, strike, 1.0, sigma, 0.75);
-        let scalar = tangent.tree().price(Put.pricing(), strike, sigma).american;
+        let scalar = tangent
+            .tree()
+            .price(Put.pricing(), strike, sigma)
+            .american();
         let result = tangent.price(Put, strike, sigma, black)?;
         assert_eq!(result.price, scalar, "unit={unit}");
         let g = result.gradient;
@@ -738,7 +744,8 @@ fn tangent_uses_the_same_fitted_variance_clock_as_pricing() -> crate::Result<()>
     let iv = surface.expiry(2).unwrap().iv(110.0)?.unwrap();
     let fitted = market.for_expiry(2, 12).price(Put.pricing(), 110.0, iv);
     assert!(
-        (calendar.tree().price(Put.pricing(), 110.0, iv).american - fitted.american).abs() > 1e-8
+        (calendar.tree().price(Put.pricing(), 110.0, iv).american() - fitted.american()).abs()
+            > 1e-8
     );
     Ok(())
 }
@@ -766,7 +773,7 @@ fn scaling_the_entire_variance_clock_preserves_exercise_prices() {
         let reprice = |w: &[f64]| {
             from_carry(&carry, 2, &schedule, Some((&times, w)), steps)
                 .price(kind.pricing(), strike, sigma)
-                .american
+                .american()
         };
         assert_abs_diff_eq!(
             reprice(&vars),
@@ -858,10 +865,17 @@ fn check_scalar(surface: &Surface, indices: impl IntoIterator<Item = usize>) -> 
         let tangent = market.tangent_for_expiry(j, 12);
         for (kind, k) in [(Call, 95.0), (Put, 110.0)] {
             let sigma = surface.expiry(j).unwrap().iv(k)?.unwrap();
-            let black = black_price(kind, tree.forward, k, tree.maturity, sigma, tree.discount);
+            let black = black_price(
+                kind,
+                tree.forward(),
+                k,
+                tree.maturity(),
+                sigma,
+                tree.discount(),
+            );
             let result = tangent.price(kind, k, sigma, black).unwrap();
             let ordinary = tree.price(kind.pricing(), k, sigma);
-            assert_abs_diff_eq!(result.price, ordinary.american, epsilon = 1e-12);
+            assert_abs_diff_eq!(result.price, ordinary.american(), epsilon = 1e-12);
         }
     }
     Ok(())
@@ -915,7 +929,7 @@ fn tiny_futures_clocks_use_calendar_time_for_every_exercise_date() {
         let calendar = build(&times);
         let usable = build(&[0., 2e-13, 2e-12]);
         for kind in [Call, Put] {
-            let price = |t: &Tangent| t.tree().price(kind.pricing(), 100., 0.20).american;
+            let price = |t: &Tangent| t.tree().price(kind.pricing(), 100., 0.20).american();
             let expected = price(&calendar);
             for near in [1e-13, 9.9e-13] {
                 let tiny = build(&[0., near, 1e-12]);
