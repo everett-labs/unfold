@@ -93,7 +93,7 @@ fn shuffle<T: PartialEq + Clone>(items: &mut [T]) {
 
 fn check_price_units(chain: OptionChain) -> Result<()> {
     let base = unfold(&chain)?;
-    for factor in [10.0, 0.01, 0.7] {
+    for factor in [10.0, 0.01, 0.7, 1e-12, 1e12] {
         let changed = unfold(&scale_chain(chain.clone(), factor))?;
         compare_fit(
             &base,
@@ -118,7 +118,7 @@ fn binary_rescaling_preserves_the_american_fit_exactly() -> unfold_core::Result<
     let chain = load_fixture("syn_american_discrete_div");
     let base = unfold(&chain)?;
     assert_eq!(base.surface.expiries().len(), chain.expiries.len());
-    for factor in [1. / 128., 1024.] {
+    for factor in [2.0_f64.powi(-50), 1. / 128., 1024., 2.0_f64.powi(50)] {
         let changed = unfold(&scale_chain(chain.clone(), factor))?;
         assert_eq!(changed.surface.expiries().len(), chain.expiries.len());
         for (a, b) in base.surface.expiries().zip(changed.surface.expiries()) {

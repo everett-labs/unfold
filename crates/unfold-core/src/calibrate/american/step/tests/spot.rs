@@ -244,16 +244,31 @@ fn spot_discount_information_projects_out_the_terminal_forward() -> Result<()> {
     let probe = fit(&chain, at, &CONFIG)?;
     let mut quotes = spot_step(&probe, &reference, SUPPORT).prepare(&mut Qp::default())?;
     let rows = &mut quotes[2];
-    let (local, common) = expiry_discount_information(rows, 0.);
+    let (local, common) = expiry_discount_information(rows, None);
     assert!(local > 0. && common > 0., "information {local}, {common}");
     for q in rows.iter_mut() {
         let shift = at.f[2] / at.d[2] * q.df;
         q.local_dd -= shift;
         q.common_dd -= shift;
     }
-    let (a, b) = expiry_discount_information(rows, 0.);
+    let (a, b) = expiry_discount_information(rows, None);
     approx::assert_relative_eq!(a, local, max_relative = 1e-12);
     approx::assert_relative_eq!(b, common, max_relative = 1e-12);
+
+    // An arbitrarily weak forward prior matches `None` without collapsing the
+    // strike normalization scale; a subnormal exact pin stays finite without NaN.
+    let (weak_local, weak_common) = expiry_discount_information(rows, Some(1e30));
+    approx::assert_relative_eq!(weak_local, local, max_relative = 1e-12);
+    approx::assert_relative_eq!(weak_common, common, max_relative = 1e-12);
+
+    let (pin_local, pin_common) = expiry_discount_information(rows, Some(1e-320));
+    assert!(
+        pin_local.is_finite()
+            && pin_common.is_finite()
+            && pin_local >= local
+            && pin_common >= common,
+        "pinned=({pin_local}, {pin_common}) unpinned=({local}, {common})"
+    );
     Ok(())
 }
 
@@ -273,7 +288,7 @@ fn earlier_put_exercise_identifies_funding_without_a_terminal_discount() -> Resu
     let rows = &mut quotes[1];
     rows.retain(|q| q.row.strike >= 115.);
     assert_eq!(rows.len(), 4);
-    let (local, common) = expiry_discount_information(rows, 0.);
+    let (local, common) = expiry_discount_information(rows, None);
     let scale = (at.times[1] * at.d[1] * RATE_DEADBAND).powi(2);
     assert!(
         common * scale > 1. && local * scale < 1.,

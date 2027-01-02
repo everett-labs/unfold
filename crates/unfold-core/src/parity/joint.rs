@@ -202,7 +202,7 @@ fn scaled_pairs(data: &ParityData, chain: &PreparedChain<'_>) -> Result<Vec<Scal
         let mut support = 0.;
         for pair in active {
             let weight = pair.reliability;
-            let distance = log_ratio(pair.raw_strike, reference_raw).abs();
+            let distance = log_ratio(slice.raw_strike(pair), reference_raw).abs();
             let strike_qp = to_qp(pair.strike);
             let lower = pair.lower.map(to_qp);
             let upper = pair.upper.map(to_qp);

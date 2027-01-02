@@ -19,6 +19,7 @@ use std::sync::LazyLock;
 use std::sync::OnceLock;
 
 use exn::bail;
+use unfold_math::BinaryScale;
 use unfold_math::clamp_to;
 use unfold_math::log_ratio;
 use unfold_math::median;
@@ -762,19 +763,19 @@ impl<'a> Step<'a> {
     fn funding_information(&self, j: usize, rows: &[LinearQuote<'_>], tick: f64) -> (f64, f64) {
         let chain = self.probe.chain;
         let at = self.current.carry();
-        let pub_prec = if self.spot.is_none() {
+        let public_forward_std = if self.spot.is_none() {
             match at.sources[j] {
                 JointFit {
                     public_forward_weight: Some(w),
                     ..
-                } if w > 0.0 => chain.expiries[j].public_forward.map_or(0.0, |price| {
+                } if w > 0.0 => chain.expiries[j].public_forward.map(|price| {
                     let sigma = tick.max(0.0005 * price);
-                    (w / 10000.0) / (sigma * sigma)
+                    sigma / (w / 10000.0).sqrt()
                 }),
-                _ => 0.0,
+                _ => None,
             }
         } else {
-            0.0
+            None
         };
         // Compare quote information to the prior in its own units.
         // The pilot penalty acts directly on D with Hessian 2w.
@@ -783,7 +784,7 @@ impl<'a> Step<'a> {
         } else {
             (2. * PILOT_DISCOUNT_WEIGHT).sqrt().recip()
         };
-        let (local, common) = expiry_discount_information(rows, pub_prec);
+        let (local, common) = expiry_discount_information(rows, public_forward_std);
         (local * scale * scale, common * scale * scale)
     }
 
@@ -1092,24 +1093,24 @@ impl<'a> Step<'a> {
                 .max(0.0005 * at.s0)
                 .max(0.02 * target_pv)
                 .max(0.5 * local_noise);
-            let mut info_pv: f64 = linear[j]
+            let mut info: f64 = linear[j]
                 .iter()
                 .filter(|q| q.weight > 0.0 && q.dpay != 0.0)
-                .map(|q| q.weight * (q.dpay / q.noise).powi(2))
+                .map(|q| q.weight * (q.dpay * (scale / q.noise)).powi(2))
                 .sum();
             if j > 0 {
-                let prev = expiry_parity_precision(&linear[j - 1], at.f[j - 1]);
-                let curr = expiry_parity_precision(&linear[j], at.f[j]);
+                let prev = expiry_parity_info(&linear[j - 1], at.f[j - 1], scale);
+                let curr = expiry_parity_info(&linear[j], at.f[j], scale);
                 if prev > 0.0 && curr > 0.0 {
-                    info_pv += 1.0 / (1.0 / prev + 1.0 / curr);
+                    info += 1.0 / (1.0 / prev + 1.0 / curr);
                 }
             } else {
-                let front = expiry_parity_precision(&linear[0], at.f[0]);
+                let front = expiry_parity_info(&linear[0], at.f[0], scale);
                 if front > 0.0 {
-                    info_pv += 0.5 * front;
+                    info += 0.5 * front;
                 }
             }
-            let info = (info_pv * scale * scale).min(100.0);
+            let info = info.min(100.0);
             let weight = DIVIDEND_PRIOR_BASE_WEIGHT / (1.0 + info + 0.5 * info * info);
             windows.push(DividendWindowPrior {
                 expiry: j,
@@ -2872,11 +2873,26 @@ impl<'a> LinearQuote<'a> {
 
 // Project paired call/put Jacobians perpendicular to their common European
 // smile response to measure the expiry's Fisher information on the discount.
-fn expiry_discount_information(rows: &[LinearQuote<'_>], public_forward_prec: f64) -> (f64, f64) {
+fn expiry_discount_information(
+    rows: &[LinearQuote<'_>],
+    public_forward_std: Option<f64>,
+) -> (f64, f64) {
+    let unit = BinaryScale::from_max(rows.iter().map(|q| q.row.strike));
     // Stream the two discount columns through the same Givens rotations.
     // Subtracting the squared projection from the unprojected information
     // would lose precision when the funding column is nearly parallel to F.
-    let mut forward_norm = public_forward_prec.sqrt();
+    let mut forward_norm = public_forward_std.map_or(0.0, |std| {
+        if !std.is_finite() || std < 0.0 {
+            0.0
+        } else {
+            let normalized = unit.normalize(std);
+            if normalized <= 1e-150 {
+                f64::INFINITY
+            } else {
+                1.0 / normalized
+            }
+        }
+    });
     let mut projected = [0.; 2];
     let mut information = [0.; 2];
     for w in rows.windows(2) {
@@ -2893,16 +2909,16 @@ fn expiry_discount_information(rows: &[LinearQuote<'_>], public_forward_prec: f6
         // (never current-iterate residuals) so freezing the prior on an
         // unconverged pilot iterate cannot attenuate clean tight pairs.
         let (sa_noise, sb_noise) = pair.raw_leg_noises();
-        let noise = (b.slope * sa_noise)
-            .hypot(a.slope * sb_noise)
-            .max(pair.half * (a.slope + b.slope) * 0.5)
+        let noise = (b.slope * unit.normalize(sa_noise))
+            .hypot(a.slope * unit.normalize(sb_noise))
+            .max(unit.normalize(pair.half) * (a.slope + b.slope) * 0.5)
             .max(1e-12);
         let weight = 1.0 / noise;
         let x = (a.df * b.slope - b.df * a.slope) * weight;
         let norm = forward_norm.hypot(x);
-        // A pair with zero forward sensitivity already lies in the
-        // orthogonal complement, even before the first nonzero pivot.
-        let (cos, sin) = if norm == 0. {
+        // A pair with zero forward sensitivity (or an exact forward pin)
+        // already lies in the orthogonal complement, without +inf/+inf NaN.
+        let (cos, sin) = if norm == 0. || forward_norm.is_infinite() {
             (1., 0.)
         } else {
             (forward_norm / norm, x / norm)
@@ -2912,7 +2928,7 @@ fn expiry_discount_information(rows: &[LinearQuote<'_>], public_forward_prec: f6
             .into_iter()
             .enumerate()
         {
-            let y = (da * b.slope - db * a.slope) * weight;
+            let y = (unit.normalize(da) * b.slope - unit.normalize(db) * a.slope) * weight;
             let residual = cos * y - sin * projected[i];
             information[i] += residual * residual;
             projected[i] = cos * projected[i] + sin * y;
@@ -2922,11 +2938,13 @@ fn expiry_discount_information(rows: &[LinearQuote<'_>], public_forward_prec: f6
     (information[0], information[1])
 }
 
-// Measure near-ATM put-call parity precision at one expiry using raw quote
-// spreads, attenuating mispriced outlier pairs the same way as
-// `expiry_discount_information`.
-fn expiry_parity_precision(rows: &[LinearQuote<'_>], forward: f64) -> f64 {
-    let mut prec = 0.0;
+// Measure dimensionless near-ATM put-call parity information at one expiry
+// relative to `scale` using raw quote spreads, attenuating mispriced outlier
+// pairs the same way as `expiry_discount_information`.
+fn expiry_parity_info(rows: &[LinearQuote<'_>], forward: f64, scale: f64) -> f64 {
+    let unit = BinaryScale::from_max([scale, forward]);
+    let scale_norm = unit.normalize(scale);
+    let mut info = 0.0;
     for w in rows.windows(2) {
         let (a, b) = (&w[0], &w[1]);
         if (a.row.strike - forward).abs() > 0.15 * forward {
@@ -2940,17 +2958,21 @@ fn expiry_parity_precision(rows: &[LinearQuote<'_>], forward: f64) -> f64 {
             continue;
         }
         let (sa_noise, sb_noise) = pair.raw_leg_noises();
-        let noise = sa_noise.hypot(sb_noise).max(pair.half).max(1e-12);
+        let noise = unit
+            .normalize(sa_noise)
+            .hypot(unit.normalize(sb_noise))
+            .max(unit.normalize(pair.half))
+            .max(1e-12);
         let err = (a.value - b.value - pair.mid).abs();
-        let inv_noise = if err > pair.half + 2.0 * (a.row.tick + b.row.tick) {
-            pair_weight.sqrt() / noise
+        let ratio = if err > pair.half + 2.0 * (a.row.tick + b.row.tick) {
+            pair_weight.sqrt() * (scale_norm / noise)
         } else {
-            1.0 / noise
+            scale_norm / noise
         };
-        prec += inv_noise * inv_noise;
+        info += ratio * ratio;
     }
 
-    prec
+    info
 }
 
 fn record_loss(qp: &mut Qp, pending: &mut Vec<PendingLoss>, loss: PendingLoss, active: bool) {

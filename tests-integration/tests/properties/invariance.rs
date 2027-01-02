@@ -248,7 +248,15 @@ fn scale_invariance_holds_across_randomized_chains() {
         let (mut rng, ctx) = case(Stream::Scale, i);
         let chain = paired_chain(&mut rng, Comparison::Scale);
         let original = checked(fit_surface(&chain, &ctx), &ctx);
-        let scale = *rng.choose(&[10.0, 100.0, 1000.0, 0.01]);
+        let scale = *rng.choose(&[
+            1e-15,
+            2.0_f64.powi(-50),
+            0.01,
+            10.0,
+            1000.0,
+            2.0_f64.powi(50),
+            1e15,
+        ]);
         let ctx = format!("{ctx} {:?} scale={scale}", chain.spec);
         let chain = scale_chain(chain, scale);
         let changed = checked(fit_surface(&chain, &ctx), &ctx);
