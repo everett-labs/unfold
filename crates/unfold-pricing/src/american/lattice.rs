@@ -58,8 +58,24 @@ impl TreePrices {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Resolution {
+    Uniform,
+    Refined,
+}
+
+impl Resolution {
+    pub(super) fn resolve(self, steps: usize) -> Self {
+        // The front patch must fit the effective grid budget.
+        match self {
+            Self::Refined if steps < FINE => Self::Uniform,
+            _ => self,
+        }
+    }
+}
+
 pub(super) struct Lattice {
-    pub(super) fine_steps: usize,
+    pub(super) resolution: Resolution,
     pub(super) escrowed_spot: f64,
     pub(super) escrow_pv: f64,
     pub(super) variance_dt: f64,
@@ -122,7 +138,7 @@ impl Lattice {
     }
 
     fn rollback(&self, kind: OptionKind, strike: f64, sigma: f64) -> TreePrices {
-        if self.fine_steps > 0 {
+        if self.resolution == Resolution::Refined {
             return self.refined(kind, strike, sigma);
         }
         let log_up = finite_max(sigma * self.variance_dt.sqrt(), self.min_log_jump);
@@ -192,7 +208,7 @@ impl Lattice {
         let mut up = jump.exp();
         let mut down = 1.0 / up;
         let last = self.steps.len() - 1;
-        let join = self.fine_steps;
+        let join = FINE;
         let mut width = last - join + join / 2 + 3;
         let mut spots = vec![0.0; width];
         let mut european = vec![0.0; width];

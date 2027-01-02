@@ -25,6 +25,7 @@ use crate::american::lattice::ExerciseEvent;
 use crate::american::lattice::FINE;
 use crate::american::lattice::FRONT;
 use crate::american::lattice::Lattice;
+use crate::american::lattice::Resolution;
 use crate::american::lattice::Step;
 use crate::american::lattice::TerminalKnot;
 use crate::american::lattice::TreePrices;
@@ -145,14 +146,14 @@ pub struct TreeInputs<'a> {
 
 impl TreeInputs<'_> {
     pub fn prepare(self) -> ExerciseTree {
-        self.build(false)
+        self.build(Resolution::Uniform)
     }
 
     pub fn prepare_refined(self) -> ExerciseTree {
-        self.build(true)
+        self.build(Resolution::Refined)
     }
 
-    fn build(mut self, refine: bool) -> ExerciseTree {
+    fn build(mut self, requested: Resolution) -> ExerciseTree {
         let t = self.maturity;
         let discount = if t <= 1e-10 {
             (-self.rate * t).exp()
@@ -203,7 +204,7 @@ impl TreeInputs<'_> {
             discount,
             lattice: (self.min_steps >= 2 && t > 1e-10).then(|| {
                 let steps = self.effective_steps();
-                self.lattice(escrowed_spot, pv, steps, refine)
+                self.lattice(escrowed_spot, pv, steps, requested.resolve(steps))
             }),
         }
     }
@@ -219,13 +220,17 @@ impl TreeInputs<'_> {
         }
     }
 
-    fn lattice(mut self, escrowed_spot: f64, pv: f64, n_coarse: usize, refine: bool) -> Lattice {
+    fn lattice(
+        mut self,
+        escrowed_spot: f64,
+        pv: f64,
+        n_coarse: usize,
+        resolution: Resolution,
+    ) -> Lattice {
         let variance_dt = self.maturity / n_coarse as f64;
-        // The front patch should fit within the requested grid budget.
-        let (fine_steps, start) = if refine && n_coarse >= FINE {
-            (FINE, FRONT)
-        } else {
-            (0, 0)
+        let (fine_steps, start) = match resolution {
+            Resolution::Uniform => (0, 0),
+            Resolution::Refined => (FINE, FRONT),
         };
         // Map each point through the variance clock before assigning events.
         // A carry knot or dividend can land exactly on a refined date.
@@ -291,11 +296,11 @@ impl TreeInputs<'_> {
         if !self.dividends.is_empty() {
             self.add_dividends(&levels, &mut steps, pv);
         }
-        if fine_steps > 0 {
+        if resolution == Resolution::Refined {
             self.add_schedule_knots(&levels, &mut steps, pv);
         }
         Lattice {
-            fine_steps,
+            resolution,
             escrowed_spot,
             escrow_pv: pv,
             variance_dt,
