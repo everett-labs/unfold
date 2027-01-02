@@ -51,8 +51,8 @@ jobs:
       - uses: actions/cache@v5
         with:
           path: fuzz/corpus
-          key: fuzz-corpus-${{ runner.os }}-${{ github.run_id }}
-          restore-keys: fuzz-corpus-${{ runner.os }}-
+          key: fuzz-corpus-v2-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-v2-${{ runner.os }}-
 
       - name: Run libFuzzer targets
         id: targets

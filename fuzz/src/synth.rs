@@ -91,7 +91,7 @@ pub struct Market<'a> {
 impl Market<'_> {
     /// The tree evolves the ex-dividend asset. Add remaining cash back at each exercise date.
     pub fn crr_american(&self, kind: OptionKind, strike: f64, vol: f64) -> f64 {
-        const N: usize = 36;
+        const N: usize = 48;
         let dt = self.maturity / N as f64;
         let discount = (-self.rate * dt).exp();
         let up = (vol * dt.sqrt()).exp();

@@ -18,6 +18,7 @@ use arbitrary::Result;
 use arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
 use unfold_core::DeclaredDividend;
+use unfold_core::Engine;
 use unfold_core::ExpiryQuotes;
 use unfold_core::FitConfig;
 use unfold_core::OptionChain;
@@ -84,10 +85,26 @@ fn generate(u: &mut Unstructured<'_>) -> Result<(OptionChain, FitConfig)> {
         f64::from(u.int_in_range(5..=25)?) / 100.0
     };
     cfg.spline.anchor_weight = edge(u, 1.0)?;
-    cfg.american.min_tree_steps = 50;
-    cfg.american.max_iterations = 12;
+    cfg.spline.noise_floor_vp = edge(u, 0.5)?;
+    if u.ratio(1, 10)? {
+        cfg.spline.max_intervals = *u.choose(&[0, 1, 24, 10_000])?;
+    }
+    cfg.american.min_tree_steps = if u.ratio(1, 10)? {
+        *u.choose(&[0, 1, 50, 4_097])?
+    } else {
+        50
+    };
+    cfg.american.max_iterations = if u.ratio(1, 10)? {
+        *u.choose(&[0, 1, 12])?
+    } else {
+        12
+    };
+    cfg.american.tolerance_ticks = edge(u, 0.1)?;
 
     let mut chain = OptionChain::new(spec, edge(u, 0.01)?, vec![]);
+    if u.ratio(1, 4)? {
+        chain.label = Some(String::from("FUZZ"));
+    }
     if u.arbitrary()? {
         chain.spot_ref = Some(edge(u, 100.0)?);
     }
@@ -134,7 +151,14 @@ fuzz_target!(|data: &[u8]| {
     let Ok((chain, cfg)) = generate(&mut Unstructured::new(data)) else {
         return;
     };
-    match unfold_with(&chain, &cfg) {
+    let _ = chain.validate();
+    let _ = serde_json::to_vec(&chain);
+    let fit_res = if data.first().is_some_and(|&b| b % 4 == 0) {
+        Engine::new(cfg).and_then(|engine| engine.fit(&chain))
+    } else {
+        unfold_with(&chain, &cfg)
+    };
+    match fit_res {
         Err(err) => assert!(
             err.expiry_indices()
                 .iter()
