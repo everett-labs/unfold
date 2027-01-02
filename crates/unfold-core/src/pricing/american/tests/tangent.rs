@@ -1061,3 +1061,33 @@ fn rejects_tree_sizes_with_unrepresentable_triangular_storage() {
         assert!(validate_trace(steps).is_err());
     }
 }
+
+#[test]
+fn overflowing_tree_rejects_tangent_price_and_opposite_premium() {
+    // 1100 steps over 20 years at sigma = 5.0 overflows terminal spot ratios
+    // (1100 * 5 * sqrt(20 / 1100) ~= 742 > ln(f64::MAX)), while ITM strikes
+    // carry positive exercise floors that bare f64::max would otherwise return.
+    let tangent = Case {
+        maturity: 20.0,
+        steps: 1_100,
+        ..FUTURES
+    }
+    .build();
+    for (kind, strike) in [(Call, 80.0), (Put, 120.0)] {
+        let european = black_price(kind, FUTURES.forward, strike, 20.0, 0.23, FUTURES.discount);
+        let ok_price = tangent.price(kind, strike, 0.23, european).unwrap();
+        let ok_premium = tangent
+            .early_exercise_premium(kind, strike, 0.23, european)
+            .unwrap();
+        assert!(ok_price.price.is_finite() && ok_price.price >= european);
+        assert!(ok_premium.is_finite() && ok_premium > 0.0);
+
+        let err_price = tangent.price(kind, strike, 5.0, european).unwrap_err();
+        assert_eq!(err_price.kind(), crate::ErrorKind::SolverFailure);
+
+        let err_premium = tangent
+            .early_exercise_premium(kind, strike, 5.0, european)
+            .unwrap_err();
+        assert_eq!(err_premium.kind(), crate::ErrorKind::SolverFailure);
+    }
+}
