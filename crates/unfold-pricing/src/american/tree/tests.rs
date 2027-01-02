@@ -25,9 +25,11 @@ use crate::american::TreePrices;
 use crate::american::TreeSchedule;
 use crate::american::grid::DriftModel;
 use crate::american::grid::FINE;
+use crate::american::lattice::Roots;
 use crate::american::lattice::rollback;
 use crate::american::tree::Taper;
 use crate::american::tree::TreeInputs;
+use crate::american::tree::corrected;
 use crate::black::black_price;
 
 #[test]
@@ -36,7 +38,8 @@ fn nonfinite_roots_invalidate_premium_and_correction() {
         for (american, european) in [(bad, bad), (bad, 1.0), (1.0, bad)] {
             let prices = TreePrices { american, european };
             assert!(prices.premium().is_nan());
-            assert!(prices.corrected(1.0, 0.5, 100.0).is_nan());
+            let root = Roots { american, european };
+            assert!(corrected(root, 1.0, 0.5, 100.0).is_nan());
         }
     }
 }
@@ -134,12 +137,12 @@ fn immediate_exercise_tapers_the_correction_relative_to_contract_value() {
         let gap = 64.0 * f64::EPSILON * unit;
         for (strike, intrinsic, correction) in [(1., 0.5, 0.), (2., 0.5, gap), (1., 2., gap)] {
             let intrinsic = intrinsic * unit;
-            let prices = TreePrices {
+            let root = Roots {
                 american: intrinsic,
                 european: intrinsic - gap,
             };
             assert_eq!(
-                prices.corrected(intrinsic, intrinsic, strike * unit),
+                corrected(root, intrinsic, intrinsic, strike * unit),
                 intrinsic + correction,
                 "unit={unit} strike={strike} intrinsic={intrinsic}"
             );

@@ -22,11 +22,11 @@ use crate::american::grid::CashDividend;
 use crate::american::grid::DriftModel;
 use crate::american::grid::Grid;
 use crate::american::grid::Resolution;
-use crate::american::grid::VarianceClock;
 use crate::american::grid::finite_max;
 use crate::american::grid::payoff;
 use crate::american::lattice::MAX_VOL;
 use crate::american::lattice::MIN_VOL;
+use crate::american::lattice::Roots;
 use crate::american::lattice::rollback;
 use crate::black::black_price;
 
@@ -98,14 +98,14 @@ impl ExerciseTree {
             || finite_max(european, intrinsic),
             |grid| {
                 let root = rollback(grid, kind, strike, sigma.clamp(MIN_VOL, MAX_VOL));
-                TreePrices::new(root.american, root.european).corrected(european, intrinsic, strike)
+                corrected(root, european, intrinsic, strike)
             },
         );
         let american = self
             .earlier_exercises(kind, strike, sigma)
             .fold(american, |value, (_, exercise)| finite_max(value, exercise));
         let american = finite_max(american, self.exercise_floor(kind, strike));
-        TreePrices::new(american, european)
+        TreePrices { american, european }
     }
 
     pub fn exercise_premium(&self, kind: OptionKind, strike: f64, sigma: f64) -> f64 {
@@ -154,7 +154,7 @@ impl TreeInputs<'_> {
     }
 
     fn build(self, requested: Resolution) -> ExerciseTree {
-        let mut carry = Carry {
+        let prepared = Carry {
             underlying: self.underlying,
             forward: self.forward,
             maturity: self.maturity,
@@ -162,24 +162,15 @@ impl TreeInputs<'_> {
             yield_rate: self.yield_rate,
             dividends: self.dividends,
             drift: self.drift,
-        };
-        let t = self.maturity;
-        let discount = if t <= 1e-10 {
-            (-self.rate * t).exp()
-        } else {
-            carry.discount(t)
-        };
-        let (escrowed_spot, pv) = carry.apply_dividends();
-        let clock = VarianceClock::usable(self.variance_clock);
-        let earlier_variance_times = carry.earlier_variance_times(clock);
+        }
+        .prepare(self.min_steps, requested, self.variance_clock);
         ExerciseTree {
-            earlier_variance_times,
+            earlier_variance_times: prepared.earlier_variance_times,
             floor: ExerciseFloor::immediate(self.underlying),
-            forward: carry.forward,
-            maturity: t,
-            discount,
-            grid: (self.min_steps >= 2 && t > 1e-10)
-                .then(|| carry.build_grid(escrowed_spot, pv, self.min_steps, requested, clock)),
+            forward: prepared.forward,
+            maturity: self.maturity,
+            discount: prepared.discount,
+            grid: prepared.grid,
         }
     }
 }
@@ -233,22 +224,6 @@ impl TreePrices {
     pub fn premium(&self) -> f64 {
         finite_max(self.american - self.european, 0.0)
     }
-
-    fn new(american: f64, european: f64) -> Self {
-        Self { american, european }
-    }
-
-    /// Correct the lattice's European pricing error. Taper the correction
-    /// as immediate exercise becomes optimal.
-    fn corrected(&self, black: f64, intrinsic: f64, strike: f64) -> f64 {
-        let weight = match Taper::new(strike, self.american, self.european, intrinsic) {
-            Taper::Weighted { excess, sum } => excess / sum,
-            Taper::Full => 1.0,
-            Taper::Invalid => return f64::NAN,
-        };
-        let corrected = self.american + weight * (black - self.european);
-        finite_max(corrected, finite_max(intrinsic, black))
-    }
 }
 
 pub(super) enum Taper {
@@ -272,6 +247,18 @@ impl Taper {
             Self::Full
         }
     }
+}
+
+/// Correct the lattice's European pricing error. Taper the correction
+/// as immediate exercise becomes optimal.
+fn corrected(root: Roots, black: f64, intrinsic: f64, strike: f64) -> f64 {
+    let weight = match Taper::new(strike, root.american, root.european, intrinsic) {
+        Taper::Weighted { excess, sum } => excess / sum,
+        Taper::Full => 1.0,
+        Taper::Invalid => return f64::NAN,
+    };
+    let corrected = root.american + weight * (black - root.european);
+    finite_max(corrected, finite_max(intrinsic, black))
 }
 
 #[cfg(test)]

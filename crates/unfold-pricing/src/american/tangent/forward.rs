@@ -26,7 +26,6 @@ use crate::american::grid::MIN_STEP_DISCOUNT;
 use crate::american::grid::MIN_STEP_GROWTH;
 use crate::american::grid::TreeSchedule;
 use crate::american::lattice::MIN_PROB;
-use crate::american::lattice::last_continuation;
 use crate::american::tangent::jet::Jet;
 use crate::american::tangent::spot::DividendSpec;
 use crate::american::tangent::spot::Payment;
@@ -89,7 +88,8 @@ impl TangentLattice {
             .map(discounted)
             .collect();
         let last_knots: Vec<_> = grid
-            .last_knots
+            .terminal
+            .knots
             .iter()
             .map(|knot| discounted(knot.time))
             .collect();
@@ -254,7 +254,7 @@ impl TangentLattice {
         let terminal = &self.steps[last].node;
         let cash = terminal.cash(kind);
         let discount = terminal.discount;
-        let volatility = sigma.value * (grid.variance_dt / grid.last_dt).sqrt();
+        let volatility = grid.terminal.volatility(sigma.value, grid.variance_dt);
         let mut trace = record_trace
             .then(|| {
                 Trace::new(
@@ -281,20 +281,22 @@ impl TangentLattice {
                 };
                 return Ok((invalid, Vec::new(), None));
             }
-            let value = last_continuation(grid, kind, strike, spot.value, volatility);
+            let value = grid
+                .terminal
+                .continuation(kind, strike, spot.value, volatility);
             let forward = spot * terminal.growth;
             let (delta, density) = delta_and_density(
                 kind,
                 strike / forward.value,
-                volatility * grid.last_dt.sqrt(),
+                volatility * grid.terminal.dt.sqrt(),
             );
             let european = forward.map(value, discount.value * delta)
                 + discount.map(0.0, value / discount.value)
                 + sigma.map(0.0, forward.value * discount.value * density * scale);
             let mut continuation = european;
             let mut chosen = None;
-            for (k, knot) in grid.last_knots.iter().enumerate() {
-                let scale = (knot.var_fraction * grid.variance_dt).sqrt();
+            for (k, knot) in grid.terminal.knots.iter().enumerate() {
+                let scale = knot.scale(grid.variance_dt);
                 let s = sigma.value * scale;
                 let value = knot.value(kind, strike, spot.value, s);
                 let (delta, vega) = knot.slopes(kind, strike, spot.value, s);

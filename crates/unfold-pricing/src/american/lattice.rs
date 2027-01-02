@@ -15,12 +15,11 @@
 //! Broadie–Detemple binomial Black–Scholes rollback. The final interval is
 //! analytic. Earlier intervals compare continuation with available exercise.
 
-use unfold_math::norm_cdf;
-
 use crate::OptionKind;
 use crate::american::grid::FINE;
 use crate::american::grid::Grid;
 use crate::american::grid::Resolution;
+use crate::american::grid::Step;
 use crate::american::grid::finite_max;
 use crate::american::grid::payoff;
 
@@ -41,196 +40,214 @@ impl Roots {
 }
 
 pub(super) fn rollback(grid: &Grid, kind: OptionKind, strike: f64, sigma: f64) -> Roots {
-    if grid.resolution == Resolution::Refined {
-        return refined(grid, kind, strike, sigma);
-    }
-    let log_up = finite_max(sigma * grid.variance_dt.sqrt(), grid.min_log_jump);
-    let up = log_up.exp();
-    let down = 1.0 / up;
-    let n = grid.steps.len();
-    let last = n - 1;
-    let last_vol = sigma * (grid.variance_dt / grid.last_dt).sqrt();
-    let mut spots = vec![0.0; n];
-    let mut european = vec![0.0; n];
-    let mut american = vec![0.0; n];
-
-    // At N−1 there are N nodes. j counts upward moves, so the spot
-    // excluding escrow is S*₀ uʲ d^(N−1−j) with d = 1/u.
-    let cash = grid.steps[last].exercise_cash(kind);
-    for j in 0..n {
-        let spot = grid.escrowed_spot * ((2.0 * j as f64 - last as f64) * log_up).exp();
-        if !spot.is_finite() {
-            return Roots::INVALID;
-        }
-        let continuation = last_continuation(grid, kind, strike, spot, last_vol);
-        let exercise = payoff(kind, spot + cash, strike);
-        spots[j] = spot;
-        european[j] = continuation;
-        american[j] = finite_max(
-            with_terminal_exercise(grid, kind, strike, spot, sigma, continuation),
-            exercise,
-        );
-    }
-
-    // Visit nodes from low to high so both children are still available
-    // when their parent overwrites the lower child.
-    for (i, step) in grid.steps[..last].iter().enumerate().rev() {
-        let p = ((step.growth - down) / (up - down)).clamp(MIN_PROB, 1.0 - MIN_PROB);
-        let discounted_up = step.discount * p;
-        let discounted_down = step.discount * (1.0 - p);
-        let cash = step.exercise_cash(kind);
-        // Split the regular rollback from the sparse ex-date sweep.
-        // With no inner event iterator the sibling updates vectorize.
-        for j in 0..=i {
-            let spot = spots[j + 1] * down;
-            spots[j] = spot;
-            european[j] = discounted_up * european[j + 1] + discounted_down * european[j];
-            let value = discounted_up * american[j + 1] + discounted_down * american[j];
-            let exercise = payoff(kind, spot + cash, strike);
-            american[j] = finite_max(value, exercise);
-        }
-        for event in &step.events {
-            let cash = event.exercise_cash(kind);
-            for j in 0..=i {
-                let at_event = spots[j] * event.growth + cash;
-                let exercise = event.discount * payoff(kind, at_event, strike);
-                american[j] = finite_max(american[j], exercise);
-            }
-        }
-    }
-    Roots {
-        american: american[0],
-        european: european[0],
+    let log_jump = finite_max(sigma * grid.variance_dt.sqrt(), grid.min_log_jump);
+    let rollback = Rollback {
+        grid,
+        kind,
+        strike,
+        sigma,
+        log_jump,
+        coarse: Jump::new(log_jump),
+        terminal_vol: grid.terminal.volatility(sigma, grid.variance_dt),
+    };
+    match grid.resolution {
+        Resolution::Uniform => rollback.uniform(),
+        Resolution::Refined => rollback.refined(),
     }
 }
 
-/// Black–Scholes over the last calendar interval, with volatility
-/// rescaled to spend exactly one step's variance.
-#[inline]
-pub(super) fn last_continuation(
-    grid: &Grid,
+struct Rollback<'a> {
+    grid: &'a Grid,
     kind: OptionKind,
     strike: f64,
-    spot: f64,
     sigma: f64,
-) -> f64 {
-    let dt = grid.last_dt;
-    let r = grid.last_rate;
-    let q = grid.last_yield;
-    let discount = (-r * dt).exp();
-    let yield_discount = (-q * dt).exp();
-    // Both signs of zero have the same payoff. Dividing by -0.0
-    // would send a negative infinity into the logarithm.
-    if strike == 0.0 {
-        return match kind {
-            OptionKind::Call => spot * yield_discount,
-            OptionKind::Put => 0.0,
-        };
-    }
-    let s = sigma * dt.sqrt();
-    let d1 = ((spot / strike).ln() + (r - q) * dt) / s + 0.5 * s;
-    let d2 = d1 - s;
-    match kind {
-        OptionKind::Call => spot * yield_discount * norm_cdf(d1) - strike * discount * norm_cdf(d2),
-        OptionKind::Put => {
-            strike * discount * norm_cdf(-d2) - spot * yield_discount * norm_cdf(-d1)
-        }
-    }
+    log_jump: f64,
+    coarse: Jump,
+    terminal_vol: f64,
 }
 
-// Resolve the first exercise decisions on a finer grid. At the
-// join 4J fine moves span 2J coarse moves, plus two cubic guards.
-fn refined(grid: &Grid, kind: OptionKind, strike: f64, sigma: f64) -> Roots {
-    let jump = finite_max(sigma * grid.variance_dt.sqrt(), grid.min_log_jump);
-    let mut up = jump.exp();
-    let mut down = 1.0 / up;
-    let last = grid.steps.len() - 1;
-    let join = FINE;
-    let mut width = last - join + join / 2 + 3;
-    let mut spots = vec![0.0; width];
-    let mut european = vec![0.0; width];
-    let mut american = vec![0.0; width];
-    let mut gaps = vec![0.0; width];
-    let cash = grid.steps[last].exercise_cash(kind);
-    let last_vol = sigma * (grid.variance_dt / grid.last_dt).sqrt();
-    for j in 0..width {
+impl Rollback<'_> {
+    fn terminal_node(&self, j: usize, width: usize) -> Option<TerminalNode> {
+        let grid = self.grid;
         let moves = 2.0 * j as f64 - (width - 1) as f64;
-        spots[j] = grid.escrowed_spot * (moves * jump).exp();
-        if !spots[j].is_finite() {
-            return Roots::INVALID;
+        let spot = grid.escrowed_spot * (moves * self.log_jump).exp();
+        if !spot.is_finite() {
+            return None;
         }
-        european[j] = last_continuation(grid, kind, strike, spots[j], last_vol);
-        american[j] = with_terminal_exercise(grid, kind, strike, spots[j], sigma, european[j]);
-        gaps[j] = payoff(kind, spots[j] + cash, strike) - american[j];
+        let european = grid
+            .terminal
+            .continuation(self.kind, self.strike, spot, self.terminal_vol);
+        Some(TerminalNode { spot, european })
     }
-    exercise(&mut american, &gaps);
-    for (i, step) in grid.steps[..last].iter().enumerate().rev() {
-        if i + 1 == join {
-            debug_assert_eq!(width, join / 2 + 3);
 
-            refine(&mut american, up);
-            refine(&mut european, up);
-            width = join + 1;
-            up = (0.5 * jump).exp();
-            down = 1.0 / up;
-            let join_step = &grid.steps[join];
-            let cash = join_step.exercise_cash(kind);
-            for (j, s) in spots[..width].iter_mut().enumerate() {
-                *s = grid.escrowed_spot * ((j as f64 - join as f64 / 2.0) * jump).exp();
-                // The cubic stencil has negative outer weights. Restore
-                // all admissible alternatives at inserted midpoints, including
-                // any off-grid events attached to the join interval.
-                if j % 2 == 1 {
-                    let mut floor = finite_max(european[j], payoff(kind, *s + cash, strike));
-                    for event in &join_step.events {
-                        let at_event = *s * event.growth + event.exercise_cash(kind);
-                        floor = finite_max(floor, event.discount * payoff(kind, at_event, strike));
-                    }
-                    american[j] = finite_max(american[j], floor);
+    // Earlier listed expiries are available only to the American leg.
+    fn with_terminal_exercise(&self, node: &TerminalNode) -> f64 {
+        let grid = self.grid;
+        let knots = &grid.terminal.knots;
+        knots.iter().fold(node.european, |value, knot| {
+            let s = self.sigma * knot.scale(grid.variance_dt);
+            finite_max(value, knot.value(self.kind, self.strike, node.spot, s))
+        })
+    }
+
+    fn uniform(&self) -> Roots {
+        let grid = self.grid;
+        let kind = self.kind;
+        let strike = self.strike;
+        let down = self.coarse.down;
+        let n = grid.steps.len();
+        let last = n - 1;
+        let mut spots = vec![0.0; n];
+        let mut european = vec![0.0; n];
+        let mut american = vec![0.0; n];
+
+        // At N−1 there are N nodes. j counts upward moves, so the spot
+        // excluding escrow is S*₀ uʲ d^(N−1−j) with d = 1/u.
+        let cash = grid.steps[last].exercise_cash(kind);
+        for j in 0..n {
+            let Some(node) = self.terminal_node(j, n) else {
+                return Roots::INVALID;
+            };
+            let exercise = payoff(kind, node.spot + cash, strike);
+            spots[j] = node.spot;
+            european[j] = node.european;
+            american[j] = finite_max(self.with_terminal_exercise(&node), exercise);
+        }
+
+        // Visit nodes from low to high so both children are still available
+        // when their parent overwrites the lower child.
+        for (i, step) in grid.steps[..last].iter().enumerate().rev() {
+            let (du, dd) = self.coarse.weights(step);
+            let cash = step.exercise_cash(kind);
+            // Split the regular rollback from the sparse ex-date sweep.
+            // With no inner event iterator the sibling updates vectorize.
+            for j in 0..=i {
+                let spot = spots[j + 1] * down;
+                spots[j] = spot;
+                european[j] = du * european[j + 1] + dd * european[j];
+                let value = du * american[j + 1] + dd * american[j];
+                let exercise = payoff(kind, spot + cash, strike);
+                american[j] = finite_max(value, exercise);
+            }
+            for event in &step.events {
+                let cash = event.exercise_cash(kind);
+                for j in 0..=i {
+                    let at_event = spots[j] * event.growth + cash;
+                    let exercise = event.discount * payoff(kind, at_event, strike);
+                    american[j] = finite_max(american[j], exercise);
                 }
             }
         }
-        width -= 1;
-        let p = ((step.growth - down) / (up - down)).clamp(MIN_PROB, 1.0 - MIN_PROB);
-        let du = step.discount * p;
-        let dd = step.discount * (1.0 - p);
-        let cash = step.exercise_cash(kind);
-        for j in 0..width {
-            spots[j] = spots[j + 1] * down;
-            european[j] = du * european[j + 1] + dd * european[j];
-            american[j] = du * american[j + 1] + dd * american[j];
-            gaps[j] = payoff(kind, spots[j] + cash, strike) - american[j];
-        }
-        exercise(&mut american[..width], &gaps[..width]);
-        for event in &step.events {
-            let cash = event.exercise_cash(kind);
-            for j in 0..width {
-                let at_event = spots[j] * event.growth + cash;
-                gaps[j] = event.discount * payoff(kind, at_event, strike) - american[j];
-            }
-            exercise(&mut american[..width], &gaps[..width]);
+        Roots {
+            american: american[0],
+            european: european[0],
         }
     }
-    Roots {
-        american: american[0],
-        european: european[0],
+
+    // At the join 4J fine moves span 2J coarse moves, plus two cubic guards.
+    fn refined(&self) -> Roots {
+        let grid = self.grid;
+        let kind = self.kind;
+        let strike = self.strike;
+        let mut jump = self.coarse;
+        let last = grid.steps.len() - 1;
+        let mut width = last - FINE + FINE / 2 + 3;
+        let mut spots = vec![0.0; width];
+        let mut european = vec![0.0; width];
+        let mut american = vec![0.0; width];
+        let mut gaps = vec![0.0; width];
+        let cash = grid.steps[last].exercise_cash(kind);
+        for j in 0..width {
+            let Some(node) = self.terminal_node(j, width) else {
+                return Roots::INVALID;
+            };
+            spots[j] = node.spot;
+            european[j] = node.european;
+            american[j] = self.with_terminal_exercise(&node);
+            gaps[j] = payoff(kind, node.spot + cash, strike) - american[j];
+        }
+        exercise(&mut american, &gaps);
+        for (i, step) in grid.steps[..last].iter().enumerate().rev() {
+            if i + 1 == FINE {
+                debug_assert_eq!(width, FINE / 2 + 3);
+                jump = self.join(&mut spots, &mut american, &mut european);
+                width = FINE + 1;
+            }
+            width -= 1;
+            let (du, dd) = jump.weights(step);
+            let cash = step.exercise_cash(kind);
+            for j in 0..width {
+                spots[j] = spots[j + 1] * jump.down;
+                european[j] = du * european[j + 1] + dd * european[j];
+                american[j] = du * american[j + 1] + dd * american[j];
+                gaps[j] = payoff(kind, spots[j] + cash, strike) - american[j];
+            }
+            exercise(&mut american[..width], &gaps[..width]);
+            for event in &step.events {
+                let cash = event.exercise_cash(kind);
+                for j in 0..width {
+                    let at_event = spots[j] * event.growth + cash;
+                    gaps[j] = event.discount * payoff(kind, at_event, strike) - american[j];
+                }
+                exercise(&mut american[..width], &gaps[..width]);
+            }
+        }
+        Roots {
+            american: american[0],
+            european: european[0],
+        }
+    }
+
+    fn join(&self, spots: &mut [f64], american: &mut [f64], european: &mut [f64]) -> Jump {
+        refine(american, self.coarse.up);
+        refine(european, self.coarse.up);
+        let fine = Jump::new(0.5 * self.log_jump);
+        let step = &self.grid.steps[FINE];
+        let kind = self.kind;
+        let strike = self.strike;
+        let cash = step.exercise_cash(kind);
+        for (j, spot) in spots[..=FINE].iter_mut().enumerate() {
+            let moves = j as f64 - FINE as f64 / 2.0;
+            *spot = self.grid.escrowed_spot * (moves * self.log_jump).exp();
+            // The cubic stencil has negative outer weights. Restore all
+            // admissible alternatives at inserted midpoints, including
+            // off-grid events attached to the join interval.
+            if j % 2 == 1 {
+                let mut floor = finite_max(european[j], payoff(kind, *spot + cash, strike));
+                for event in &step.events {
+                    let at_event = *spot * event.growth + event.exercise_cash(kind);
+                    floor = finite_max(floor, event.discount * payoff(kind, at_event, strike));
+                }
+                american[j] = finite_max(american[j], floor);
+            }
+        }
+        fine
     }
 }
 
-// Exercising at a listed expiry is available only to the American leg.
-fn with_terminal_exercise(
-    grid: &Grid,
-    kind: OptionKind,
-    strike: f64,
+struct TerminalNode {
     spot: f64,
-    sigma: f64,
-    continuation: f64,
-) -> f64 {
-    grid.last_knots.iter().fold(continuation, |value, knot| {
-        let s = sigma * (knot.var_fraction * grid.variance_dt).sqrt();
-        finite_max(value, knot.value(kind, strike, spot, s))
-    })
+    european: f64,
 }
+
+#[derive(Clone, Copy)]
+struct Jump {
+    up: f64,
+    down: f64,
+}
+
+impl Jump {
+    fn new(log_jump: f64) -> Self {
+        let up = log_jump.exp();
+        Self { up, down: 1.0 / up }
+    }
+
+    fn weights(self, step: &Step) -> (f64, f64) {
+        let p = ((step.growth - self.down) / (self.up - self.down)).clamp(MIN_PROB, 1.0 - MIN_PROB);
+        (step.discount * p, step.discount * (1.0 - p))
+    }
+}
+
 // Average max(g,0) for a linear exercise gap g with a symmetric
 // triangular kernel. Half the harmonic mean of opposing gaps gives
 // the half-cell change for a centred crossing and limits steep slopes.

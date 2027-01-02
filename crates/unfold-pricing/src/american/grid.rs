@@ -18,6 +18,7 @@
 use unfold_math::interp_clamped;
 use unfold_math::interp_clamped_by;
 use unfold_math::monotone_lerp;
+use unfold_math::norm_cdf;
 
 use crate::OptionKind;
 use crate::black::MIN_VARIANCE;
@@ -112,10 +113,50 @@ pub(super) struct Grid {
     pub(super) min_log_jump: f64,
     pub(super) steps: Vec<Step>,
     pub(super) end_time: f64,
-    pub(super) last_dt: f64,
-    pub(super) last_rate: f64,
-    pub(super) last_yield: f64,
-    pub(super) last_knots: Vec<TerminalKnot>,
+    pub(super) terminal: Terminal,
+}
+
+/// Analytic continuation and earlier exercise dates in the final interval.
+pub(super) struct Terminal {
+    pub(super) dt: f64,
+    rate: f64,
+    yield_rate: f64,
+    pub(super) knots: Vec<TerminalKnot>,
+}
+
+impl Terminal {
+    /// Spend exactly one coarse step's variance over this calendar interval.
+    pub(super) fn volatility(&self, sigma: f64, variance_dt: f64) -> f64 {
+        sigma * (variance_dt / self.dt).sqrt()
+    }
+
+    #[inline]
+    pub(super) fn continuation(&self, kind: OptionKind, strike: f64, spot: f64, sigma: f64) -> f64 {
+        let dt = self.dt;
+        let r = self.rate;
+        let q = self.yield_rate;
+        let discount = (-r * dt).exp();
+        let yield_discount = (-q * dt).exp();
+        // Both signs of zero have the same payoff. Dividing by -0.0
+        // would send a negative infinity into the logarithm.
+        if strike == 0.0 {
+            return match kind {
+                OptionKind::Call => spot * yield_discount,
+                OptionKind::Put => 0.0,
+            };
+        }
+        let s = sigma * dt.sqrt();
+        let d1 = ((spot / strike).ln() + (r - q) * dt) / s + 0.5 * s;
+        let d2 = d1 - s;
+        match kind {
+            OptionKind::Call => {
+                spot * yield_discount * norm_cdf(d1) - strike * discount * norm_cdf(d2)
+            }
+            OptionKind::Put => {
+                strike * discount * norm_cdf(-d2) - spot * yield_discount * norm_cdf(-d1)
+            }
+        }
+    }
 }
 
 /// Discount and expected growth over a single calendar interval.
@@ -167,6 +208,10 @@ pub(super) struct TerminalKnot {
 }
 
 impl TerminalKnot {
+    pub(super) fn scale(&self, variance_dt: f64) -> f64 {
+        (self.var_fraction * variance_dt).sqrt()
+    }
+
     pub(super) fn value(&self, kind: OptionKind, strike: f64, spot: f64, s: f64) -> f64 {
         let payoff = if s * s <= MIN_VARIANCE {
             payoff(kind, spot, strike)
@@ -199,6 +244,13 @@ impl TerminalKnot {
 // its log jump. Keep the analytic final interval on the coarse mesh.
 pub(super) const FINE: usize = 4 * FRONT;
 
+pub(super) struct PreparedGrid {
+    pub(super) forward: f64,
+    pub(super) discount: f64,
+    pub(super) earlier_variance_times: Vec<f64>,
+    pub(super) grid: Option<Grid>,
+}
+
 pub(super) struct Carry<'a> {
     pub(super) underlying: f64,
     pub(super) forward: f64,
@@ -210,14 +262,37 @@ pub(super) struct Carry<'a> {
 }
 
 impl Carry<'_> {
-    pub(super) fn discount(&self, time: f64) -> f64 {
+    pub(super) fn prepare(
+        mut self,
+        min_steps: usize,
+        requested: Resolution,
+        variance_clock: Option<(&[f64], &[f64])>,
+    ) -> PreparedGrid {
+        let t = self.maturity;
+        let discount = if t <= 1e-10 {
+            (-self.rate * t).exp()
+        } else {
+            self.discount(t)
+        };
+        let escrow = self.apply_dividends();
+        let clock = VarianceClock::usable(variance_clock);
+        PreparedGrid {
+            forward: self.forward,
+            discount,
+            earlier_variance_times: self.earlier_variance_times(clock),
+            grid: (min_steps >= 2 && t > 1e-10)
+                .then(|| self.build_grid(escrow, min_steps, requested, clock)),
+        }
+    }
+
+    fn discount(&self, time: f64) -> f64 {
         match self.drift.discount_schedule() {
             Some(curve) => curve.discount(time),
             None => (-self.rate * time).exp(),
         }
     }
 
-    pub(super) fn apply_dividends(&mut self) -> (f64, f64) {
+    fn apply_dividends(&mut self) -> Escrow {
         let t = self.maturity;
         self.dividends
             .retain(|d| d.time > 0.0 && d.time < t && d.amount > 0.0);
@@ -239,10 +314,13 @@ impl Carry<'_> {
             self.yield_rate =
                 self.rate - (self.forward / escrowed_spot).max(1e-12).ln() / t.max(1e-8);
         }
-        (escrowed_spot, pv)
+        Escrow {
+            spot: escrowed_spot,
+            pv,
+        }
     }
 
-    pub(super) fn earlier_variance_times(&self, clock: Option<VarianceClock<'_>>) -> Vec<f64> {
+    fn earlier_variance_times(&self, clock: Option<VarianceClock<'_>>) -> Vec<f64> {
         let t = self.maturity;
         match self.drift {
             DriftModel::Futures {
@@ -262,10 +340,9 @@ impl Carry<'_> {
         }
     }
 
-    pub(super) fn build_grid(
+    fn build_grid(
         mut self,
-        escrowed_spot: f64,
-        pv: f64,
+        escrow: Escrow,
         min_steps: usize,
         requested: Resolution,
         clock: Option<VarianceClock<'_>>,
@@ -284,7 +361,7 @@ impl Carry<'_> {
             .chain((start..=n_coarse).map(|i| self.node_time(clock, i, n_coarse, variance_dt)))
             .collect();
         let n_steps = times.len() - 1;
-        let levels = self.forward_path(&times, escrowed_spot, pv);
+        let levels = self.forward_path(&times, &escrow);
         let mut max_log_growth = 0.0_f64;
         let mut steps = Vec::with_capacity(n_steps);
         for (i, pair) in levels.windows(2).enumerate() {
@@ -322,41 +399,24 @@ impl Carry<'_> {
             });
         }
 
-        // The final interval uses analytic Black–Scholes continuation.
         let last = n_steps - 1;
-        let last_dt = (times[n_steps] - times[last]).max(1e-9 * self.maturity);
-        let step_rate = || -steps[last].discount.ln() / last_dt;
-        let (last_rate, last_yield) = match self.drift {
-            DriftModel::Spot(_) => {
-                let rate = step_rate();
-                (rate, rate - steps[last].growth.ln() / last_dt)
-            }
-            DriftModel::ContinuousSpot => (self.rate, self.yield_rate),
-            DriftModel::Futures { discount_schedule } => {
-                let rate = discount_schedule.map_or(self.rate, |_| step_rate());
-                (rate, rate)
-            }
-        };
-        let last_knots = self.terminal_knots(&levels[last], n_coarse, last_dt, clock);
+        let terminal = self.terminal(&steps[last], &levels[last], n_coarse, clock);
         if !self.dividends.is_empty() {
-            self.add_dividends(&levels, &mut steps, pv);
+            self.add_dividends(&levels, &mut steps, escrow.pv);
         }
         if resolution == Resolution::Refined {
-            self.add_schedule_knots(&levels, &mut steps, pv);
+            self.add_schedule_knots(&levels, &mut steps, escrow.pv);
         }
         Grid {
             resolution,
-            escrowed_spot,
-            escrow_pv: pv,
+            escrowed_spot: escrow.spot,
+            escrow_pv: escrow.pv,
             variance_dt,
             // Keep even the largest drift inside the up and down jumps.
             min_log_jump: (JUMP_DRIFT_MARGIN * max_log_growth + 1e-4).max(1e-4),
             steps,
             end_time: times[n_steps],
-            last_dt,
-            last_rate,
-            last_yield,
-            last_knots,
+            terminal,
         }
     }
 
@@ -373,7 +433,7 @@ impl Carry<'_> {
 
     /// Anchor the escrowed path to S* at zero and the target forward at
     /// maturity. Distribute the terminal log correction linearly in time.
-    fn forward_path(&self, times: &[f64], escrowed_spot: f64, pv: f64) -> Vec<Level> {
+    fn forward_path(&self, times: &[f64], escrow: &Escrow) -> Vec<Level> {
         let mut levels: Vec<_> = times
             .iter()
             .map(|&time| {
@@ -382,8 +442,10 @@ impl Carry<'_> {
                     .discount_schedule()
                     .map_or(1.0, |curve| curve.discount(time));
                 let escrowed_forward = match self.drift {
-                    DriftModel::Spot(curve) => self.escrowed_forward(curve, time, discount, pv),
-                    _ => escrowed_spot,
+                    DriftModel::Spot(curve) => {
+                        self.escrowed_forward(curve, time, discount, escrow.pv)
+                    }
+                    _ => escrow.spot,
                 };
                 Level {
                     time,
@@ -393,7 +455,7 @@ impl Carry<'_> {
             })
             .collect();
         if let DriftModel::Spot(_) = self.drift {
-            levels[0].escrowed_forward = escrowed_spot;
+            levels[0].escrowed_forward = escrow.spot;
             let end = levels[levels.len() - 1].escrowed_forward;
             if self.forward > 0.0 && end > 0.0 {
                 let ratio = self.forward / end;
@@ -526,6 +588,34 @@ impl Carry<'_> {
         }
     }
 
+    fn terminal(
+        &self,
+        step: &Step,
+        start: &Level,
+        n_coarse: usize,
+        clock: Option<VarianceClock<'_>>,
+    ) -> Terminal {
+        let dt = step.dt;
+        let step_rate = || -step.discount.ln() / dt;
+        let (rate, yield_rate) = match self.drift {
+            DriftModel::Spot(_) => {
+                let rate = step_rate();
+                (rate, rate - step.growth.ln() / dt)
+            }
+            DriftModel::ContinuousSpot => (self.rate, self.yield_rate),
+            DriftModel::Futures { discount_schedule } => {
+                let rate = discount_schedule.map_or(self.rate, |_| step_rate());
+                (rate, rate)
+            }
+        };
+        Terminal {
+            dt,
+            rate,
+            yield_rate,
+            knots: self.terminal_knots(start, n_coarse, dt, clock),
+        }
+    }
+
     fn terminal_knots(
         &self,
         start: &Level,
@@ -579,41 +669,6 @@ impl Carry<'_> {
             return self.maturity;
         }
         clock.time(i, n)
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct VarianceClock<'a> {
-    times: &'a [f64],
-    variances: &'a [f64],
-    total: f64,
-}
-
-impl<'a> VarianceClock<'a> {
-    /// All exercise dates use calendar time when variance is too small to invert.
-    pub(super) fn usable(clock: Option<(&'a [f64], &'a [f64])>) -> Option<Self> {
-        let (times, variances) = clock?;
-        let total = *variances.last()?;
-        (times.len() >= 2 && total > 1e-12).then_some(Self {
-            times,
-            variances,
-            total,
-        })
-    }
-
-    /// Interior node of the inverse clock. At a knot take the right span,
-    /// matching the log-linear carry interpolation at the resulting date.
-    fn time(self, i: usize, n: usize) -> f64 {
-        debug_assert!(i > 0 && i < n);
-
-        let q = i as f64 / n as f64;
-        let target = q * self.total;
-        let left =
-            (self.variances.partition_point(|&v| v <= target) - 1).min(self.variances.len() - 2);
-        let dv = self.variances[left + 1] - self.variances[left];
-        let dt = self.times[left + 1] - self.times[left];
-        let u = (target - self.variances[left]) / dv;
-        self.times[left] + u * dt
     }
 }
 
@@ -675,6 +730,46 @@ pub(super) fn payoff(kind: OptionKind, underlying: f64, strike: f64) -> f64 {
         OptionKind::Put => strike - underlying,
     };
     finite_max(signed, 0.0)
+}
+
+struct Escrow {
+    spot: f64,
+    pv: f64,
+}
+
+#[derive(Clone, Copy)]
+struct VarianceClock<'a> {
+    times: &'a [f64],
+    variances: &'a [f64],
+    total: f64,
+}
+
+impl<'a> VarianceClock<'a> {
+    /// All exercise dates use calendar time when variance is too small to invert.
+    fn usable(clock: Option<(&'a [f64], &'a [f64])>) -> Option<Self> {
+        let (times, variances) = clock?;
+        let total = *variances.last()?;
+        (times.len() >= 2 && total > 1e-12).then_some(Self {
+            times,
+            variances,
+            total,
+        })
+    }
+
+    /// Interior node of the inverse clock. At a knot take the right span,
+    /// matching the log-linear carry interpolation at the resulting date.
+    fn time(self, i: usize, n: usize) -> f64 {
+        debug_assert!(i > 0 && i < n);
+
+        let q = i as f64 / n as f64;
+        let target = q * self.total;
+        let left =
+            (self.variances.partition_point(|&v| v <= target) - 1).min(self.variances.len() - 2);
+        let dv = self.variances[left + 1] - self.variances[left];
+        let dt = self.times[left + 1] - self.times[left];
+        let u = (target - self.variances[left]) / dv;
+        self.times[left] + u * dt
+    }
 }
 
 const FRONT: usize = 8;
