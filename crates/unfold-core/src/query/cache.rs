@@ -26,38 +26,6 @@ use crate::pricing::clock::ExerciseGridMode;
 use crate::pricing::clock::PricingSurface;
 use crate::pricing::clock::TreeClocks;
 
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Tails {
-    pub(super) below: f64,
-    pub(super) above: f64,
-}
-
-impl Tails {
-    pub(super) const NAN: Self = Self {
-        below: f64::NAN,
-        above: f64::NAN,
-    };
-
-    // For small differences, integrate directly to avoid cancellation.
-    pub(super) fn interval(self, right: Self) -> Option<f64> {
-        let mass = if self.below > right.above {
-            self.above - right.above
-        } else {
-            right.below - self.below
-        };
-        (mass >= 1e-6).then_some(mass)
-    }
-}
-
-/// Integrate from both wings once per expiry. Normalizing the accumulated
-/// mass keeps the CDF continuous across knots despite solver residuals.
-#[derive(Clone, Debug)]
-pub(super) struct Cumulative {
-    pub(super) nodes: Vec<Tails>,
-    pub(super) total: f64,
-    pub(super) valid: bool,
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct QueryCache {
     pub(super) cumulative: Vec<OnceLock<Cumulative>>,
@@ -121,4 +89,36 @@ impl<'a> QuerySurface<'a> {
     pub(crate) fn anchor(self) -> Anchor<'a> {
         Anchor::new(**self, &self.cache.anchor_clocks)
     }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Tails {
+    pub(super) below: f64,
+    pub(super) above: f64,
+}
+
+impl Tails {
+    pub(super) const NAN: Self = Self {
+        below: f64::NAN,
+        above: f64::NAN,
+    };
+
+    // For small differences, integrate directly to avoid cancellation.
+    pub(super) fn interval(self, right: Self) -> Option<f64> {
+        let mass = if self.below > right.above {
+            self.above - right.above
+        } else {
+            right.below - self.below
+        };
+        (mass >= 1e-6).then_some(mass)
+    }
+}
+
+/// Integrate from both wings once per expiry. Normalizing the accumulated
+/// mass keeps the CDF continuous across knots despite solver residuals.
+#[derive(Clone, Debug)]
+pub(super) struct Cumulative {
+    pub(super) nodes: Vec<Tails>,
+    pub(super) total: f64,
+    pub(super) valid: bool,
 }

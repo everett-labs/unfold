@@ -20,9 +20,6 @@ use crate::support::error::UnfoldError;
 use crate::support::error::non_negative;
 use crate::support::error::positive;
 
-pub(super) const GAP: f64 = 1e-8;
-pub(super) const LOGNORMAL: f64 = 0.002;
-
 /// Joint calibration and tree pricing for American contracts.
 ///
 /// [`Expiry::price`](crate::Expiry::price) uses the same minimum tree size as
@@ -158,5 +155,8 @@ impl SplineConfig {
         Ok(())
     }
 }
+
+pub(super) const GAP: f64 = 1e-8;
+pub(super) const LOGNORMAL: f64 = 0.002;
 
 const MAX_SPLINE_INTERVALS: usize = 4_096;

@@ -34,8 +34,6 @@ use crate::query::expiry::listed_expiries;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 
-pub(crate) const DEFAULT_SHAPE_TOLERANCE: f64 = 1e-6;
-
 /// Fixed-strike calendar check for American spot and futures options.
 ///
 /// The audit reprices calls and puts at every shared listed strike for consecutive
@@ -203,6 +201,8 @@ pub struct CalendarAudit {
     /// For A-B-A this is two, while `checked_pairs` is one.
     pub skipped_pairs: usize,
 }
+
+pub(crate) const DEFAULT_SHAPE_TOLERANCE: f64 = 1e-6;
 
 pub(crate) fn audit_surface_ref(
     surface: QuerySurface<'_>,

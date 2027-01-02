@@ -103,6 +103,13 @@ pub fn quote_selection(surface: &unfold_core::Surface) -> &'static str {
     }
 }
 
+/// Each end can come from a different view after successive conditions.
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+pub struct Restriction {
+    low: Option<Endpoint>,
+    high: Option<Endpoint>,
+}
+
 /// Coordinate changes on a borrowed distribution survive across binding calls.
 #[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -110,13 +117,6 @@ pub enum Coordinate {
     Price,
     Normalized,
     LogReturns,
-}
-
-/// Each end can come from a different view after successive conditions.
-#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
-pub struct Restriction {
-    low: Option<Endpoint>,
-    high: Option<Endpoint>,
 }
 
 impl Coordinate {

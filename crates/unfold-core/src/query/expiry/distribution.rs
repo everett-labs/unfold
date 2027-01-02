@@ -51,9 +51,492 @@ use crate::query::expiry::greeks::check_resolved;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 
-impl Ratio {
-    const ZERO: Self = Self(0.);
-    const INFINITY: Self = Self(f64::INFINITY);
+#[derive(Clone, Copy)]
+pub(crate) struct DistributionView<'a> {
+    source: Source<'a>,
+    coordinate: Coordinate,
+    condition: Option<Condition>,
+}
+
+impl fmt::Debug for DistributionView<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Distribution")
+            .field("source", &self.source)
+            .field("coordinate", &self.coordinate)
+            .field("condition", &self.condition)
+            .finish()
+    }
+}
+
+impl<'a> DistributionView<'a> {
+    pub(crate) fn normalized(&self) -> Self {
+        Self {
+            coordinate: Coordinate::Normalized,
+            ..*self
+        }
+    }
+
+    pub(crate) fn log_returns(&self) -> Self {
+        Self {
+            coordinate: Coordinate::LogMoneyness,
+            ..*self
+        }
+    }
+
+    pub(crate) fn condition(&self, range: impl RangeBounds<f64>) -> Result<Self> {
+        let start = range.start_bound();
+        let end = range.end_bound();
+        if matches!((start, end), (Included(a) | Excluded(a), Included(b) | Excluded(b)) if a >= b)
+        {
+            bail!(UnfoldError::invalid_input("empty distribution interval"));
+        }
+        let mut c = self.condition.unwrap_or(Condition {
+            low: Unbounded,
+            high: Unbounded,
+            mass: 1.,
+        });
+        let (lo, hi) = self.displayed_bounds();
+        c.low = self.intersect(start, c.low, c.low(), lo, |x, y| x > y)?;
+        c.high = self.intersect(end, c.high, c.high(), hi, |x, y| x < y)?;
+        if !c.low().before(c.high()) {
+            bail!(UnfoldError::invalid_input("empty distribution interval"));
+        }
+        // Sum each component before weighting, in the same order as raw_mass.
+        let (low, high) = (c.low(), c.high());
+        c.mass = match self.source {
+            Source::Contracted(t) => t
+                .segments(low, high)
+                .map(|s| s.piece.checked_mass())
+                .sum::<Result<f64>>()?,
+            Source::Mixture(mix) => mix
+                .measure_components()
+                .map(|(scale, e)| {
+                    let mass = e
+                        .pieces(low, high)
+                        .map(Piece::checked_mass)
+                        .sum::<Result<f64>>()?;
+                    Ok(scale.checked()?.apply(mass, 1.))
+                })
+                .sum::<Result<f64>>()?,
+        };
+        if !c.mass.is_finite() || c.mass < f64::MIN_POSITIVE {
+            bail!(UnfoldError::invalid_input(
+                "distribution mass is too small or nonfinite"
+            ));
+        }
+        Ok(Self {
+            condition: Some(c),
+            ..*self
+        })
+    }
+
+    pub(crate) fn densities(&self, values: &[f64]) -> Vec<f64> {
+        values.iter().map(|&x| self.density(x)).collect()
+    }
+
+    pub(crate) fn cdfs(&self, values: &[f64]) -> Vec<f64> {
+        values.iter().map(|&x| self.cdf(x)).collect()
+    }
+
+    pub(crate) fn probs_above(&self, values: &[f64]) -> Vec<f64> {
+        values.iter().map(|&x| self.prob_above(x)).collect()
+    }
+
+    pub(crate) fn quantiles(&self, probs: &[f64]) -> Vec<Option<f64>> {
+        probs.iter().map(|&p| self.quantile(p)).collect()
+    }
+
+    pub(crate) fn density(&self, value: f64) -> f64 {
+        if value.is_nan() {
+            return value;
+        }
+        if !value.is_finite() || !self.contains(value) {
+            return 0.;
+        }
+        let x = self.point(value);
+        if matches!(x, Point::Ratio(r) if r.0 <= 0. || !r.0.is_finite()) {
+            return 0.0;
+        }
+        match self.source {
+            Source::Contracted(t) => t.density(x, self.coordinate, self.condition),
+            Source::Mixture(mix) => self.mixture_density(mix, x),
+        }
+    }
+
+    pub(crate) fn cdf(&self, value: f64) -> f64 {
+        self.below(self.point(value))
+    }
+
+    pub(crate) fn prob_above(&self, value: f64) -> f64 {
+        self.above(self.point(value))
+    }
+
+    pub(crate) fn prob_between(&self, lo: f64, hi: f64) -> f64 {
+        self.probability(self.point(lo), self.point(hi))
+    }
+
+    pub(crate) fn quoted_mass(&self) -> Option<f64> {
+        let expiry = match self.source {
+            Source::Mixture(Mixture::Fitted(e)) => e,
+            Source::Mixture(Mixture::Blended { .. }) | Source::Contracted(_) => return None,
+        };
+        let (lo, hi) = expiry.quoted_strike_range()?;
+        let forward = expiry.forward();
+        Some(self.probability(Ratio(lo / forward).into(), Ratio(hi / forward).into()))
+    }
+
+    pub(crate) fn quantile(&self, p: f64) -> Option<f64> {
+        if !(0.0 < p && p < 1.0) {
+            return None;
+        }
+        let root = match self.source {
+            Source::Mixture(Mixture::Fitted(e)) => e.quantile_at(p, self.condition)?,
+            Source::Contracted(t) => t.quantile(p, self.condition)?,
+            Source::Mixture(mix @ Mixture::Blended { .. }) => self.blended_quantile(mix, p)?,
+        };
+        // Check before projecting rounding drift back onto an input endpoint.
+        let value = root.checked_output(self.coordinate, self.source.forward())?;
+        Some(self.clamp(value))
+    }
+
+    pub(super) fn new(source: Source<'a>) -> Self {
+        Self {
+            source,
+            coordinate: Coordinate::Price,
+            condition: None,
+        }
+    }
+
+    fn point(&self, value: f64) -> Point {
+        // A finite log bound can project to zero, outside linear support.
+        if value <= 0. && self.coordinate != Coordinate::LogMoneyness {
+            return Point::Ratio(Ratio::ZERO);
+        }
+        // On a shared projection the CDF includes the entire interval.
+        if let Some(c) = self.condition {
+            if let Some(end) = c.endpoints().rev().find(|end| end.display(self) == value) {
+                return end.point();
+            }
+        }
+        match self.coordinate {
+            Coordinate::LogMoneyness => Point::Log(value),
+            _ => Point::Ratio(Ratio(self.coordinate.ratio(value, self.source.forward()))),
+        }
+    }
+
+    fn ratio(&self, value: f64) -> Ratio {
+        self.point(value).ratio()
+    }
+
+    fn displayed_bounds(&self) -> (f64, f64) {
+        let display = |bound, default| match bound {
+            Included(end) | Excluded(end) => Endpoint::display(end, self),
+            Unbounded => Root::Ratio(default).output(self.coordinate, self.source.forward()),
+        };
+        let (lo, hi) = self
+            .condition
+            .map_or((Unbounded, Unbounded), |c| (c.low, c.high));
+        (display(lo, Ratio::ZERO), display(hi, Ratio::INFINITY))
+    }
+
+    fn clamp(&self, value: f64) -> f64 {
+        let (lo, hi) = self.displayed_bounds();
+        value.clamp(lo, hi)
+    }
+
+    fn projected_bound(&self, bound: Bound<Endpoint>) -> Bound<Endpoint> {
+        match bound {
+            Included(end) if end.coordinate != self.coordinate && end.exclude_projection => {
+                Excluded(end)
+            }
+            _ => bound,
+        }
+    }
+
+    fn contains(&self, value: f64) -> bool {
+        // Test before converting the query. Nearby log returns can round to the same ratio.
+        self.condition.is_none_or(|c| {
+            let display = |bound| self.projected_bound(bound).map(|end| end.display(self));
+            (display(c.low), display(c.high)).contains(&value)
+        })
+    }
+
+    fn intersect(
+        &self,
+        bound: Bound<&f64>,
+        old: Bound<Endpoint>,
+        limit: Point,
+        displayed: f64,
+        tighter: fn(f64, f64) -> bool,
+    ) -> Result<Bound<Endpoint>> {
+        let (Included(&value) | Excluded(&value)) = bound else {
+            return Ok(old);
+        };
+        let point = self.point(value);
+        let ratio = point.ratio();
+        if !value.is_finite() || !ratio.0.is_finite() || (ratio == Ratio::ZERO && value > 0.) {
+            bail!(UnfoldError::invalid_input(
+                "unrepresentable distribution bound"
+            ));
+        }
+        // Nonpositive linear bounds precede every finite log endpoint,
+        // including those whose displayed ratio is zero.
+        let (input, previous) = if self.coordinate != Coordinate::LogMoneyness && value <= 0. {
+            (point.log(), limit.log())
+        } else {
+            (value, displayed)
+        };
+        if tighter(input, previous) {
+            let exclude_projection = ratio == limit.ratio()
+                && match old {
+                    Excluded(_) => true,
+                    Included(end) => end.exclude_projection,
+                    Unbounded => false,
+                };
+            return Ok(bound.map(|_| Endpoint {
+                ratio,
+                coordinate: self.coordinate,
+                value,
+                exclude_projection,
+            }));
+        }
+        // On a tie keep the original projection, even when opening the bound.
+        Ok(match (self.projected_bound(old), bound) {
+            (Included(end), Excluded(_)) if input == previous => Excluded(end),
+            _ => old,
+        })
+    }
+
+    fn support(&self) -> (Point, Point) {
+        self.condition
+            .map_or((Ratio::ZERO.into(), Ratio::INFINITY.into()), |c| {
+                (c.low(), c.high())
+            })
+    }
+
+    fn for_each_segment(
+        &self,
+        mut visit: impl FnMut(f64, Segment<'a>) -> Result<()>,
+    ) -> Result<()> {
+        let (low, high) = self.support();
+        // Normalize before multiplying by small offsets in remote wings.
+        let mass = self.condition.map_or(1., |c| c.mass);
+        match self.source {
+            Source::Contracted(t) => t
+                .segments(low, high)
+                .try_for_each(|s| visit(s.piece.checked_mass()? / mass, s)),
+            Source::Mixture(mix) => mix.measure_components().try_for_each(|(scale, e)| {
+                let scale = scale.checked()?;
+                e.pieces(low, high).try_for_each(|p| {
+                    visit(scale.apply(p.checked_mass()?, mass), Segment::displayed(p))
+                })
+            }),
+        }
+    }
+
+    fn mixture_density(&self, mix: Mixture<'a>, point: Point) -> f64 {
+        let x = point.ratio();
+        if !x.0.is_finite() {
+            return 0.;
+        }
+        let mass = self.condition.map_or(1., |c| c.mass);
+        let (jacobian, forward) = match self.coordinate {
+            Coordinate::Price => (1., self.source.forward()),
+            Coordinate::Normalized => (1., 1.),
+            Coordinate::LogMoneyness => (x.0, 1.),
+        };
+        let sum = |unit: f64| {
+            let mut rounded = false;
+            let mut occupied = false;
+            let mut density = 0.;
+            for (weight, e) in mix.distribution_components() {
+                // A fitted condition already stores the raw retained mass.
+                let scale = match (mix, self.condition) {
+                    (Mixture::Fitted(_), Some(_)) => ComponentScale::raw(weight),
+                    _ => ComponentScale::blended(weight, e),
+                };
+                // A failed fit can have nonpositive mass. Keep its signed
+                // density visible instead of reversing or erasing the defect.
+                let total = if scale.total > 0. && scale.total.is_finite() {
+                    scale.total
+                } else {
+                    1.
+                };
+                let (y, jacobian) = match (self.coordinate, point) {
+                    (Coordinate::LogMoneyness, Point::Log(log_x)) if log_x < e.wing().log_end => {
+                        let wing = e.wing();
+                        (wing.k * wing.below_log(log_x), 1.)
+                    }
+                    _ => (e.density_at(x), jacobian),
+                };
+                rounded |= self.condition.is_some() && scale.weighted(y).is_none();
+                if !y.is_normal() {
+                    if let Some((log_y, premium)) = e.log_wing_density(point, self.coordinate) {
+                        occupied = true;
+                        let log =
+                            log_y + weight.ln() - total.ln() - mass.ln() - forward.ln() - unit.ln();
+                        density += log.exp().copysign(premium);
+                        continue;
+                    }
+                    if y == 0. {
+                        continue;
+                    }
+                }
+                occupied = true;
+                density += scaled_product(&[weight, y, jacobian], &[total, mass, forward, unit]);
+            }
+            occupied.then(|| match self.condition {
+                Some(c) if rounded => density / mix.scaled_retained(c),
+                _ => density,
+            })
+        };
+        // Add tiny contributions before rounding to subnormal units.
+        match sum(1.) {
+            None => 0.,
+            Some(y) if matches!(mix, Mixture::Blended { .. }) && y.abs() < f64::MIN_POSITIVE => {
+                // Large signed contributions can cancel before rescaling overflows.
+                match sum(f64::EPSILON).map(|v| v * f64::EPSILON) {
+                    Some(wide) if wide.is_finite() => wide,
+                    _ => y,
+                }
+            }
+            Some(y) => y,
+        }
+    }
+
+    fn below(&self, x: Point) -> f64 {
+        if self.condition.is_some() {
+            return self.probability(Ratio::ZERO.into(), x);
+        }
+        match self.source {
+            Source::Contracted(t) => t.tails(x).below,
+            Source::Mixture(mix) => mix.distribution_sum(|e| e.tails(x).below),
+        }
+    }
+
+    fn above(&self, x: Point) -> f64 {
+        if self.condition.is_some() {
+            return self.probability(x, Ratio::INFINITY.into());
+        }
+        match self.source {
+            Source::Contracted(t) => t.tails(x).above,
+            Source::Mixture(mix) => mix.distribution_sum(|e| e.tails(x).above),
+        }
+    }
+
+    fn probability(&self, lo: Point, hi: Point) -> f64 {
+        if lo.is_nan() || hi.is_nan() {
+            return f64::NAN;
+        }
+        let (low, high) = self.support();
+        let a = if lo.before(low) { low } else { lo };
+        let b = if high.before(hi) { high } else { hi };
+        if !a.before(b) {
+            return 0.;
+        }
+        match self.source {
+            Source::Contracted(t) => t.interval_mass(a, b, self.condition),
+            Source::Mixture(mix) => match self.condition {
+                None => mix.distribution_sum(|e| e.interval_mass(a, b)),
+                Some(c) => mix.conditioned(c, |e| e.raw_mass(a, b)),
+            },
+        }
+    }
+
+    fn blended_quantile(&self, mix: Mixture<'a>, p: f64) -> Option<Root> {
+        // Only a zero retained mass removes a component. An inversion
+        // failure in either contributing component invalidates the bracket.
+        let mut endpoints = mix.distribution_components().filter_map(|(_, e)| {
+            let mut condition = self.condition;
+            if let Some(c) = &mut condition {
+                c.mass = e.raw_mass(c.low(), c.high());
+                if c.mass == 0. {
+                    return None;
+                }
+            }
+            Some(e.quantile_at(p, condition))
+        });
+        let first = endpoints.next()??;
+        let Some(second) = endpoints.next() else {
+            return Some(first);
+        };
+        let (mut low, mut high) = self.quantile_bracket(first, second?, p)?;
+        while let Some(mid) = low.midpoint(high) {
+            // At zero density only the CDF defines the plateau boundary.
+            // Independently accumulated survival can disagree by one ULP.
+            let empty = mix.distribution_components().all(|(_, e)| e.empty_at(mid));
+            let before = if empty || p <= 0.5 {
+                let below = self.below(mid);
+                if empty && below == p {
+                    return Some(Root::Ratio(Self::plateau_start(
+                        mix,
+                        low.ratio(),
+                        mid.ratio(),
+                    )));
+                }
+                below < p
+            } else {
+                self.above(mid) > 1. - p
+            };
+            if before {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        Some(match high {
+            Point::Log(y) => Root::Log(y),
+            Point::Ratio(x) => Root::Ratio(x),
+        })
+    }
+
+    fn quantile_bracket(&self, first: Root, second: Root, p: f64) -> Option<(Point, Point)> {
+        // A component can exceed the ratio range while the mixture
+        // quantile is representable. Check the mixture at that boundary.
+        let endpoint = |root: Root| match root {
+            Root::Ratio(Ratio(f64::INFINITY)) => {
+                let end = Ratio(f64::MAX);
+                (self.above(end.into()) <= 1. - p).then_some(Root::Ratio(end))
+            }
+            Root::Power {
+                ratio: Ratio::ZERO,
+                log,
+            } if log.is_finite() && self.coordinate != Coordinate::LogMoneyness => {
+                let start = Ratio(f64::from_bits(1));
+                Some(if self.below(start.into()) < p {
+                    Root::Ratio(start)
+                } else {
+                    Root::Log(log)
+                })
+            }
+            _ => Some(root),
+        };
+        let (first, second) = (endpoint(first)?, endpoint(second)?);
+        // If the first positive ratio already reaches p, retain both logs
+        // until the final conversion decides whether the result rounds to zero.
+        let log = self.coordinate == Coordinate::LogMoneyness
+            || matches!(first, Root::Log(_))
+            || matches!(second, Root::Log(_));
+        let point = |root: Root| {
+            if log {
+                root.checked_output(Coordinate::LogMoneyness, 1.)
+                    .map(Point::Log)
+            } else {
+                root.checked_output(Coordinate::Normalized, 1.)
+                    .map(|x| Point::Ratio(Ratio(x)))
+            }
+        };
+        let (a, b) = (point(first)?, point(second)?);
+        Some(if a.before(b) { (a, b) } else { (b, a) })
+    }
+
+    // Stop at the last occupied span, even when the CDF rounds to the
+    // plateau probability slightly before the exact boundary.
+    fn plateau_start(mix: Mixture<'a>, low: Ratio, mid: Ratio) -> Ratio {
+        mix.distribution_components()
+            .filter_map(|(_, e)| e.pieces(low, mid).rev().find(|p| p.mass() > 0.))
+            .fold(low, |start, p| if p.b > start { p.b } else { start })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -420,540 +903,6 @@ impl<'a> Contraction<'a> {
     }
 }
 
-impl<'a> Mixture<'a> {
-    fn distribution_components(self) -> impl Iterator<Item = (f64, ExpiryView<'a>)> {
-        self.components().filter(|(w, _)| *w > 0.)
-    }
-
-    fn distribution_sum(self, f: impl Fn(ExpiryView<'a>) -> f64) -> f64 {
-        self.distribution_components().map(|(w, e)| w * f(e)).sum()
-    }
-
-    // A single fitted law keeps raw units throughout conditioning. In a
-    // blend each expiry must contribute its clock weight at full support.
-    fn measure_components(self) -> impl Iterator<Item = (ComponentScale, ExpiryView<'a>)> {
-        self.distribution_components().map(move |(weight, e)| {
-            let scale = match self {
-                Self::Fitted(_) => ComponentScale::raw(weight),
-                Self::Blended { .. } => ComponentScale::blended(weight, e),
-            };
-            (scale, e)
-        })
-    }
-
-    fn conditioned(self, c: Condition, f: impl Fn(ExpiryView<'a>) -> f64) -> f64 {
-        // Match condition's sum before dividing so the full interval is exactly one.
-        let sum = self
-            .measure_components()
-            .map(|(scale, e)| scale.weighted(f(e)))
-            .sum::<Option<f64>>();
-        if let Some(sum) = sum {
-            return sum / c.mass;
-        }
-        // Subnormal contributions may already have rounded in c.mass.
-        // Scale both sums identically so full mass stays exact across gaps.
-        let sum = self
-            .measure_components()
-            .map(|(scale, e)| scale.apply(f(e), c.mass))
-            .sum::<f64>();
-        sum / self.scaled_retained(c)
-    }
-
-    fn scaled_retained(self, c: Condition) -> f64 {
-        self.measure_components()
-            .map(|(scale, e)| scale.apply(e.raw_mass(c.low(), c.high()), c.mass))
-            .sum()
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct DistributionView<'a> {
-    source: Source<'a>,
-    coordinate: Coordinate,
-    condition: Option<Condition>,
-}
-
-impl fmt::Debug for DistributionView<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Distribution")
-            .field("source", &self.source)
-            .field("coordinate", &self.coordinate)
-            .field("condition", &self.condition)
-            .finish()
-    }
-}
-
-impl<'a> DistributionView<'a> {
-    pub(super) fn new(source: Source<'a>) -> Self {
-        Self {
-            source,
-            coordinate: Coordinate::Price,
-            condition: None,
-        }
-    }
-
-    pub(crate) fn normalized(&self) -> Self {
-        Self {
-            coordinate: Coordinate::Normalized,
-            ..*self
-        }
-    }
-
-    pub(crate) fn log_returns(&self) -> Self {
-        Self {
-            coordinate: Coordinate::LogMoneyness,
-            ..*self
-        }
-    }
-
-    pub(crate) fn condition(&self, range: impl RangeBounds<f64>) -> Result<Self> {
-        let start = range.start_bound();
-        let end = range.end_bound();
-        if matches!((start, end), (Included(a) | Excluded(a), Included(b) | Excluded(b)) if a >= b)
-        {
-            bail!(UnfoldError::invalid_input("empty distribution interval"));
-        }
-        let mut c = self.condition.unwrap_or(Condition {
-            low: Unbounded,
-            high: Unbounded,
-            mass: 1.,
-        });
-        let (lo, hi) = self.displayed_bounds();
-        c.low = self.intersect(start, c.low, c.low(), lo, |x, y| x > y)?;
-        c.high = self.intersect(end, c.high, c.high(), hi, |x, y| x < y)?;
-        if !c.low().before(c.high()) {
-            bail!(UnfoldError::invalid_input("empty distribution interval"));
-        }
-        // Sum each component before weighting, in the same order as raw_mass.
-        let (low, high) = (c.low(), c.high());
-        c.mass = match self.source {
-            Source::Contracted(t) => t
-                .segments(low, high)
-                .map(|s| s.piece.checked_mass())
-                .sum::<Result<f64>>()?,
-            Source::Mixture(mix) => mix
-                .measure_components()
-                .map(|(scale, e)| {
-                    let mass = e
-                        .pieces(low, high)
-                        .map(Piece::checked_mass)
-                        .sum::<Result<f64>>()?;
-                    Ok(scale.checked()?.apply(mass, 1.))
-                })
-                .sum::<Result<f64>>()?,
-        };
-        if !c.mass.is_finite() || c.mass < f64::MIN_POSITIVE {
-            bail!(UnfoldError::invalid_input(
-                "distribution mass is too small or nonfinite"
-            ));
-        }
-        Ok(Self {
-            condition: Some(c),
-            ..*self
-        })
-    }
-
-    pub(crate) fn densities(&self, values: &[f64]) -> Vec<f64> {
-        values.iter().map(|&x| self.density(x)).collect()
-    }
-
-    pub(crate) fn cdfs(&self, values: &[f64]) -> Vec<f64> {
-        values.iter().map(|&x| self.cdf(x)).collect()
-    }
-
-    pub(crate) fn probs_above(&self, values: &[f64]) -> Vec<f64> {
-        values.iter().map(|&x| self.prob_above(x)).collect()
-    }
-
-    pub(crate) fn quantiles(&self, probs: &[f64]) -> Vec<Option<f64>> {
-        probs.iter().map(|&p| self.quantile(p)).collect()
-    }
-
-    pub(crate) fn density(&self, value: f64) -> f64 {
-        if value.is_nan() {
-            return value;
-        }
-        if !value.is_finite() || !self.contains(value) {
-            return 0.;
-        }
-        let x = self.point(value);
-        if matches!(x, Point::Ratio(r) if r.0 <= 0. || !r.0.is_finite()) {
-            return 0.0;
-        }
-        match self.source {
-            Source::Contracted(t) => t.density(x, self.coordinate, self.condition),
-            Source::Mixture(mix) => self.mixture_density(mix, x),
-        }
-    }
-
-    pub(crate) fn cdf(&self, value: f64) -> f64 {
-        self.below(self.point(value))
-    }
-
-    pub(crate) fn prob_above(&self, value: f64) -> f64 {
-        self.above(self.point(value))
-    }
-
-    pub(crate) fn prob_between(&self, lo: f64, hi: f64) -> f64 {
-        self.probability(self.point(lo), self.point(hi))
-    }
-
-    pub(crate) fn quoted_mass(&self) -> Option<f64> {
-        let expiry = match self.source {
-            Source::Mixture(Mixture::Fitted(e)) => e,
-            Source::Mixture(Mixture::Blended { .. }) | Source::Contracted(_) => return None,
-        };
-        let (lo, hi) = expiry.quoted_strike_range()?;
-        let forward = expiry.forward();
-        Some(self.probability(Ratio(lo / forward).into(), Ratio(hi / forward).into()))
-    }
-
-    pub(crate) fn quantile(&self, p: f64) -> Option<f64> {
-        if !(0.0 < p && p < 1.0) {
-            return None;
-        }
-        let root = match self.source {
-            Source::Mixture(Mixture::Fitted(e)) => e.quantile_at(p, self.condition)?,
-            Source::Contracted(t) => t.quantile(p, self.condition)?,
-            Source::Mixture(mix @ Mixture::Blended { .. }) => self.blended_quantile(mix, p)?,
-        };
-        // Check before projecting rounding drift back onto an input endpoint.
-        let value = root.checked_output(self.coordinate, self.source.forward())?;
-        Some(self.clamp(value))
-    }
-
-    fn point(&self, value: f64) -> Point {
-        // A finite log bound can project to zero, outside linear support.
-        if value <= 0. && self.coordinate != Coordinate::LogMoneyness {
-            return Point::Ratio(Ratio::ZERO);
-        }
-        // On a shared projection the CDF includes the entire interval.
-        if let Some(c) = self.condition {
-            if let Some(end) = c.endpoints().rev().find(|end| end.display(self) == value) {
-                return end.point();
-            }
-        }
-        match self.coordinate {
-            Coordinate::LogMoneyness => Point::Log(value),
-            _ => Point::Ratio(Ratio(self.coordinate.ratio(value, self.source.forward()))),
-        }
-    }
-
-    fn ratio(&self, value: f64) -> Ratio {
-        self.point(value).ratio()
-    }
-
-    fn displayed_bounds(&self) -> (f64, f64) {
-        let display = |bound, default| match bound {
-            Included(end) | Excluded(end) => Endpoint::display(end, self),
-            Unbounded => Root::Ratio(default).output(self.coordinate, self.source.forward()),
-        };
-        let (lo, hi) = self
-            .condition
-            .map_or((Unbounded, Unbounded), |c| (c.low, c.high));
-        (display(lo, Ratio::ZERO), display(hi, Ratio::INFINITY))
-    }
-
-    fn clamp(&self, value: f64) -> f64 {
-        let (lo, hi) = self.displayed_bounds();
-        value.clamp(lo, hi)
-    }
-
-    fn projected_bound(&self, bound: Bound<Endpoint>) -> Bound<Endpoint> {
-        match bound {
-            Included(end) if end.coordinate != self.coordinate && end.exclude_projection => {
-                Excluded(end)
-            }
-            _ => bound,
-        }
-    }
-
-    fn contains(&self, value: f64) -> bool {
-        // Test before converting the query. Nearby log returns can round to the same ratio.
-        self.condition.is_none_or(|c| {
-            let display = |bound| self.projected_bound(bound).map(|end| end.display(self));
-            (display(c.low), display(c.high)).contains(&value)
-        })
-    }
-
-    fn intersect(
-        &self,
-        bound: Bound<&f64>,
-        old: Bound<Endpoint>,
-        limit: Point,
-        displayed: f64,
-        tighter: fn(f64, f64) -> bool,
-    ) -> Result<Bound<Endpoint>> {
-        let (Included(&value) | Excluded(&value)) = bound else {
-            return Ok(old);
-        };
-        let point = self.point(value);
-        let ratio = point.ratio();
-        if !value.is_finite() || !ratio.0.is_finite() || (ratio == Ratio::ZERO && value > 0.) {
-            bail!(UnfoldError::invalid_input(
-                "unrepresentable distribution bound"
-            ));
-        }
-        // Nonpositive linear bounds precede every finite log endpoint,
-        // including those whose displayed ratio is zero.
-        let (input, previous) = if self.coordinate != Coordinate::LogMoneyness && value <= 0. {
-            (point.log(), limit.log())
-        } else {
-            (value, displayed)
-        };
-        if tighter(input, previous) {
-            let exclude_projection = ratio == limit.ratio()
-                && match old {
-                    Excluded(_) => true,
-                    Included(end) => end.exclude_projection,
-                    Unbounded => false,
-                };
-            return Ok(bound.map(|_| Endpoint {
-                ratio,
-                coordinate: self.coordinate,
-                value,
-                exclude_projection,
-            }));
-        }
-        // On a tie keep the original projection, even when opening the bound.
-        Ok(match (self.projected_bound(old), bound) {
-            (Included(end), Excluded(_)) if input == previous => Excluded(end),
-            _ => old,
-        })
-    }
-
-    fn support(&self) -> (Point, Point) {
-        self.condition
-            .map_or((Ratio::ZERO.into(), Ratio::INFINITY.into()), |c| {
-                (c.low(), c.high())
-            })
-    }
-
-    fn for_each_segment(
-        &self,
-        mut visit: impl FnMut(f64, Segment<'a>) -> Result<()>,
-    ) -> Result<()> {
-        let (low, high) = self.support();
-        // Normalize before multiplying by small offsets in remote wings.
-        let mass = self.condition.map_or(1., |c| c.mass);
-        match self.source {
-            Source::Contracted(t) => t
-                .segments(low, high)
-                .try_for_each(|s| visit(s.piece.checked_mass()? / mass, s)),
-            Source::Mixture(mix) => mix.measure_components().try_for_each(|(scale, e)| {
-                let scale = scale.checked()?;
-                e.pieces(low, high).try_for_each(|p| {
-                    visit(scale.apply(p.checked_mass()?, mass), Segment::displayed(p))
-                })
-            }),
-        }
-    }
-
-    fn mixture_density(&self, mix: Mixture<'a>, point: Point) -> f64 {
-        let x = point.ratio();
-        if !x.0.is_finite() {
-            return 0.;
-        }
-        let mass = self.condition.map_or(1., |c| c.mass);
-        let (jacobian, forward) = match self.coordinate {
-            Coordinate::Price => (1., self.source.forward()),
-            Coordinate::Normalized => (1., 1.),
-            Coordinate::LogMoneyness => (x.0, 1.),
-        };
-        let sum = |unit: f64| {
-            let mut rounded = false;
-            let mut occupied = false;
-            let mut density = 0.;
-            for (weight, e) in mix.distribution_components() {
-                // A fitted condition already stores the raw retained mass.
-                let scale = match (mix, self.condition) {
-                    (Mixture::Fitted(_), Some(_)) => ComponentScale::raw(weight),
-                    _ => ComponentScale::blended(weight, e),
-                };
-                // A failed fit can have nonpositive mass. Keep its signed
-                // density visible instead of reversing or erasing the defect.
-                let total = if scale.total > 0. && scale.total.is_finite() {
-                    scale.total
-                } else {
-                    1.
-                };
-                let (y, jacobian) = match (self.coordinate, point) {
-                    (Coordinate::LogMoneyness, Point::Log(log_x)) if log_x < e.wing().log_end => {
-                        let wing = e.wing();
-                        (wing.k * wing.below_log(log_x), 1.)
-                    }
-                    _ => (e.density_at(x), jacobian),
-                };
-                rounded |= self.condition.is_some() && scale.weighted(y).is_none();
-                if !y.is_normal() {
-                    if let Some((log_y, premium)) = e.log_wing_density(point, self.coordinate) {
-                        occupied = true;
-                        let log =
-                            log_y + weight.ln() - total.ln() - mass.ln() - forward.ln() - unit.ln();
-                        density += log.exp().copysign(premium);
-                        continue;
-                    }
-                    if y == 0. {
-                        continue;
-                    }
-                }
-                occupied = true;
-                density += scaled_product(&[weight, y, jacobian], &[total, mass, forward, unit]);
-            }
-            occupied.then(|| match self.condition {
-                Some(c) if rounded => density / mix.scaled_retained(c),
-                _ => density,
-            })
-        };
-        // Add tiny contributions before rounding to subnormal units.
-        match sum(1.) {
-            None => 0.,
-            Some(y) if matches!(mix, Mixture::Blended { .. }) && y.abs() < f64::MIN_POSITIVE => {
-                // Large signed contributions can cancel before rescaling overflows.
-                match sum(f64::EPSILON).map(|v| v * f64::EPSILON) {
-                    Some(wide) if wide.is_finite() => wide,
-                    _ => y,
-                }
-            }
-            Some(y) => y,
-        }
-    }
-
-    fn below(&self, x: Point) -> f64 {
-        if self.condition.is_some() {
-            return self.probability(Ratio::ZERO.into(), x);
-        }
-        match self.source {
-            Source::Contracted(t) => t.tails(x).below,
-            Source::Mixture(mix) => mix.distribution_sum(|e| e.tails(x).below),
-        }
-    }
-
-    fn above(&self, x: Point) -> f64 {
-        if self.condition.is_some() {
-            return self.probability(x, Ratio::INFINITY.into());
-        }
-        match self.source {
-            Source::Contracted(t) => t.tails(x).above,
-            Source::Mixture(mix) => mix.distribution_sum(|e| e.tails(x).above),
-        }
-    }
-
-    fn probability(&self, lo: Point, hi: Point) -> f64 {
-        if lo.is_nan() || hi.is_nan() {
-            return f64::NAN;
-        }
-        let (low, high) = self.support();
-        let a = if lo.before(low) { low } else { lo };
-        let b = if high.before(hi) { high } else { hi };
-        if !a.before(b) {
-            return 0.;
-        }
-        match self.source {
-            Source::Contracted(t) => t.interval_mass(a, b, self.condition),
-            Source::Mixture(mix) => match self.condition {
-                None => mix.distribution_sum(|e| e.interval_mass(a, b)),
-                Some(c) => mix.conditioned(c, |e| e.raw_mass(a, b)),
-            },
-        }
-    }
-
-    fn blended_quantile(&self, mix: Mixture<'a>, p: f64) -> Option<Root> {
-        // Only a zero retained mass removes a component. An inversion
-        // failure in either contributing component invalidates the bracket.
-        let mut endpoints = mix.distribution_components().filter_map(|(_, e)| {
-            let mut condition = self.condition;
-            if let Some(c) = &mut condition {
-                c.mass = e.raw_mass(c.low(), c.high());
-                if c.mass == 0. {
-                    return None;
-                }
-            }
-            Some(e.quantile_at(p, condition))
-        });
-        let first = endpoints.next()??;
-        let Some(second) = endpoints.next() else {
-            return Some(first);
-        };
-        let (mut low, mut high) = self.quantile_bracket(first, second?, p)?;
-        while let Some(mid) = low.midpoint(high) {
-            // At zero density only the CDF defines the plateau boundary.
-            // Independently accumulated survival can disagree by one ULP.
-            let empty = mix.distribution_components().all(|(_, e)| e.empty_at(mid));
-            let before = if empty || p <= 0.5 {
-                let below = self.below(mid);
-                if empty && below == p {
-                    return Some(Root::Ratio(Self::plateau_start(
-                        mix,
-                        low.ratio(),
-                        mid.ratio(),
-                    )));
-                }
-                below < p
-            } else {
-                self.above(mid) > 1. - p
-            };
-            if before {
-                low = mid;
-            } else {
-                high = mid;
-            }
-        }
-        Some(match high {
-            Point::Log(y) => Root::Log(y),
-            Point::Ratio(x) => Root::Ratio(x),
-        })
-    }
-
-    fn quantile_bracket(&self, first: Root, second: Root, p: f64) -> Option<(Point, Point)> {
-        // A component can exceed the ratio range while the mixture
-        // quantile is representable. Check the mixture at that boundary.
-        let endpoint = |root: Root| match root {
-            Root::Ratio(Ratio(f64::INFINITY)) => {
-                let end = Ratio(f64::MAX);
-                (self.above(end.into()) <= 1. - p).then_some(Root::Ratio(end))
-            }
-            Root::Power {
-                ratio: Ratio::ZERO,
-                log,
-            } if log.is_finite() && self.coordinate != Coordinate::LogMoneyness => {
-                let start = Ratio(f64::from_bits(1));
-                Some(if self.below(start.into()) < p {
-                    Root::Ratio(start)
-                } else {
-                    Root::Log(log)
-                })
-            }
-            _ => Some(root),
-        };
-        let (first, second) = (endpoint(first)?, endpoint(second)?);
-        // If the first positive ratio already reaches p, retain both logs
-        // until the final conversion decides whether the result rounds to zero.
-        let log = self.coordinate == Coordinate::LogMoneyness
-            || matches!(first, Root::Log(_))
-            || matches!(second, Root::Log(_));
-        let point = |root: Root| {
-            if log {
-                root.checked_output(Coordinate::LogMoneyness, 1.)
-                    .map(Point::Log)
-            } else {
-                root.checked_output(Coordinate::Normalized, 1.)
-                    .map(|x| Point::Ratio(Ratio(x)))
-            }
-        };
-        let (a, b) = (point(first)?, point(second)?);
-        Some(if a.before(b) { (a, b) } else { (b, a) })
-    }
-
-    // Stop at the last occupied span, even when the CDF rounds to the
-    // plateau probability slightly before the exact boundary.
-    fn plateau_start(mix: Mixture<'a>, low: Ratio, mid: Ratio) -> Ratio {
-        mix.distribution_components()
-            .filter_map(|(_, e)| e.pieces(low, mid).rev().find(|p| p.mass() > 0.))
-            .fold(low, |start, p| if p.b > start { p.b } else { start })
-    }
-}
-
 impl<'a> ExpiryView<'a> {
     pub(in crate::query) fn checked_total_mass(self) -> Result<f64> {
         self.pieces(Ratio::ZERO, Ratio::INFINITY)
@@ -1207,6 +1156,52 @@ impl<'a> ExpiryView<'a> {
     }
 }
 
+impl<'a> Mixture<'a> {
+    fn distribution_components(self) -> impl Iterator<Item = (f64, ExpiryView<'a>)> {
+        self.components().filter(|(w, _)| *w > 0.)
+    }
+
+    fn distribution_sum(self, f: impl Fn(ExpiryView<'a>) -> f64) -> f64 {
+        self.distribution_components().map(|(w, e)| w * f(e)).sum()
+    }
+
+    // A single fitted law keeps raw units throughout conditioning. In a
+    // blend each expiry must contribute its clock weight at full support.
+    fn measure_components(self) -> impl Iterator<Item = (ComponentScale, ExpiryView<'a>)> {
+        self.distribution_components().map(move |(weight, e)| {
+            let scale = match self {
+                Self::Fitted(_) => ComponentScale::raw(weight),
+                Self::Blended { .. } => ComponentScale::blended(weight, e),
+            };
+            (scale, e)
+        })
+    }
+
+    fn conditioned(self, c: Condition, f: impl Fn(ExpiryView<'a>) -> f64) -> f64 {
+        // Match condition's sum before dividing so the full interval is exactly one.
+        let sum = self
+            .measure_components()
+            .map(|(scale, e)| scale.weighted(f(e)))
+            .sum::<Option<f64>>();
+        if let Some(sum) = sum {
+            return sum / c.mass;
+        }
+        // Subnormal contributions may already have rounded in c.mass.
+        // Scale both sums identically so full mass stays exact across gaps.
+        let sum = self
+            .measure_components()
+            .map(|(scale, e)| scale.apply(f(e), c.mass))
+            .sum::<f64>();
+        sum / self.scaled_retained(c)
+    }
+
+    fn scaled_retained(self, c: Condition) -> f64 {
+        self.measure_components()
+            .map(|(scale, e)| scale.apply(e.raw_mass(c.low(), c.high()), c.mass))
+            .sum()
+    }
+}
+
 impl Cumulative {
     fn new(expiry: ExpiryView<'_>) -> Self {
         let len = expiry.surface.curve(expiry.index).breaks().len();
@@ -1242,6 +1237,11 @@ impl Cumulative {
             valid,
         }
     }
+}
+
+impl Ratio {
+    const ZERO: Self = Self(0.);
+    const INFINITY: Self = Self(f64::INFINITY);
 }
 
 impl Ratio {
@@ -1441,6 +1441,15 @@ enum DensityWeight {
 enum Domain<'a> {
     Displayed,
     Spline(Contraction<'a>),
+}
+
+impl Domain<'_> {
+    fn root(self, x: Ratio) -> Root {
+        match self {
+            Self::Displayed => Root::Ratio(x),
+            Self::Spline(t) => Root::Log(t.log_x(x)),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1650,15 +1659,6 @@ impl Root {
                 Self::Ratio(x) => x.0.ln(),
                 Self::Power { log, .. } | Self::Log(log) => log,
             },
-        }
-    }
-}
-
-impl Domain<'_> {
-    fn root(self, x: Ratio) -> Root {
-        match self {
-            Self::Displayed => Root::Ratio(x),
-            Self::Spline(t) => Root::Log(t.log_x(x)),
         }
     }
 }

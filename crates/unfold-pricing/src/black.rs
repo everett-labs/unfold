@@ -26,9 +26,6 @@ use unfold_math::scaled_product;
 
 use crate::OptionKind;
 
-/// At or below this total variance the normalized price is intrinsic.
-pub(crate) const MIN_VARIANCE: f64 = 1e-16;
-
 /// Standardized Black coordinates for log-moneyness `k` and standard deviation `s`.
 pub struct BlackTerms {
     pub d1: f64,
@@ -164,12 +161,6 @@ pub fn normalized_vega_sigma(x: f64, w: f64, t: f64) -> f64 {
     t.sqrt() * norm_pdf(terms.d1)
 }
 
-/// Undiscounted forward delta and standard deviation sensitivity per unit forward.
-pub(crate) fn black_slopes(sign: f64, x: f64, s: f64) -> (f64, f64) {
-    let terms = BlackTerms::new(x.ln(), s);
-    (sign * norm_cdf(sign * terms.d1), norm_pdf(terms.d1))
-}
-
 /// Use the OTM price directly when the quote is available on that side.
 /// Converting a tiny put to a call and back can erase its entire time value.
 pub fn implied_s_from_time_value(x: f64, target: f64) -> f64 {
@@ -279,6 +270,15 @@ pub fn usable_iv(x: f64, call: f64, maturity: f64) -> Option<f64> {
 /// Keep finite annualized volatility above the pricing floor.
 pub fn filter_iv(strict_iv: f64) -> Option<f64> {
     (strict_iv.is_finite() && strict_iv > 1e-4).then_some(strict_iv)
+}
+
+/// At or below this total variance the normalized price is intrinsic.
+pub(crate) const MIN_VARIANCE: f64 = 1e-16;
+
+/// Undiscounted forward delta and standard deviation sensitivity per unit forward.
+pub(crate) fn black_slopes(sign: f64, x: f64, s: f64) -> (f64, f64) {
+    let terms = BlackTerms::new(x.ln(), s);
+    (sign * norm_cdf(sign * terms.d1), norm_pdf(terms.d1))
 }
 
 const INVERSION_MARGIN: f64 = 1e-14;

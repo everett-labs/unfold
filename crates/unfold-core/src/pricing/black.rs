@@ -32,6 +32,32 @@ use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 use crate::support::error::positive;
 
+/// Analytic European-equivalent Black/BSM Greeks evaluated at the strict `iv(strike)`.
+///
+/// Volatility is decimal (`1.0` = 100% vol), time is in years and
+/// `theta = -∂V/∂T` at fixed volatility, strike and basis-specific parameters.
+/// Forward bases hold the forward fixed. Discounted forward also holds the zero
+/// rate fixed. Spot holds spot, zero rate and total implied yield fixed.
+/// For inverse contracts, values differentiate the quote-currency equivalent
+/// `U = F * V_coin`. All higher-order Greeks (`gamma`, `vanna`, `volga`)
+/// differentiate the ordinary option value under `basis`.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct BlackGreeks {
+    pub basis: DeltaBasis,
+    pub iv: f64,
+    pub delta: f64,
+    pub gamma: f64,
+    /// Price sensitivity per unit of decimal volatility.
+    pub vega: f64,
+    pub theta: f64,
+    /// Volatility derivative of delta.
+    pub vanna: f64,
+    /// Volatility derivative of vega.
+    pub volga: f64,
+    /// Delta less premium divided by the differentiated underlying.
+    pub premium_adjusted_delta: f64,
+}
+
 /// Black-76 price in contract units.
 #[inline]
 pub(crate) fn black_price(
@@ -178,32 +204,6 @@ impl GreekScale {
             volga: scaled_product(&[phi, d1, d2, d, forward, sqrt_t], &[iv]),
         }
     }
-}
-
-/// Analytic European-equivalent Black/BSM Greeks evaluated at the strict `iv(strike)`.
-///
-/// Volatility is decimal (`1.0` = 100% vol), time is in years and
-/// `theta = -∂V/∂T` at fixed volatility, strike and basis-specific parameters.
-/// Forward bases hold the forward fixed. Discounted forward also holds the zero
-/// rate fixed. Spot holds spot, zero rate and total implied yield fixed.
-/// For inverse contracts, values differentiate the quote-currency equivalent
-/// `U = F * V_coin`. All higher-order Greeks (`gamma`, `vanna`, `volga`)
-/// differentiate the ordinary option value under `basis`.
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
-pub struct BlackGreeks {
-    pub basis: DeltaBasis,
-    pub iv: f64,
-    pub delta: f64,
-    pub gamma: f64,
-    /// Price sensitivity per unit of decimal volatility.
-    pub vega: f64,
-    pub theta: f64,
-    /// Volatility derivative of delta.
-    pub vanna: f64,
-    /// Volatility derivative of vega.
-    pub volga: f64,
-    /// Delta less premium divided by the differentiated underlying.
-    pub premium_adjusted_delta: f64,
 }
 
 #[cfg(test)]

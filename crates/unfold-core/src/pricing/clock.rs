@@ -197,13 +197,6 @@ pub(crate) fn iv_at_ratio(surface: SurfaceRef<'_>, j: usize, x: f64) -> Option<f
     usable_iv(x, surface.curve(j).call(x), surface.maturities()[j])
 }
 
-/// Use fitted IV for the exercise tree, falling back to the reference IV
-/// where the spline price has no usable Black inverse.
-#[inline]
-pub(super) fn exercise_iv(surface: SurfaceRef<'_>, j: usize, strike: f64) -> f64 {
-    exercise_iv_status(surface, j, strike).0
-}
-
 /// Only an inverted IV responds to changes in the fitted call.
 pub(crate) fn exercise_iv_status(surface: SurfaceRef<'_>, j: usize, strike: f64) -> (f64, bool) {
     match iv_at_ratio(surface, j, strike / surface.carry.f[j]) {
@@ -229,6 +222,13 @@ pub(crate) fn variance_clock(
     debug_assert_eq!(indices.len(), variances.len());
     let times = indices.iter().map(|&j| surface.maturities()[j]);
     Pchip::try_new(times.zip(variances.iter().copied()))
+}
+
+/// Use fitted IV for the exercise tree, falling back to the reference IV
+/// where the spline price has no usable Black inverse.
+#[inline]
+pub(super) fn exercise_iv(surface: SurfaceRef<'_>, j: usize, strike: f64) -> f64 {
+    exercise_iv_status(surface, j, strike).0
 }
 
 fn increasing_variances(

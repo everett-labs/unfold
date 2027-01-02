@@ -58,19 +58,6 @@ pub struct ModelFreeVariance {
     pub breakdown: Option<VarianceBreakdown>,
 }
 
-/// Decomposition of [`ModelFreeVariance::variance`] relative to the quoted
-/// strike span (`variance == left_tail + quoted + right_tail`). The tail
-/// boundaries are the outer quoted strikes, independent of the spline joins.
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
-pub struct VarianceBreakdown {
-    /// Annualized variance contributed by strikes inside the quoted strike span.
-    pub quoted: f64,
-    /// Annualized variance contributed by strikes below the lowest quoted strike.
-    pub left_tail: f64,
-    /// Annualized variance contributed by strikes above the highest quoted strike.
-    pub right_tail: f64,
-}
-
 impl ModelFreeVariance {
     /// Annualized decimal volatility (e.g. `0.20` for 20%), in [`Expiry::iv`](crate::Expiry::iv)
     /// units.
@@ -95,6 +82,19 @@ impl ModelFreeVariance {
     }
 }
 
+/// Decomposition of [`ModelFreeVariance::variance`] relative to the quoted
+/// strike span (`variance == left_tail + quoted + right_tail`). The tail
+/// boundaries are the outer quoted strikes, independent of the spline joins.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct VarianceBreakdown {
+    /// Annualized variance contributed by strikes inside the quoted strike span.
+    pub quoted: f64,
+    /// Annualized variance contributed by strikes below the lowest quoted strike.
+    pub left_tail: f64,
+    /// Annualized variance contributed by strikes above the highest quoted strike.
+    pub right_tail: f64,
+}
+
 impl ExpiryView<'_> {
     pub(crate) fn model_free_variance(&self) -> Result<ModelFreeVariance> {
         self.distribution().source.variance(self.maturity())
@@ -114,6 +114,51 @@ impl InterpolatedExpiryView<'_> {
 
     pub(crate) fn model_free_variance_in(&self, range: impl RangeBounds<f64>) -> Result<f64> {
         self.source.variance_in(range, self.maturity())
+    }
+}
+
+impl ExpiryView<'_> {
+    pub(super) fn checked_right_premium(self) -> Result<f64> {
+        let curve = self.surface.curve(self.index);
+        let premium = self.surface.resolve_zero(curve.right);
+        if premium < 0. || (premium > 0. && curve.tails().1 * premium == 0.) {
+            bail!(UnfoldError::solver_failure(
+                "unrepresentable right-tail mass"
+            ));
+        }
+        Ok(premium)
+    }
+
+    fn fitted_strip(self, a: f64, b: f64) -> Result<f64> {
+        let premium = self.checked_right_premium()?;
+        let curve = self.surface.curve(self.index);
+        let rate = curve.tails().1;
+        let join = curve.join_bounds().1;
+        // Split the call strikes at the join. Below it the entire exponential
+        // wing sees a tangent payoff. Above it only the wing can contribute.
+        let mut sum = 0.;
+        if a < join {
+            let edge = b.min(join);
+            sum = payoff_integral(a, edge, |low, high, payoff| {
+                self.pieces(low, Ratio(high.0.min(join)))
+                    .map(|piece| Segment::displayed(piece).integral(payoff))
+                    .sum()
+            })?;
+            if edge > 1. {
+                let pivot = a.max(1.);
+                let w = rate * premium;
+                // E[(X - join) 1{X > join}] = w / rate. Use the premium
+                // directly, even if 1 / rate would overflow.
+                sum += w * bregman_log_linear(edge, pivot)
+                    + ((w * (join - edge) + premium) / pivot) * ((edge - pivot) / edge);
+            }
+        }
+        if b > join && premium > 0. {
+            let low = a.max(join);
+            let call = premium * (-rate * (low - join)).exp();
+            sum += right_strip(low, b, rate, call)?;
+        }
+        Ok(sum)
     }
 }
 
@@ -196,51 +241,6 @@ impl Source<'_> {
                 })
                 .sum(),
         }
-    }
-}
-
-impl ExpiryView<'_> {
-    pub(super) fn checked_right_premium(self) -> Result<f64> {
-        let curve = self.surface.curve(self.index);
-        let premium = self.surface.resolve_zero(curve.right);
-        if premium < 0. || (premium > 0. && curve.tails().1 * premium == 0.) {
-            bail!(UnfoldError::solver_failure(
-                "unrepresentable right-tail mass"
-            ));
-        }
-        Ok(premium)
-    }
-
-    fn fitted_strip(self, a: f64, b: f64) -> Result<f64> {
-        let premium = self.checked_right_premium()?;
-        let curve = self.surface.curve(self.index);
-        let rate = curve.tails().1;
-        let join = curve.join_bounds().1;
-        // Split the call strikes at the join. Below it the entire exponential
-        // wing sees a tangent payoff. Above it only the wing can contribute.
-        let mut sum = 0.;
-        if a < join {
-            let edge = b.min(join);
-            sum = payoff_integral(a, edge, |low, high, payoff| {
-                self.pieces(low, Ratio(high.0.min(join)))
-                    .map(|piece| Segment::displayed(piece).integral(payoff))
-                    .sum()
-            })?;
-            if edge > 1. {
-                let pivot = a.max(1.);
-                let w = rate * premium;
-                // E[(X - join) 1{X > join}] = w / rate. Use the premium
-                // directly, even if 1 / rate would overflow.
-                sum += w * bregman_log_linear(edge, pivot)
-                    + ((w * (join - edge) + premium) / pivot) * ((edge - pivot) / edge);
-            }
-        }
-        if b > join && premium > 0. {
-            let low = a.max(join);
-            let call = premium * (-rate * (low - join)).exp();
-            sum += right_strip(low, b, rate, call)?;
-        }
-        Ok(sum)
     }
 }
 

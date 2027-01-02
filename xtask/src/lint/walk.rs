@@ -102,12 +102,6 @@ pub(super) fn is_test_only(attrs: &[syn::Attribute]) -> bool {
         .any(|meta| requires_test(&meta))
 }
 
-struct AstWalker<'a, 'b> {
-    ctx: Context<'a>,
-    rules: &'a [&'a dyn Rule],
-    diag: &'a mut Diagnostics<'b>,
-}
-
 macro_rules! dispatch {
     ($walker:ident, $method:ident, $node:expr) => {
         for rule in $walker.rules {
@@ -116,6 +110,12 @@ macro_rules! dispatch {
             }
         }
     };
+}
+
+struct AstWalker<'a, 'b> {
+    ctx: Context<'a>,
+    rules: &'a [&'a dyn Rule],
+    diag: &'a mut Diagnostics<'b>,
 }
 
 impl AstWalker<'_, '_> {

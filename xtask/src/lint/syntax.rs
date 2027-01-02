@@ -73,33 +73,58 @@ impl Rule for ItemLayout {
         let local: BTreeMap<_, _> = items
             .iter()
             .filter(|item| !is_test_only(item_attrs(item)))
-            .filter_map(item_decl)
-            .filter(|(_, _, kind)| !matches!(kind, DeclKind::Mod | DeclKind::Value))
-            .map(|(name, vis, _)| (name, Section::visibility(vis)))
+            .filter_map(|item| {
+                let (name, vis, kind) = item_decl(item)?;
+                match kind {
+                    DeclKind::Mod | DeclKind::Value => None,
+                    _ => Some((name, (Section::visibility(vis), item))),
+                }
+            })
             .collect();
-        let lookup = |path: &Path| {
-            local_name(path, &ctx.module_path).and_then(|name| local.get(name).copied())
-        };
         let mut current = Section::Mod;
+        let mut adjacent = None;
         for item in items {
+            // Only an impl for the same type can extend a declaration's group.
+            let previous = adjacent.take();
             let section = match item {
                 _ if is_test_only(item_attrs(item)) => Section::Test,
                 Item::Mod(module) if module.content.is_none() => Section::Mod,
                 Item::ExternCrate(_) => Section::Mod,
                 Item::Use(_) => Section::Use,
                 Item::Impl(block) => {
-                    if block.trait_.is_none() {
-                        check_inherent_impl(&block.items, diag);
-                    }
-                    nominal_path(&block.self_ty)
-                        .and_then(lookup)
-                        .or_else(|| block.trait_.as_ref().and_then(|(_, path, _)| lookup(path)))
-                        .unwrap_or(Section::Visible)
+                    let name = nominal_path(&block.self_ty)
+                        .and_then(|path| local_name(path, &ctx.module_path));
+                    adjacent = previous.filter(|&ty| Some(ty) == name);
+                    let target = name.and_then(|name| local.get(name));
+                    let fallback = if let Some((_, path, _)) = &block.trait_ {
+                        local_name(path, &ctx.module_path)
+                            .and_then(|name| local.get(name))
+                            .map_or(Section::Public, |&(section, _)| section)
+                    } else {
+                        let separated = adjacent.is_none()
+                            && matches!(target, Some((_, Item::Struct(_) | Item::Enum(_))));
+                        if let Some(name) = name.filter(|_| separated) {
+                            diag.report(
+                                block.impl_token.span,
+                                format_args!(
+                                    "place inherent impl `{name}` immediately after its type declaration"
+                                ),
+                            );
+                        }
+                        check_inherent_impl(&block.items, diag)
+                    };
+                    target.map_or(fallback, |&(section, _)| section)
                 }
-                // Macros have textual scope and do not start the private section.
-                _ => item_decl(item)
-                    .map(|(_, vis, _)| Section::visibility(vis))
-                    .unwrap_or_else(|| current.clamp(Section::Visible, Section::Private)),
+                _ => match item_decl(item) {
+                    Some((name, vis, _)) => {
+                        if matches!(item, Item::Struct(_) | Item::Enum(_)) {
+                            adjacent = Some(name);
+                        }
+                        Section::visibility(vis)
+                    }
+                    // Macros have textual scope and do not start a narrower section.
+                    None => current.clamp(Section::Public, Section::Private),
+                },
             };
 
             if section >= current {
@@ -113,7 +138,9 @@ impl Rule for ItemLayout {
                     "place external module declarations and extern crates before imports and other items"
                 }
                 (_, Section::Use) => "place imports before other items",
-                _ => "place externally visible items before private helpers (newspaper order)",
+                _ => {
+                    "order items by visibility (pub, pub(crate), pub(super) or restricted, private)"
+                }
             };
             diag.report(item.span(), message);
         }
@@ -150,7 +177,9 @@ impl<'ast> Visit<'ast> for ParameterTypes<'_, '_> {
 enum Section {
     Mod,
     Use,
-    Visible,
+    Public,
+    Crate,
+    Restricted,
     Private,
     Test,
 }
@@ -158,8 +187,10 @@ enum Section {
 impl Section {
     fn visibility(vis: &Visibility) -> Self {
         match vis {
+            Visibility::Public(_) => Self::Public,
+            Visibility::Restricted(r) if r.path.is_ident("crate") => Self::Crate,
+            Visibility::Restricted(_) => Self::Restricted,
             Visibility::Inherited => Self::Private,
-            _ => Self::Visible,
         }
     }
 }
@@ -180,9 +211,10 @@ fn local_name<'a>(path: &'a Path, module: &[String]) -> Option<&'a syn::Ident> {
     }
 }
 
-fn check_inherent_impl(items: &[ImplItem], diag: &mut Diagnostics) {
+fn check_inherent_impl(items: &[ImplItem], diag: &mut Diagnostics) -> Section {
     let mut saw_test = false;
-    let mut saw_private = false;
+    let mut current = Section::Public;
+    let mut widest = Section::Private;
     for item in items {
         let attrs = enum_attrs!(item, ImplItem::{Const, Fn, Type, Macro});
         let Some(attrs) = attrs else { continue };
@@ -196,15 +228,23 @@ fn check_inherent_impl(items: &[ImplItem], diag: &mut Diagnostics) {
                 "move #[cfg(test)] items to the end of the inherent impl",
             );
         }
-        if let ImplItem::Fn(method) = item {
-            if matches!(method.vis, Visibility::Inherited) {
-                saw_private = true;
-            } else if saw_private {
+        let vis = match item {
+            ImplItem::Const(item) => &item.vis,
+            ImplItem::Fn(method) => &method.vis,
+            ImplItem::Type(item) => &item.vis,
+            _ => continue,
+        };
+        let section = Section::visibility(vis);
+        widest = widest.min(section);
+        if matches!(item, ImplItem::Fn(_)) {
+            if section < current {
                 diag.report(
-                    method.span(),
-                    "place externally visible methods before private helpers (newspaper order)",
+                    item.span(),
+                    "order methods by visibility (pub, pub(crate), pub(super) or restricted, private)",
                 );
             }
+            current = current.max(section);
         }
     }
+    widest
 }

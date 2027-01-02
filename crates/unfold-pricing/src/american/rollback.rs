@@ -302,6 +302,17 @@ impl Lattice {
     }
 }
 
+impl TerminalKnot {
+    pub(super) fn value(&self, kind: OptionKind, strike: f64, spot: f64, s: f64) -> f64 {
+        let payoff = if s * s <= MIN_VARIANCE {
+            payoff(kind, spot, strike)
+        } else {
+            black_price(kind, spot, strike, 1.0, s, 1.0)
+        };
+        self.discount * payoff
+    }
+}
+
 impl Step {
     fn exercise_cash(&self, kind: OptionKind) -> f64 {
         match kind {
@@ -317,17 +328,6 @@ impl ExerciseEvent {
             OptionKind::Call => self.pv_before,
             OptionKind::Put => self.pv_after,
         }
-    }
-}
-
-impl TerminalKnot {
-    pub(super) fn value(&self, kind: OptionKind, strike: f64, spot: f64, s: f64) -> f64 {
-        let payoff = if s * s <= MIN_VARIANCE {
-            payoff(kind, spot, strike)
-        } else {
-            black_price(kind, spot, strike, 1.0, s, 1.0)
-        };
-        self.discount * payoff
     }
 }
 

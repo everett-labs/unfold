@@ -86,6 +86,71 @@ pub(super) struct Observation {
     pub(super) midpoint: Option<(EuropeanCall, f64)>,
 }
 
+impl Observation {
+    // Exercise changes executable bounds, not the listed strike grid.
+    pub(super) fn has_spread(&self) -> bool {
+        self.raw_bid && self.ask.is_some()
+    }
+
+    pub(super) fn probe_noise(&self) -> f64 {
+        self.noise.hypot(self.conflict)
+    }
+
+    pub(super) fn loss(
+        &self,
+        qp: &mut Qp,
+        pending: &mut Vec<PendingLoss>,
+        model: Row,
+        probe: EuropeanCall,
+        weight: f64,
+    ) {
+        let error = |target: EuropeanCall| {
+            (model.clone() - Row::constant(target.value())) * (1. / self.noise)
+        };
+        // As a midpoint loses information, transfer that share of its
+        // loss to the remaining executable bounds. In particular the
+        // ask's weight is independent of whether the bid crosses exercise.
+        let confidence = self.midpoint.map_or(0., |(_, w)| w);
+        if let Some((mid, strength)) = self.midpoint {
+            let row = error(mid);
+            let weight = weight * strength;
+            qp.penalty(row.clone(), weight / 2.);
+            if (probe.value() - mid.value()).abs() <= self.noise {
+                pending.push(PendingLoss::Quadratic { row, weight });
+            } else {
+                qp.expand(&row, weight);
+            }
+        }
+        if confidence == 1. {
+            return;
+        }
+        let weight = weight * (1. - confidence);
+        for (price, sign) in [(self.bid, -1.), (self.ask, 1.)] {
+            let Some(limit) = price else {
+                continue;
+            };
+            let row = error(limit) * sign;
+            if (probe.value() - limit.value()) * sign <= 0. {
+                pending.push(PendingLoss::Inactive { row, weight });
+            } else {
+                qp.hinge(row, weight);
+            }
+        }
+    }
+
+    fn has_smile_spread(&self) -> bool {
+        self.smile_spread
+    }
+
+    fn residual(&self, call: EuropeanCall) -> f64 {
+        self.ask.map_or(0., |a| (call.value() - a.value()).max(0.))
+            - self.bid.map_or(0., |b| (b.value() - call.value()).max(0.))
+    }
+}
+
+// Use the same strike resolution for local grid detail and independent wing prices.
+pub(super) const LOG_STRIKE_TOLERANCE: f64 = 1e-12;
+
 pub(super) struct ExpiryObservations {
     pub(super) premium_scale: f64,
     pub(super) noise_multiplier: f64,
@@ -94,9 +159,6 @@ pub(super) struct ExpiryObservations {
     pub(super) local: LocalWidth,
     pub(super) rows: Vec<Observation>,
 }
-
-// Use the same strike resolution for local grid detail and independent wing prices.
-pub(super) const LOG_STRIKE_TOLERANCE: f64 = 1e-12;
 
 impl ExpiryObservations {
     pub(super) fn smile_strikes(&self) -> Vec<f64> {
@@ -530,67 +592,9 @@ pub(super) fn observations(
     Ok(observations)
 }
 
-impl Observation {
-    // Exercise changes executable bounds, not the listed strike grid.
-    pub(super) fn has_spread(&self) -> bool {
-        self.raw_bid && self.ask.is_some()
-    }
-
-    pub(super) fn probe_noise(&self) -> f64 {
-        self.noise.hypot(self.conflict)
-    }
-
-    pub(super) fn loss(
-        &self,
-        qp: &mut Qp,
-        pending: &mut Vec<PendingLoss>,
-        model: Row,
-        probe: EuropeanCall,
-        weight: f64,
-    ) {
-        let error = |target: EuropeanCall| {
-            (model.clone() - Row::constant(target.value())) * (1. / self.noise)
-        };
-        // As a midpoint loses information, transfer that share of its
-        // loss to the remaining executable bounds. In particular the
-        // ask's weight is independent of whether the bid crosses exercise.
-        let confidence = self.midpoint.map_or(0., |(_, w)| w);
-        if let Some((mid, strength)) = self.midpoint {
-            let row = error(mid);
-            let weight = weight * strength;
-            qp.penalty(row.clone(), weight / 2.);
-            if (probe.value() - mid.value()).abs() <= self.noise {
-                pending.push(PendingLoss::Quadratic { row, weight });
-            } else {
-                qp.expand(&row, weight);
-            }
-        }
-        if confidence == 1. {
-            return;
-        }
-        let weight = weight * (1. - confidence);
-        for (price, sign) in [(self.bid, -1.), (self.ask, 1.)] {
-            let Some(limit) = price else {
-                continue;
-            };
-            let row = error(limit) * sign;
-            if (probe.value() - limit.value()) * sign <= 0. {
-                pending.push(PendingLoss::Inactive { row, weight });
-            } else {
-                qp.hinge(row, weight);
-            }
-        }
-    }
-
-    fn has_smile_spread(&self) -> bool {
-        self.smile_spread
-    }
-
-    fn residual(&self, call: EuropeanCall) -> f64 {
-        self.ask.map_or(0., |a| (call.value() - a.value()).max(0.))
-            - self.bid.map_or(0., |b| (b.value() - call.value()).max(0.))
-    }
-}
+// A prediction only adds exact epigraphs. It never changes a loss or
+// accepts an unexpanded row beyond its breakpoint.
+pub(super) const GUARD: f64 = 0.05;
 
 // A Huber loss equals its quadratic extension in the central band.
 // An inactive one-sided loss is identically zero on the safe side. Add
@@ -601,10 +605,6 @@ pub(super) enum PendingLoss {
     Quadratic { row: Row, weight: f64 },
     Inactive { row: Row, weight: f64 },
 }
-
-// A prediction only adds exact epigraphs. It never changes a loss or
-// accepts an unexpanded row beyond its breakpoint.
-pub(super) const GUARD: f64 = 0.05;
 
 impl PendingLoss {
     pub(super) fn expand(self, qp: &mut Qp) {

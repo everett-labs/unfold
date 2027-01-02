@@ -47,53 +47,6 @@ impl DistributionView<'_> {
     }
 }
 
-impl Segment<'_> {
-    // Lines use the original spline coordinate. Both wings use exponential
-    // decay measured from the near end of this already conditioned piece.
-    fn resolve_break(self, view: &DistributionView, x: f64) -> f64 {
-        let p = self.piece;
-        let log_x = || match view.coordinate {
-            Coordinate::LogMoneyness => x,
-            Coordinate::Normalized => x.ln(),
-            Coordinate::Price => x.ln() - view.source.forward().ln(),
-        };
-        if let Shape::Power(k, _, log_b, _) = p.shape {
-            return k * (log_b - log_x());
-        }
-        let z = match self.domain {
-            Domain::Displayed => view.ratio(x).0,
-            Domain::Spline(c) if view.coordinate == Coordinate::LogMoneyness => c.log_z(x).exp(),
-            Domain::Spline(c) => c.spline_bound(view.ratio(x)).0,
-        };
-        match p.shape {
-            Shape::Exponential(rate, _) if !z.is_finite() => {
-                // Just as in project(), the decay time can be finite even
-                // when the underlying spline ratio is unrepresentable.
-                let log_z = match self.domain {
-                    Domain::Displayed => log_x(),
-                    Domain::Spline(c) => c.log_z(log_x()),
-                };
-                (rate.ln() + log_z).exp() - rate * p.a.0
-            }
-            Shape::Exponential(rate, _) => rate * (z - p.a.0),
-            _ => z,
-        }
-    }
-}
-
-impl Weight {
-    // A small share or a remote cut can erase the probability before it
-    // multiplies a large payoff. Form its log from the original factors.
-    fn split(parent: f64, share: f64, decay: f64) -> Self {
-        let probability = parent * ((-decay).exp() * share);
-        if share > 0. && probability < f64::MIN_POSITIVE {
-            Self::Log(parent.ln() - decay + share.ln())
-        } else {
-            Self::Direct(probability)
-        }
-    }
-}
-
 impl<'a> Map<'a> {
     // Adjacent floats leave one possible sample only when the other
     // endpoint of the slice is an included bound, never a second cut.
@@ -252,5 +205,52 @@ impl<'a> Map<'a> {
             }
             Some(Ok(map))
         })
+    }
+}
+
+impl Segment<'_> {
+    // Lines use the original spline coordinate. Both wings use exponential
+    // decay measured from the near end of this already conditioned piece.
+    fn resolve_break(self, view: &DistributionView, x: f64) -> f64 {
+        let p = self.piece;
+        let log_x = || match view.coordinate {
+            Coordinate::LogMoneyness => x,
+            Coordinate::Normalized => x.ln(),
+            Coordinate::Price => x.ln() - view.source.forward().ln(),
+        };
+        if let Shape::Power(k, _, log_b, _) = p.shape {
+            return k * (log_b - log_x());
+        }
+        let z = match self.domain {
+            Domain::Displayed => view.ratio(x).0,
+            Domain::Spline(c) if view.coordinate == Coordinate::LogMoneyness => c.log_z(x).exp(),
+            Domain::Spline(c) => c.spline_bound(view.ratio(x)).0,
+        };
+        match p.shape {
+            Shape::Exponential(rate, _) if !z.is_finite() => {
+                // Just as in project(), the decay time can be finite even
+                // when the underlying spline ratio is unrepresentable.
+                let log_z = match self.domain {
+                    Domain::Displayed => log_x(),
+                    Domain::Spline(c) => c.log_z(log_x()),
+                };
+                (rate.ln() + log_z).exp() - rate * p.a.0
+            }
+            Shape::Exponential(rate, _) => rate * (z - p.a.0),
+            _ => z,
+        }
+    }
+}
+
+impl Weight {
+    // A small share or a remote cut can erase the probability before it
+    // multiplies a large payoff. Form its log from the original factors.
+    fn split(parent: f64, share: f64, decay: f64) -> Self {
+        let probability = parent * ((-decay).exp() * share);
+        if share > 0. && probability < f64::MIN_POSITIVE {
+            Self::Log(parent.ln() - decay + share.ln())
+        } else {
+            Self::Direct(probability)
+        }
     }
 }

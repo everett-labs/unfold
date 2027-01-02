@@ -35,21 +35,17 @@ pub(crate) struct PricerView<'a> {
     inner: ContractPricer<'a>,
 }
 
-impl ExpiryView<'_> {
-    pub(super) fn normalized_price(self, kind: OptionKind, Ratio(x): Ratio) -> f64 {
-        ContractPricer::normalized_price_at_ratio(**self.surface, self.index, kind, x)
+impl fmt::Debug for PricerView<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pricer")
+            .field("expiry", &self.expiry)
+            .field("coordinate", &self.coordinate)
+            .field("min_tree_steps", &self.inner.min_tree_steps())
+            .finish_non_exhaustive()
     }
 }
 
 impl<'a> PricerView<'a> {
-    pub(super) fn new(expiry: ExpiryView<'a>) -> Self {
-        Self {
-            expiry,
-            coordinate: Coordinate::Price,
-            inner: ContractPricer::new(*expiry.surface, expiry.index),
-        }
-    }
-
     pub(crate) fn normalized(&self) -> Self {
         self.with_coordinate(Coordinate::Normalized)
     }
@@ -106,6 +102,14 @@ impl<'a> PricerView<'a> {
         Ok(price - european)
     }
 
+    pub(super) fn new(expiry: ExpiryView<'a>) -> Self {
+        Self {
+            expiry,
+            coordinate: Coordinate::Price,
+            inner: ContractPricer::new(*expiry.surface, expiry.index),
+        }
+    }
+
     fn with_coordinate(&self, coordinate: Coordinate) -> Self {
         Self {
             expiry: self.expiry,
@@ -140,12 +144,8 @@ impl<'a> PricerView<'a> {
     }
 }
 
-impl fmt::Debug for PricerView<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Pricer")
-            .field("expiry", &self.expiry)
-            .field("coordinate", &self.coordinate)
-            .field("min_tree_steps", &self.inner.min_tree_steps())
-            .finish_non_exhaustive()
+impl ExpiryView<'_> {
+    pub(super) fn normalized_price(self, kind: OptionKind, Ratio(x): Ratio) -> f64 {
+        ContractPricer::normalized_price_at_ratio(**self.surface, self.index, kind, x)
     }
 }

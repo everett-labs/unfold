@@ -70,52 +70,6 @@ use crate::support::parallel::available_workers;
 use crate::support::parallel::map_indices;
 use crate::support::parallel::try_map_indices;
 
-/// Expiries are independent until the joint solve. Schedule longer
-/// maturities first and restore input order, including the first error.
-pub(super) fn map_expiries<T: Send>(
-    chain: &PreparedChain<'_>,
-    f: impl Fn(usize) -> Result<T> + Sync,
-) -> Result<Vec<T>> {
-    let n = chain.expiries.len();
-    try_map_indices(n, worker_count(chain, n), ScheduleOrder::Reverse, f)
-}
-
-pub(super) fn spline_solution(
-    curves: Vec<CallSpline>,
-    observations: &[ExpiryObservations],
-) -> Vec<ExpirySpline> {
-    debug_assert_eq!(curves.len(), observations.len());
-    curves
-        .into_iter()
-        .zip(observations)
-        .map(|(curve, expiry)| ExpirySpline {
-            curve,
-            width: expiry.width,
-            quoted_strike_range: expiry.quoted_strike_range,
-        })
-        .collect()
-}
-
-pub(super) struct CalendarCut {
-    pub(super) pair: DeliveryPair,
-    pub(super) x: f64,
-}
-
-pub(super) struct Inversion {
-    pub(super) pair: DeliveryPair,
-    pub(super) kind: OptionKind,
-    pub(super) strike: f64,
-    pub(super) near: CalendarPrice,
-    pub(super) far: CalendarPrice,
-}
-
-pub(super) struct CalendarCheck<'a> {
-    pub(super) tolerance: f64,
-    pub(super) pricers: Vec<CalendarPricers<'a>>,
-    pub(super) violations: Vec<Inversion>,
-    pub(super) cache: TerminalPrices,
-}
-
 pub(crate) struct Probe<'a> {
     calendar_batches: Vec<Vec<ListedComparison>>,
     prepared: Vec<PilotShape>,
@@ -809,6 +763,52 @@ impl<'a> Probe<'a> {
     fn input_index(&self, j: usize) -> usize {
         self.chain.expiries[j].input_index
     }
+}
+
+/// Expiries are independent until the joint solve. Schedule longer
+/// maturities first and restore input order, including the first error.
+pub(super) fn map_expiries<T: Send>(
+    chain: &PreparedChain<'_>,
+    f: impl Fn(usize) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    let n = chain.expiries.len();
+    try_map_indices(n, worker_count(chain, n), ScheduleOrder::Reverse, f)
+}
+
+pub(super) fn spline_solution(
+    curves: Vec<CallSpline>,
+    observations: &[ExpiryObservations],
+) -> Vec<ExpirySpline> {
+    debug_assert_eq!(curves.len(), observations.len());
+    curves
+        .into_iter()
+        .zip(observations)
+        .map(|(curve, expiry)| ExpirySpline {
+            curve,
+            width: expiry.width,
+            quoted_strike_range: expiry.quoted_strike_range,
+        })
+        .collect()
+}
+
+pub(super) struct CalendarCut {
+    pub(super) pair: DeliveryPair,
+    pub(super) x: f64,
+}
+
+pub(super) struct Inversion {
+    pub(super) pair: DeliveryPair,
+    pub(super) kind: OptionKind,
+    pub(super) strike: f64,
+    pub(super) near: CalendarPrice,
+    pub(super) far: CalendarPrice,
+}
+
+pub(super) struct CalendarCheck<'a> {
+    pub(super) tolerance: f64,
+    pub(super) pricers: Vec<CalendarPricers<'a>>,
+    pub(super) violations: Vec<Inversion>,
+    pub(super) cache: TerminalPrices,
 }
 
 #[derive(PartialEq, Eq, Hash)]

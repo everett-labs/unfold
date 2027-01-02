@@ -114,14 +114,14 @@ impl UnfoldError {
         self.expiry_indices.get().map_or(&[], Box::as_ref)
     }
 
-    pub(crate) fn with_expiry_indices(self, indices: impl IntoIterator<Item = usize>) -> Self {
-        self.attach_expiries(indices);
-        self
-    }
-
     /// Returns the human-readable detail message of this error.
     pub fn message(&self) -> &str {
         &self.message
+    }
+
+    pub(crate) fn with_expiry_indices(self, indices: impl IntoIterator<Item = usize>) -> Self {
+        self.attach_expiries(indices);
+        self
     }
 
     fn context(&self, kind: ErrorKind, message: impl Into<String>) -> Self {
@@ -153,13 +153,6 @@ impl fmt::Display for UnfoldError {
 
 impl Error for UnfoldError {}
 
-/// Internal helper to attach stage context to an [`exn::Exn<UnfoldError>`] while preserving its
-/// [`ErrorKind`] and the most specific expiry attribution.
-pub(crate) trait ResultContextExt<T> {
-    fn with_context(self, message: impl FnOnce() -> String) -> Result<T>;
-    fn at_expiries(self, indices: impl IntoIterator<Item = usize>) -> Result<T>;
-}
-
 impl<T> ResultContextExt<T> for Result<T> {
     #[track_caller]
     fn with_context(self, message: impl FnOnce() -> String) -> Result<T> {
@@ -175,6 +168,13 @@ impl<T> ResultContextExt<T> for Result<T> {
     fn at_expiries(self, indices: impl IntoIterator<Item = usize>) -> Result<T> {
         self.inspect_err(|err| err.attach_expiries(indices))
     }
+}
+
+/// Internal helper to attach stage context to an [`exn::Exn<UnfoldError>`] while preserving its
+/// [`ErrorKind`] and the most specific expiry attribution.
+pub(crate) trait ResultContextExt<T> {
+    fn with_context(self, message: impl FnOnce() -> String) -> Result<T>;
+    fn at_expiries(self, indices: impl IntoIterator<Item = usize>) -> Result<T>;
 }
 
 #[track_caller]
