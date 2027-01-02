@@ -116,6 +116,10 @@ pub fn implied_s_from_normalized_call(x: f64, c: f64) -> f64 {
 /// Use the OTM price directly when the quote is available on that side.
 /// Converting a tiny put to a call and back can erase its entire time value.
 pub fn implied_s_from_time_value(x: f64, target: f64) -> f64 {
+    if !(x.is_finite() && target.is_finite()) || x <= 0.0 {
+        return f64::NAN;
+    }
+
     let (side, upper) = if x >= 1.0 {
         (OptionKind::Call, 1.0)
     } else {
@@ -133,42 +137,66 @@ pub fn implied_s_from_time_value(x: f64, target: f64) -> f64 {
     let inflection = (2.0 * k.abs()).sqrt();
     let mut lo = 0.0_f64;
     let mut hi = (inflection + 4.0).max(8.0);
-    for _ in 0..10 {
-        if BlackTerms::new(k, hi).otm_price(x, side) >= target {
-            break;
+    let mut best_abs_err = loop {
+        let price = BlackTerms::new(k, hi).otm_price_with_s(x, side, hi);
+        if price >= target {
+            break price - target;
+        }
+        // Even at the largest finite x, d1 exceeds 20 at s = 64.
+        if hi >= 64.0 {
+            return f64::NAN;
         }
         hi *= 2.0;
-    }
+    };
+    let mut best_s = hi;
+    let tolerance = 1e-12 * target;
 
     let near_atm = (2.0 * PI).sqrt() * target / x.sqrt();
     let mut s = inflection.max(near_atm).clamp(lo, hi * 0.9);
     for _ in 0..32 {
         let terms = BlackTerms::new(k, s);
-        let price = terms.otm_price(x, side);
+        let price = terms.otm_price_with_s(x, side, s);
         let error = price - target;
-        if error < 0.0 {
-            lo = lo.max(s);
-        } else {
-            hi = hi.min(s);
+        if error == 0.0 {
+            return s;
         }
-        if error.abs() / target.max(1e-30) < 1e-12 && (hi - lo) < 1e-11 {
+        if error.abs() < best_abs_err {
+            best_s = s;
+            best_abs_err = error.abs();
+        }
+        if error < 0.0 {
+            lo = s;
+        } else {
+            hi = s;
+        }
+
+        // A rounded local step can be stationary even with a wide bracket.
+        let next = terms.next_s(s, price, target);
+        let midpoint = 0.5 * (lo + hi);
+        if midpoint == lo
+            || midpoint == hi
+            || (error.abs() <= tolerance && (hi - lo <= 1e-11 * s || next == Some(s)))
+        {
             break;
         }
 
         // Bisect when the local step leaves the bracket or the derivative vanishes.
-        s = terms
-            .next_s(s, price, target)
+        s = next
             .filter(|&next| next > lo && next < hi)
-            .unwrap_or(0.5 * (lo + hi));
+            .unwrap_or(midpoint);
     }
 
-    s
+    if best_abs_err <= tolerance {
+        best_s
+    } else {
+        f64::NAN
+    }
 }
 
 /// Invert normalized call price `c(x, sigma^2 T) -> annualized implied volatility sigma`.
 #[inline]
 pub fn implied_vol_from_normalized_call(x: f64, c: f64, t: f64) -> f64 {
-    if t <= 0.0 {
+    if !t.is_finite() || t <= 0.0 {
         return f64::NAN;
     }
 
@@ -202,10 +230,28 @@ impl BlackTerms {
     /// Time value for the out-of-the-money side, in forward units.
     #[inline]
     pub fn otm_price(&self, x: f64, side: OptionKind) -> f64 {
+        self.otm_price_with_s(x, side, self.d1 - self.d2)
+    }
+
+    // Pass the original width when available: d1 - d2 can lose significant digits.
+    #[inline]
+    fn otm_price_with_s(&self, x: f64, side: OptionKind, s: f64) -> f64 {
         if x == 1. {
             // CDF(d1) - CDF(-d1) loses the entire ATM premium when the
             // standard deviation is smaller than machine precision.
             return libm::erf(self.d1 * FRAC_1_SQRT_2);
+        }
+        // Subtracting two rounded tail probabilities magnifies their relative errors.
+        let a = match side {
+            OptionKind::Call => -self.d1,
+            OptionKind::Put => self.d2,
+        };
+        if a >= 4. || s < 0.1 {
+            let density = norm_pdf(self.d1);
+            if density == 0. {
+                return 0.;
+            }
+            return density * mills_difference(a, s);
         }
         match side {
             OptionKind::Call => norm_cdf(self.d1) - x * norm_cdf(self.d2),
@@ -268,9 +314,19 @@ fn mills_difference(a: f64, s: f64) -> f64 {
 /// C / (D F) or P / (D F). At the forward, evaluate the requested side directly.
 #[inline]
 fn normalized_price(kind: OptionKind, x: f64, w: f64) -> f64 {
+    if !x.is_finite() || w.is_nan() {
+        return f64::NAN;
+    }
+
     let intrinsic = kind.intrinsic(1.0, x);
     if w <= MIN_VARIANCE || x <= 0.0 {
         return intrinsic;
+    }
+    if w.is_infinite() {
+        return match kind {
+            OptionKind::Call => 1.0,
+            OptionKind::Put => x,
+        };
     }
 
     let side = if x > 1.0 {
@@ -280,7 +336,8 @@ fn normalized_price(kind: OptionKind, x: f64, w: f64) -> f64 {
     } else {
         kind
     };
-    let time_value = BlackTerms::new(x.ln(), w.sqrt()).otm_price(x, side);
+    let s = w.sqrt();
+    let time_value = BlackTerms::new(x.ln(), s).otm_price_with_s(x, side, s);
     (intrinsic + time_value).max(intrinsic)
 }
 
@@ -328,20 +385,73 @@ mod tests {
     }
 
     #[test]
+    fn inversion_expands_the_initial_bracket_near_the_call_limit() {
+        let target = reference_call(1., 10.);
+        assert_abs_diff_eq!(implied_s_from_time_value(1., target), 10., epsilon = 1e-9);
+    }
+
+    #[test]
+    fn inversion_validates_inputs_before_allowing_intrinsic_rounding() {
+        for x in [f64::NAN, 0., -1., f64::INFINITY, f64::NEG_INFINITY] {
+            for target in [-1e-15, 0., 1e-4] {
+                assert!(implied_s_from_time_value(x, target).is_nan());
+            }
+        }
+        for target in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(implied_s_from_time_value(1., target).is_nan());
+        }
+        for t in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0., -1.] {
+            assert!(implied_vol_from_normalized_call(1., 0.1, t).is_nan());
+        }
+        assert_eq!(implied_s_from_time_value(1., 0.), 0.);
+    }
+
+    #[test]
     fn inversion_preserves_tiny_time_values_on_either_wing_and_at_the_forward() {
-        let price = 1e-30;
-        let atm = implied_s_from_time_value(1., price);
-        // The ATM expansion starts with s / sqrt(2 pi).
-        assert!((atm / price - (2. * PI).sqrt()).abs() < 1e-12);
-        for x in [0.5_f64, 2.] {
-            let s = implied_s_from_time_value(x, price);
-            let z = x.ln().abs() / s;
-            let tail = |d: f64| 0.5 * libm::erfc(d * FRAC_1_SQRT_2);
-            let expected = x.min(1.) * tail(z - s / 2.) - x.max(1.) * tail(z + s / 2.);
-            assert!(
-                (expected / price - 1.).abs() < 1e-8,
-                "x={x}, s={s}, price={expected}"
-            );
+        for target in [1e-12, 1e-20, 1e-30, 1e-31, 1e-50, 1e-100, 1e-250] {
+            for x in [1., 1.25, 2., 0.5, 0.8] {
+                let s = implied_s_from_time_value(x, target);
+                let side = if x >= 1. {
+                    OptionKind::Call
+                } else {
+                    OptionKind::Put
+                };
+                let price = BlackTerms::new(x.ln(), s).otm_price(x, side);
+                assert!(
+                    (price - target).abs() <= 1e-12 * target,
+                    "x={x}, target={target:e}, s={s:e}, price={price:e}"
+                );
+                if x == 1. {
+                    // The ATM expansion starts with s / sqrt(2 pi).
+                    assert!((s / target - (2. * PI).sqrt()).abs() < 1e-14);
+                    continue;
+                }
+
+                // Bound s independently using the monotone difference of Gaussian tails.
+                let reference = |width: f64| {
+                    let z = x.ln().abs() / width;
+                    let tail = |d: f64| 0.5 * libm::erfc(d * FRAC_1_SQRT_2);
+                    x.min(1.) * tail(z - width / 2.) - x.max(1.) * tail(z + width / 2.)
+                };
+                assert!(reference(s * (1. - 1e-11)) < target);
+                assert!(reference(s * (1. + 1e-11)) > target);
+            }
+        }
+    }
+
+    #[test]
+    fn prices_respect_variance_limits_and_propagate_invalid_inputs() {
+        assert_eq!(normalized_call_from_w(2., f64::INFINITY), 1.);
+        let put = |x, sigma| black_price(OptionKind::Put, 1., x, 1., sigma, 1.);
+        assert_eq!(put(2., f64::INFINITY), 2.);
+        assert!(put(2., f64::NAN).is_nan());
+        assert!(normalized_call_from_w(2., f64::NAN).is_nan());
+        for x in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(normalized_call_from_w(x, 0.).is_nan());
+            assert!(put(x, 1.).is_nan());
+        }
+        for w in [f64::NEG_INFINITY, -1., 0., MIN_VARIANCE] {
+            assert_eq!(normalized_call_from_w(0.5, w), 0.5);
         }
     }
 
