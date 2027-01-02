@@ -31,6 +31,16 @@ pub enum DriftModel<'a> {
     },
 }
 
+impl<'a> DriftModel<'a> {
+    fn discount_schedule(self) -> Option<&'a TreeSchedule<'a>> {
+        match self {
+            Self::Spot(curve) => Some(curve),
+            Self::ContinuousSpot => None,
+            Self::Futures { discount_schedule } => discount_schedule,
+        }
+    }
+}
+
 /// Tree parameters for one maturity. Supply at least two steps. A variance
 /// clock pairs calendar times with cumulative variances, both starting at zero.
 pub struct TreeInputs<'a> {
@@ -511,16 +521,6 @@ pub(super) fn group_dividends<T>(
         merge(&mut first.amount, &mut next.amount);
         true
     });
-}
-
-impl<'a> DriftModel<'a> {
-    fn discount_schedule(self) -> Option<&'a TreeSchedule<'a>> {
-        match self {
-            Self::Spot(curve) => Some(curve),
-            Self::ContinuousSpot => None,
-            Self::Futures { discount_schedule } => discount_schedule,
-        }
-    }
 }
 
 const EX_DATE_TOL: f64 = 1e-12;

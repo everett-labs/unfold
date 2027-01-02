@@ -224,6 +224,57 @@ pub(crate) struct AmericanCalendarCheck {
     pub(crate) worst: Option<CalendarInversion>,
 }
 
+impl AmericanCalendarCheck {
+    fn check_pair(
+        &mut self,
+        surface: PricingSurface<'_>,
+        pair: DeliveryPair,
+        inputs: [&[usize]; 2],
+        strikes: &[f64],
+        mut cache: Option<&mut TerminalPrices>,
+    ) -> Result<()> {
+        let (lo, hi) = (pair.earlier, pair.later);
+        let near = CalendarPricers::new(surface, lo).at_expiries(inputs[0].iter().copied())?;
+        let far = CalendarPricers::new(surface, hi).at_expiries(inputs[1].iter().copied())?;
+        self.checked_pairs += 1;
+        let maximum = self.max_violation.get_or_insert(0.0);
+        for kind in [OptionKind::Call, OptionKind::Put] {
+            for &strike in strikes {
+                self.comparisons += 1;
+                let Some((price_lo, price_hi)) = near
+                    .compare(
+                        &far,
+                        kind,
+                        strike,
+                        self.tolerance,
+                        *maximum,
+                        cache.as_deref_mut(),
+                    )
+                    .at_expiries(inputs.into_iter().flatten().copied())?
+                else {
+                    continue;
+                };
+                let inversion = price_lo.value() - price_hi.value();
+                if inversion > *maximum {
+                    *maximum = inversion;
+                    self.worst = Some(CalendarInversion {
+                        expiry_lo_index: lo,
+                        expiry_hi_index: hi,
+                        expiry_lo: surface.carry.expiries[lo].clone(),
+                        expiry_hi: surface.carry.expiries[hi].clone(),
+                        strike,
+                        kind,
+                        price_lo: price_lo.value(),
+                        price_hi: price_hi.value(),
+                        inversion,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct CalendarInversion {
     pub(crate) expiry_lo_index: usize,
@@ -397,57 +448,6 @@ pub(crate) fn violations(
     cuts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(b.1.total_cmp(&a.1)));
     cuts.dedup_by(|a, b| a.0 == b.0);
     Some(cuts)
-}
-
-impl AmericanCalendarCheck {
-    fn check_pair(
-        &mut self,
-        surface: PricingSurface<'_>,
-        pair: DeliveryPair,
-        inputs: [&[usize]; 2],
-        strikes: &[f64],
-        mut cache: Option<&mut TerminalPrices>,
-    ) -> Result<()> {
-        let (lo, hi) = (pair.earlier, pair.later);
-        let near = CalendarPricers::new(surface, lo).at_expiries(inputs[0].iter().copied())?;
-        let far = CalendarPricers::new(surface, hi).at_expiries(inputs[1].iter().copied())?;
-        self.checked_pairs += 1;
-        let maximum = self.max_violation.get_or_insert(0.0);
-        for kind in [OptionKind::Call, OptionKind::Put] {
-            for &strike in strikes {
-                self.comparisons += 1;
-                let Some((price_lo, price_hi)) = near
-                    .compare(
-                        &far,
-                        kind,
-                        strike,
-                        self.tolerance,
-                        *maximum,
-                        cache.as_deref_mut(),
-                    )
-                    .at_expiries(inputs.into_iter().flatten().copied())?
-                else {
-                    continue;
-                };
-                let inversion = price_lo.value() - price_hi.value();
-                if inversion > *maximum {
-                    *maximum = inversion;
-                    self.worst = Some(CalendarInversion {
-                        expiry_lo_index: lo,
-                        expiry_hi_index: hi,
-                        expiry_lo: surface.carry.expiries[lo].clone(),
-                        expiry_hi: surface.carry.expiries[hi].clone(),
-                        strike,
-                        kind,
-                        price_lo: price_lo.value(),
-                        price_hi: price_hi.value(),
-                        inversion,
-                    });
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 /// Adjacent even and odd grids reduce lattice oscillation. Each pricer

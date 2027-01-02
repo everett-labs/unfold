@@ -253,6 +253,32 @@ pub enum OptionKind {
     Put,
 }
 
+impl OptionKind {
+    pub(crate) fn pricing(self) -> unfold_pricing::OptionKind {
+        match self {
+            Self::Call => unfold_pricing::OptionKind::Call,
+            Self::Put => unfold_pricing::OptionKind::Put,
+        }
+    }
+    pub(crate) fn intrinsic(self, underlying: f64, strike: f64) -> f64 {
+        self.pricing().intrinsic(underlying, strike)
+    }
+    /// At the forward, use the call. Keep the same tolerance for fitting and scoring.
+    pub(crate) fn is_otm(self, x: f64) -> bool {
+        match self {
+            Self::Call => x >= 1.0 - 1e-12,
+            Self::Put => x < 1.0 - 1e-12,
+        }
+    }
+    /// ITM by more than a fraction of the forward, measured in x = K/F.
+    pub(crate) fn is_itm_beyond(self, x: f64, margin: f64) -> bool {
+        match self {
+            Self::Call => x < 1.0 - margin,
+            Self::Put => x > 1.0 + margin,
+        }
+    }
+}
+
 /// Basis for Delta queries, Black Greeks, and sticky-moneyness surface Greeks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -297,32 +323,6 @@ pub enum QuoteSelection {
     /// on the initial forward. Scoring and reported strike ranges use only
     /// quotes that are OTM at the fitted forward.
     OtmOnly,
-}
-
-impl OptionKind {
-    pub(crate) fn pricing(self) -> unfold_pricing::OptionKind {
-        match self {
-            Self::Call => unfold_pricing::OptionKind::Call,
-            Self::Put => unfold_pricing::OptionKind::Put,
-        }
-    }
-    pub(crate) fn intrinsic(self, underlying: f64, strike: f64) -> f64 {
-        self.pricing().intrinsic(underlying, strike)
-    }
-    /// At the forward, use the call. Keep the same tolerance for fitting and scoring.
-    pub(crate) fn is_otm(self, x: f64) -> bool {
-        match self {
-            Self::Call => x >= 1.0 - 1e-12,
-            Self::Put => x < 1.0 - 1e-12,
-        }
-    }
-    /// ITM by more than a fraction of the forward, measured in x = K/F.
-    pub(crate) fn is_itm_beyond(self, x: f64, margin: f64) -> bool {
-        match self {
-            Self::Call => x < 1.0 - margin,
-            Self::Put => x > 1.0 + margin,
-        }
-    }
 }
 
 impl QuoteSelection {

@@ -80,6 +80,26 @@ pub(crate) struct AmericanFitConfig {
     pub(crate) spline: SplineConfig,
 }
 
+impl AmericanFitConfig {
+    fn rate_bounds(&self, spec: ContractSpec, published: bool) -> (f64, f64) {
+        rate_bounds(
+            rate_floor(self.allow_negative_rates),
+            self.max_rate,
+            spec,
+            published,
+        )
+    }
+
+    fn discount_bounds(
+        &self,
+        spec: ContractSpec,
+        t: f64,
+        published: bool,
+    ) -> Result<DiscountBounds> {
+        DiscountBounds::try_new(self.rate_bounds(spec, published), t)
+    }
+}
+
 /// Borrowed initial carry curve and exercise plateaus passed into direct American calibration.
 pub(crate) struct AmericanSeed<'a> {
     pub(crate) carry: &'a Carry,
@@ -231,26 +251,6 @@ impl Step<'_> {
 
     pub(super) fn mark_widespread_cuts(&mut self) {
         self.cuts.widespread = true;
-    }
-}
-
-impl AmericanFitConfig {
-    fn rate_bounds(&self, spec: ContractSpec, published: bool) -> (f64, f64) {
-        rate_bounds(
-            rate_floor(self.allow_negative_rates),
-            self.max_rate,
-            spec,
-            published,
-        )
-    }
-
-    fn discount_bounds(
-        &self,
-        spec: ContractSpec,
-        t: f64,
-        published: bool,
-    ) -> Result<DiscountBounds> {
-        DiscountBounds::try_new(self.rate_bounds(spec, published), t)
     }
 }
 

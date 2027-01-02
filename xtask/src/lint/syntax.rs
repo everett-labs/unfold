@@ -16,6 +16,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use syn::Expr;
 use syn::FnArg;
@@ -75,6 +76,8 @@ pub(super) struct ItemLayout;
 
 impl Rule for ItemLayout {
     fn check_items(&self, items: &[Item], ctx: &Context, diag: &mut Diagnostics) {
+        const TESTS_LAST: &str = "move #[cfg(test)] items to the end of the module";
+
         // Resolve impls even when their declarations follow them.
         let local: BTreeMap<_, _> = items
             .iter()
@@ -109,8 +112,17 @@ impl Rule for ItemLayout {
                             local.get(name).map(|&(section, _)| section)
                         })
                         .unwrap_or(Section::Public)
-                    } else {
+                    } else if let Some(section) =
                         inherent_section(block, name, decl, &mut inherent, diag)
+                    {
+                        section
+                    } else {
+                        // A rejected block can still extend its own declaration group.
+                        adjacent = previous.filter(|&ty| Some(ty) == name);
+                        if current == Section::Test {
+                            diag.report(item.span(), TESTS_LAST);
+                        }
+                        continue;
                     };
 
                     if Some(section) == decl {
@@ -147,7 +159,7 @@ impl Rule for ItemLayout {
             }
 
             let message = match (current, section) {
-                (Section::Test, _) => "move #[cfg(test)] items to the end of the module",
+                (Section::Test, _) => TESTS_LAST,
                 (_, Section::Mod) => {
                     "place external module declarations and extern crates before imports and other items"
                 }
@@ -328,7 +340,7 @@ fn inherent_section(
     decl: Option<Section>,
     seen: &mut HashMap<InherentKey, Section>,
     diag: &mut Diagnostics,
-) -> Section {
+) -> Option<Section> {
     let (widest, narrowest) = check_inherent_impl(&block.items, diag);
     let kind = InherentKind::of(block);
     // Both ends of a split must reflect the visibility of the type itself.
@@ -342,25 +354,31 @@ fn inherent_section(
         }
     };
     let Some(path) = nominal_path(&block.self_ty) else {
-        return widest;
+        return Some(widest);
     };
     let key = InherentKey::new(block, path, name.is_some(), kind);
-    seen.entry(key)
-        .and_modify(|previous| {
-            if kind == InherentKind::Export || widest <= *previous {
-                let name = name.map_or_else(|| path_segments(path).join("::"), ident_name);
-                let message = match kind {
-                    InherentKind::Export => format!("duplicate export inherent impl `{name}`"),
-                    InherentKind::Plain => format!(
-                        "split inherent impl `{name}` only into strictly narrower visibility blocks"
-                    ),
-                };
-                diag.report(block.impl_token.span, message);
-            }
-            *previous = (*previous).max(narrowest);
-        })
-        .or_insert(narrowest);
-    widest
+    let previous = match seen.entry(key) {
+        Entry::Vacant(entry) => {
+            // Place the primary block with its type, but reserve its full member range.
+            entry.insert(narrowest);
+            return Some(decl.unwrap_or(widest));
+        }
+        Entry::Occupied(mut entry) => entry.insert(narrowest.max(*entry.get())),
+    };
+    if kind == InherentKind::Export || widest <= previous {
+        let name = name.map_or_else(|| path_segments(path).join("::"), ident_name);
+        let message = match kind {
+            InherentKind::Export => format!("duplicate export inherent impl `{name}`"),
+            InherentKind::Plain => format!(
+                "split inherent impl `{name}` only into strictly narrower visibility blocks"
+            ),
+        };
+        diag.report(block.impl_token.span, message);
+        if decl.is_some() {
+            return None;
+        }
+    }
+    Some(widest)
 }
 
 fn check_inherent_impl(items: &[ImplItem], diag: &mut Diagnostics) -> (Section, Section) {
