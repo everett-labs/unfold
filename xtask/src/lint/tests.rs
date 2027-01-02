@@ -13,6 +13,31 @@
 // limitations under the License.
 
 use super::*;
+use crate::lint::SourceScope::Production;
+use crate::lint::SourceScope::Test;
+
+#[track_caller]
+pub(super) fn assert_error_counts(errors: &[String], expected: &[(&str, usize)]) {
+    let total: usize = expected.iter().map(|(_, count)| count).sum();
+    assert_eq!(errors.len(), total, "{errors:?}");
+    for &(message, count) in expected {
+        let found = errors.iter().filter(|e| e.contains(message)).count();
+        assert_eq!(found, count, "expected {message:?} in {errors:?}");
+    }
+}
+
+pub(super) fn collect_prod_crate(name: &str, files: &[(&str, &str)]) -> CrateScan {
+    let mut scan = CrateScan::new(name, Path::new("src"));
+    for &(path, source) in files {
+        let module = module_path_for(Path::new("src"), Path::new(path));
+        scan.collect_source(path.into(), Production, module, source);
+    }
+    scan
+}
+
+pub(super) fn scan_prod_crate(name: &str, files: &[(&str, &str)]) -> Vec<String> {
+    collect_prod_crate(name, files).run(RULES, &Default::default())
+}
 
 fn scan_module(
     scope: SourceScope,
@@ -36,25 +61,19 @@ fn diagnostics_in(scope: SourceScope, source: &str) -> Vec<String> {
 }
 
 fn diagnostics(source: &str) -> Vec<String> {
-    diagnostics_in(SourceScope::Production, source)
+    diagnostics_in(Production, source)
 }
 
 #[test]
 fn only_conventional_test_entries_route_to_test_scope() {
     for name in ["tests", "tests.rs", "price_tests.rs", "testing.rs"] {
-        assert_eq!(
-            classify_entry(SourceScope::Production, name),
-            SourceScope::Test
-        );
+        assert_eq!(classify_entry(Production, name), Test);
     }
     for name in ["testing", "contests.rs", "test_utils.rs", "lib.rs"] {
-        assert_eq!(
-            classify_entry(SourceScope::Production, name),
-            SourceScope::Production
-        );
-        assert_eq!(classify_entry(SourceScope::Test, name), SourceScope::Test);
+        assert_eq!(classify_entry(Production, name), Production);
+        assert_eq!(classify_entry(Test, name), Test);
     }
-    assert!(diagnostics_in(SourceScope::Test, "fn f() { assert!(false); }").is_empty());
+    assert!(diagnostics_in(Test, "fn f() { assert!(false); }").is_empty());
 }
 
 #[test]
@@ -96,7 +115,7 @@ fn small_tuples_returns_and_callback_signatures_are_exempt() {
 #[test]
 fn wide_tuple_parameters_skip_test_files_items_and_arguments() {
     let source = "fn f(x: (u8, u8, u8, u8)) {}";
-    assert!(diagnostics_in(SourceScope::Test, source).is_empty());
+    assert!(diagnostics_in(Test, source).is_empty());
     assert!(diagnostics(&format!("#[cfg(test)] {source}")).is_empty());
     assert!(diagnostics("fn f(#[cfg(test)] x: (u8, u8, u8, u8)) {}").is_empty());
 }
@@ -349,7 +368,7 @@ fn run() {
 }
 "#;
     let errors = scan_module(
-        SourceScope::Production,
+        Production,
         &["sample", "nested", "leaf"],
         &[&["black"], &["spline_qp", "direct"], &["sample", "child"]],
         source,
@@ -373,33 +392,15 @@ pub(crate) use crate::sample::child;
 pub(super) use crate::sample::child as alias;
 pub(self) use crate::sample::child;
 "#;
-    let errors = scan_module(
-        SourceScope::Production,
-        &["sample"],
-        &[&["sample", "child"]],
-        source,
+    let errors = scan_module(Production, &["sample"], &[&["sample", "child"]], source);
+    assert_error_counts(
+        &errors,
+        &[
+            ("bare child module `child`", 7),
+            ("bare-import local module `crate::sample::child`", 3),
+            ("noncanonical", 2),
+        ],
     );
-    assert_eq!(
-        errors
-            .iter()
-            .filter(|e| e.contains("bare child module `child`"))
-            .count(),
-        7,
-        "{errors:?}"
-    );
-    assert_eq!(
-        errors
-            .iter()
-            .filter(|e| e.contains("bare-import local module `crate::sample::child`"))
-            .count(),
-        3,
-        "{errors:?}"
-    );
-    assert_eq!(
-        errors.iter().filter(|e| e.contains("noncanonical")).count(),
-        2
-    );
-    assert_eq!(errors.len(), 12, "{errors:?}");
 }
 
 fn workspace_import_diagnostics(source: &str) -> Vec<String> {
@@ -417,9 +418,7 @@ fn workspace_import_diagnostics(source: &str) -> Vec<String> {
             ]),
         ),
     ]);
-    let mut scan = CrateScan::new("sample", Path::new("src"));
-    scan.collect_source("src/lib.rs".into(), SourceScope::Production, vec![], source);
-    scan.run(&[&ImportPaths], &workspace_modules)
+    collect_prod_crate("sample", &[("src/lib.rs", source)]).run(&[&ImportPaths], &workspace_modules)
 }
 
 #[test]
@@ -489,66 +488,24 @@ pub(in super::parent) fn bad(x: super::Arg) {
 }
 "#;
     let errors = scan_module(
-        SourceScope::Production,
+        Production,
         &["sample"],
         &[&["black"], &["spline_qp", "direct"], &["sample", "child"]],
         source,
     );
-    assert!(
-        errors
-            .iter()
-            .any(|e| e.contains("relative `super::...` import")),
-        "{errors:?}"
-    );
-    assert_eq!(
-        errors
-            .iter()
-            .filter(|e| e.contains("relative `self::...` import"))
-            .count(),
-        2,
-        "{errors:?}"
-    );
-    assert!(
-        errors
-            .iter()
-            .any(|e| e.contains("bare child module `child`")),
-        "{errors:?}"
-    );
-    assert_eq!(
-        errors
-            .iter()
-            .filter(|e| e.contains("bare-import local module `crate::black`"))
-            .count(),
-        3,
-        "{errors:?}"
-    );
-    assert!(
-        errors
-            .iter()
-            .any(|e| e.contains("bare-import local module `crate::spline_qp::direct`")),
-        "{errors:?}"
-    );
-    assert!(
-        errors
-            .iter()
-            .any(|e| e.contains("move `use` statement to module top level")),
-        "{errors:?}"
-    );
-    assert!(
-        errors
-            .iter()
-            .filter(|e| e.contains("relative `super::...` path"))
-            .count()
-            >= 4,
-        "{errors:?}"
-    );
-    assert_eq!(
-        errors
-            .iter()
-            .filter(|e| e.contains("relative `self::...` path"))
-            .count(),
-        2,
-        "{errors:?}"
+    assert_error_counts(
+        &errors,
+        &[
+            ("relative `super::...` import", 1),
+            ("relative `self::...` import", 2),
+            ("bare child module `child`", 1),
+            ("bare-import local module `crate::black`", 3),
+            ("bare-import local module `crate::spline_qp::direct`", 1),
+            ("move `use` statement to module top level", 1),
+            ("relative `super::...` path", 4),
+            ("relative `self::...` path", 2),
+            ("noncanonical visibility", 1),
+        ],
     );
 }
 
@@ -571,23 +528,10 @@ mod tests {
     }
 }
 "#;
-    let errors = scan_module(SourceScope::Production, &["sample"], &[], source);
-    assert_eq!(errors.len(), 7, "{errors:?}");
-    assert_eq!(
-        errors
-            .iter()
-            .filter(|e| e.contains("use super::*;"))
-            .count(),
-        5,
-        "{errors:?}"
-    );
-    assert_eq!(
-        errors
-            .iter()
-            .filter(|e| e.contains("relative `self::...`"))
-            .count(),
-        2,
-        "{errors:?}"
+    let errors = scan_module(Production, &["sample"], &[], source);
+    assert_error_counts(
+        &errors,
+        &[("use super::*;", 5), ("relative `self::...`", 2)],
     );
 }
 
@@ -606,6 +550,10 @@ mod helper {}
     let modules = scan.crate_modules;
     assert!(modules.contains(&vec!["sample".to_owned(), "live_mod".to_owned()]));
     assert!(!modules.contains(&vec!["sample".to_owned(), "helper".to_owned()]));
+}
+
+fn scan_import_groups(source: &str) -> Vec<String> {
+    scan_module(Production, &["sample"], &[&["a"], &["b"]], source)
 }
 
 #[test]
@@ -657,12 +605,7 @@ mod tests {
     use crate::a::Alpha;
 }
 "#;
-    let errors = scan_module(
-        SourceScope::Production,
-        &["sample"],
-        &[&["a"], &["b"]],
-        source,
-    );
+    let errors = scan_import_groups(source);
     assert!(errors.is_empty(), "{errors:?}");
 }
 
@@ -681,29 +624,14 @@ pub(crate) use crate::a::Internal;
 
 pub use crate::b::Other;
 "#;
-    let errors = scan_module(
-        SourceScope::Production,
-        &["sample"],
-        &[&["a"], &["b"]],
-        source,
+    let errors = scan_import_groups(source);
+    assert_error_counts(
+        &errors,
+        &[
+            ("`use` origin groups must be ordered", 1),
+            ("`use` groups must be ordered", 2),
+        ],
     );
-    assert_eq!(
-        errors
-            .iter()
-            .filter(|e| e.contains("`use` origin groups must be ordered"))
-            .count(),
-        1,
-        "{errors:?}"
-    );
-    assert_eq!(
-        errors
-            .iter()
-            .filter(|e| e.contains("`use` groups must be ordered"))
-            .count(),
-        2,
-        "{errors:?}"
-    );
-    assert_eq!(errors.len(), 3, "{errors:?}");
 }
 
 #[test]
@@ -723,37 +651,15 @@ pub(crate) use crate::a::Internal;
 use {std::path::Path, crate::b::Beta};
 use ::{std::io as std_io, serde::Deserialize};
 "#;
-    let errors = scan_module(
-        SourceScope::Production,
-        &["sample"],
-        &[&["a"], &["b"]],
-        source,
+    let errors = scan_import_groups(source);
+    assert_error_counts(
+        &errors,
+        &[
+            ("remove blank line splitting a single `use` group", 1),
+            ("separate distinct `use` groups with a blank line", 4),
+            ("do not mix `std`, external, and local imports", 2),
+        ],
     );
-    assert_eq!(
-        errors
-            .iter()
-            .filter(|e| e.contains("remove blank line splitting a single `use` group"))
-            .count(),
-        1,
-        "{errors:?}"
-    );
-    assert_eq!(
-        errors
-            .iter()
-            .filter(|e| e.contains("separate distinct `use` groups with a blank line"))
-            .count(),
-        4,
-        "{errors:?}"
-    );
-    assert_eq!(
-        errors
-            .iter()
-            .filter(|e| e.contains("do not mix `std`, external, and local imports"))
-            .count(),
-        2,
-        "{errors:?}"
-    );
-    assert_eq!(errors.len(), 7, "{errors:?}");
 }
 
 #[test]
@@ -771,57 +677,52 @@ mod tests {
     use std::fmt;
 }
 "#;
-    let errors = scan_module(SourceScope::Production, &["sample"], &[&["a"]], source);
-    assert_eq!(
-        errors
-            .iter()
-            .filter(|e| e.contains("separate distinct `use` groups with a blank line"))
-            .count(),
-        1,
-        "{errors:?}"
+    let errors = scan_module(Production, &["sample"], &[&["a"]], source);
+    assert_error_counts(
+        &errors,
+        &[
+            ("separate distinct `use` groups with a blank line", 1),
+            ("`use` origin groups must be ordered", 1),
+        ],
     );
-    assert_eq!(
-        errors
-            .iter()
-            .filter(|e| e.contains("`use` origin groups must be ordered"))
-            .count(),
-        1,
-        "{errors:?}"
-    );
-    assert_eq!(errors.len(), 2, "{errors:?}");
 }
 
-fn scan_crate(files: &[(&str, SourceScope, &[&str], &str)]) -> Vec<String> {
-    scan_named_crate("sample", files)
-}
+fn scan_root_reexports(imports: &str, consumer: &str) -> Vec<String> {
+    let root = format!(
+        r#"
+mod error;
+mod exported_mod;
+mod surface;
+{imports}
+pub fn defined_in_root() {{}}
 
-fn scan_named_crate(name: &str, files: &[(&str, SourceScope, &[&str], &str)]) -> Vec<String> {
-    let mut scan = CrateScan::new(name, Path::new("src"));
-    for (relative, scope, module_path, source) in files {
-        let path: Vec<String> = module_path.iter().map(|s| (*s).to_owned()).collect();
-        scan.collect_source(PathBuf::from(relative), *scope, path, source);
-    }
-    scan.run(RULES, &Default::default())
+#[cfg(test)]
+pub use crate::surface::TestOnlyReexport;
+"#
+    );
+    let mut files = [
+        ("src/consumer.rs", consumer),
+        ("src/lib.rs", &root),
+        ("src/exported_mod.rs", ""),
+        ("src/surface.rs", ""),
+        ("src/error.rs", ""),
+    ];
+    // Collecting the consumer before or after lib.rs must give the same diagnostics.
+    let errors = scan_prod_crate("sample", &files);
+    files.swap(0, 1);
+    assert_eq!(errors, scan_prod_crate("sample", &files));
+    errors
 }
 
 #[test]
 fn production_rejects_imports_and_paths_through_crate_root_reexports() {
-    let root = r#"
-mod error;
-mod exported_mod;
-mod surface;
-
+    let imports = r#"
 pub use crate::error::ErrorKind::{self, SolverFailure};
 pub use crate::exported_mod::{self, ExportedItem};
 pub use crate::surface::Surface;
 pub use crate::surface::Trait as _;
 
 pub(crate) use crate::surface::Hidden as Aliased;
-
-pub fn defined_in_root() {}
-
-#[cfg(test)]
-pub use crate::surface::TestOnlyReexport;
 "#;
     let consumer = r#"
 use crate::Aliased;
@@ -840,74 +741,22 @@ fn f(s: crate::Surface) {
     );
 }
 "#;
-    // Collect consumer before lib.rs and module file after lib.rs to verify order independence.
-    let errors = scan_crate(&[
-        (
-            "src/consumer.rs",
-            SourceScope::Production,
-            &["consumer"],
-            consumer,
-        ),
-        ("src/lib.rs", SourceScope::Production, &[], root),
-        (
-            "src/exported_mod.rs",
-            SourceScope::Production,
-            &["exported_mod"],
-            "",
-        ),
-        ("src/surface.rs", SourceScope::Production, &["surface"], ""),
-        ("src/error.rs", SourceScope::Production, &["error"], ""),
-    ]);
-    assert_eq!(
-        errors
-            .iter()
-            .filter(|e| e.contains("crate-root re-export `crate::Surface`"))
-            .count(),
-        3,
-        "{errors:?}"
+    let errors = scan_root_reexports(imports, consumer);
+    assert_error_counts(
+        &errors,
+        &[
+            ("crate-root re-export `crate::Surface`", 3),
+            ("crate-root re-export `crate::ErrorKind`", 3),
+            ("crate-root re-export `crate::Aliased`", 2),
+            ("crate-root re-export `crate::ExportedItem`", 1),
+            ("crate-root re-export `crate::SolverFailure`", 1),
+        ],
     );
-    assert_eq!(
-        errors
-            .iter()
-            .filter(|e| e.contains("crate-root re-export `crate::ErrorKind`"))
-            .count(),
-        3,
-        "{errors:?}"
-    );
-    assert_eq!(
-        errors
-            .iter()
-            .filter(|e| e.contains("crate-root re-export `crate::Aliased`"))
-            .count(),
-        2,
-        "{errors:?}"
-    );
-    assert_eq!(
-        errors
-            .iter()
-            .filter(|e| e.contains("crate-root re-export `crate::ExportedItem`"))
-            .count(),
-        1,
-        "{errors:?}"
-    );
-    assert_eq!(
-        errors
-            .iter()
-            .filter(|e| e.contains("crate-root re-export `crate::SolverFailure`"))
-            .count(),
-        1,
-        "{errors:?}"
-    );
-    assert_eq!(errors.len(), 10, "{errors:?}");
 }
 
 #[test]
 fn production_accepts_defining_module_root_definitions_and_reexported_modules() {
-    let root = r#"
-mod error;
-mod exported_mod;
-mod surface;
-
+    let imports = r#"
 use crate::surface::PrivateRootUse;
 
 pub use crate::error::ErrorKind;
@@ -915,11 +764,6 @@ pub use crate::exported_mod::{self, ExportedItem};
 pub use crate::surface::Hidden as Aliased;
 pub use crate::surface::Surface;
 pub use crate::surface::Trait as _;
-
-pub fn defined_in_root() {}
-
-#[cfg(test)]
-pub use crate::surface::TestOnlyReexport;
 "#;
     let consumer = r#"
 use crate::Hidden;
@@ -947,23 +791,7 @@ mod tests {
     }
 }
 "#;
-    let errors = scan_crate(&[
-        ("src/lib.rs", SourceScope::Production, &[], root),
-        (
-            "src/consumer.rs",
-            SourceScope::Production,
-            &["consumer"],
-            consumer,
-        ),
-        (
-            "src/exported_mod.rs",
-            SourceScope::Production,
-            &["exported_mod"],
-            "",
-        ),
-        ("src/surface.rs", SourceScope::Production, &["surface"], ""),
-        ("src/error.rs", SourceScope::Production, &["error"], ""),
-    ]);
+    let errors = scan_root_reexports(imports, consumer);
     assert!(errors.is_empty(), "{errors:?}");
 }
 
@@ -975,12 +803,7 @@ fn production_rejects_inline_local_paths_in_code_macros_and_verbatim() {
         "fn f() { let _ = vec![crate::defining::Item, child_mod::helper()]; }",
         "macro m() { (crate::defining::Item, child_mod::helper()) }",
     ] {
-        let errors = scan_module(
-            SourceScope::Production,
-            &["sample"],
-            &[&["sample", "child_mod"]],
-            source,
-        );
+        let errors = scan_module(Production, &["sample"], &[&["sample", "child_mod"]], source);
         assert_eq!(errors.len(), 2, "{source}: {errors:?}");
         assert!(errors[0].contains("inline `crate::...` path"), "{errors:?}");
         assert!(
@@ -1004,13 +827,7 @@ mod sample {
 fn external() { r#type::helper(); }
 "#,
     );
-    assert_eq!(errors.len(), 2, "{errors:?}");
-    assert!(
-        errors
-            .iter()
-            .all(|e| e.contains("child module `type::...` inline")),
-        "{errors:?}"
-    );
+    assert_error_counts(&errors, &[("child module `type::...` inline", 2)]);
 }
 
 #[test]
@@ -1032,12 +849,7 @@ macro_rules! items {
     };
 }
 "#;
-    let errors = scan_module(
-        SourceScope::Production,
-        &["sample", "inner", "leaf"],
-        &[],
-        source,
-    );
+    let errors = scan_module(Production, &["sample", "inner", "leaf"], &[], source);
     assert!(errors.is_empty(), "{errors:?}");
 }
 
@@ -1052,15 +864,9 @@ fn restricted_visibility_still_checks_relative_paths_and_following_inline_paths(
             items.clone(),
             format!("macro_rules! m {{ () => {{ {items} }} }}"),
         ] {
-            let mut scan = CrateScan::new("sample", Path::new("src"));
-            scan.collect_source("lib.rs".into(), SourceScope::Production, vec![], &source);
-            let errors = scan.run(&[&ImportPaths], &Default::default());
-            assert_eq!(errors.len(), 3, "{source}: {errors:?}");
-            assert_eq!(
-                errors.iter().filter(|e| e.contains("relative")).count(),
-                2,
-                "{errors:?}"
-            );
+            let errors = collect_prod_crate("sample", &[("lib.rs", &source)])
+                .run(&[&ImportPaths], &Default::default());
+            assert_error_counts(&errors, &[("relative", 2), ("inline `crate::...` path", 1)]);
             assert!(errors[2].contains("inline `crate::...` path"), "{errors:?}");
         }
     }
@@ -1069,7 +875,7 @@ fn restricted_visibility_still_checks_relative_paths_and_following_inline_paths(
 #[test]
 fn tests_allow_inline_local_paths_in_code_and_macros() {
     let errors = scan_module(
-        SourceScope::Test,
+        Test,
         &["sample"],
         &[&["sample", "child_mod"]],
         r#"
@@ -1083,13 +889,20 @@ fn f() {
     assert!(errors.is_empty(), "{errors:?}");
 }
 
+fn scan_macro_consumer(consumer: &str) -> Vec<String> {
+    let root = "mod defining;\n\npub use crate::defining::RootReexport;";
+    scan_prod_crate(
+        "sample",
+        &[
+            ("src/lib.rs", root),
+            ("src/consumer.rs", consumer),
+            ("src/defining.rs", ""),
+        ],
+    )
+}
+
 #[test]
 fn production_macros_and_verbatim_reject_relative_and_root_reexport_imports_and_paths() {
-    let root = r#"
-mod defining;
-
-pub use crate::defining::RootReexport;
-"#;
     let consumer = r#"
 macro_rules! bad_rules {
     ($x:ident) => {
@@ -1124,79 +937,22 @@ fn bad_invocations() {
     };
 }
 "#;
-    let errors = scan_crate(&[
-        ("src/lib.rs", SourceScope::Production, &[], root),
-        (
-            "src/consumer.rs",
-            SourceScope::Production,
-            &["consumer"],
-            consumer,
-        ),
-        (
-            "src/defining.rs",
-            SourceScope::Production,
-            &["defining"],
-            "",
-        ),
-    ]);
-    assert_eq!(
-        errors
-            .iter()
-            .filter(|e| e.contains("relative `super::...` import"))
-            .count(),
-        2,
-        "{errors:?}"
+    let errors = scan_macro_consumer(consumer);
+    assert_error_counts(
+        &errors,
+        &[
+            ("relative `super::...` import", 2),
+            ("relative `self::...` import", 1),
+            ("relative `super::...` path", 5),
+            ("relative `self::...` path", 2),
+            ("crate-root re-export `crate::RootReexport`", 5),
+            ("move `use` statement to module top level", 1),
+        ],
     );
-    assert_eq!(
-        errors
-            .iter()
-            .filter(|e| e.contains("relative `self::...` import"))
-            .count(),
-        1,
-        "{errors:?}"
-    );
-    assert_eq!(
-        errors
-            .iter()
-            .filter(|e| e.contains("relative `super::...` path"))
-            .count(),
-        5,
-        "{errors:?}"
-    );
-    assert_eq!(
-        errors
-            .iter()
-            .filter(|e| e.contains("relative `self::...` path"))
-            .count(),
-        2,
-        "{errors:?}"
-    );
-    assert_eq!(
-        errors
-            .iter()
-            .filter(|e| e.contains("crate-root re-export `crate::RootReexport`"))
-            .count(),
-        5,
-        "{errors:?}"
-    );
-    assert_eq!(
-        errors
-            .iter()
-            .filter(|e| e.contains("move `use` statement to module top level"))
-            .count(),
-        1,
-        "{errors:?}"
-    );
-    assert_eq!(errors.len(), 16, "{errors:?}");
 }
 
 #[test]
 fn production_macros_accept_imports_hygienic_dollar_crate_and_self_receivers() {
-    let root = r#"
-mod defining;
-
-pub use crate::defining::RootReexport;
-"#;
     let consumer = r#"
 use crate::defining::Item;
 
@@ -1233,31 +989,12 @@ fn good_invocations(&self) {
     };
 }
 "#;
-    let errors = scan_crate(&[
-        ("src/lib.rs", SourceScope::Production, &[], root),
-        (
-            "src/consumer.rs",
-            SourceScope::Production,
-            &["consumer"],
-            consumer,
-        ),
-        (
-            "src/defining.rs",
-            SourceScope::Production,
-            &["defining"],
-            "",
-        ),
-    ]);
+    let errors = scan_macro_consumer(consumer);
     assert!(errors.is_empty(), "{errors:?}");
 }
 
 #[test]
 fn test_macros_allow_super_glob_and_reject_specific_super_and_self_paths() {
-    let root = r#"
-mod defining;
-
-pub use crate::defining::RootReexport;
-"#;
     let consumer = r#"
 #[cfg(test)]
 macro_rules! test_helper {
@@ -1274,56 +1011,19 @@ macro_rules! test_helper {
     };
 }
 "#;
-    let errors = scan_crate(&[
-        ("src/lib.rs", SourceScope::Production, &[], root),
-        (
-            "src/consumer.rs",
-            SourceScope::Production,
-            &["consumer"],
-            consumer,
-        ),
-        (
-            "src/defining.rs",
-            SourceScope::Production,
-            &["defining"],
-            "",
-        ),
-    ]);
-    assert_eq!(
-        errors
-            .iter()
-            .filter(|e| e.contains("only `use super::*;` is allowed in tests"))
-            .count(),
-        1,
-        "{errors:?}"
+    let errors = scan_macro_consumer(consumer);
+    assert_error_counts(
+        &errors,
+        &[
+            ("only `use super::*;` is allowed in tests", 1),
+            (
+                "use `crate::...` or `use super::*;` instead of `super::...` path",
+                1,
+            ),
+            ("relative `self::...` import", 1),
+            ("relative `self::...` path", 1),
+        ],
     );
-    assert_eq!(
-        errors
-            .iter()
-            .filter(
-                |e| e.contains("use `crate::...` or `use super::*;` instead of `super::...` path")
-            )
-            .count(),
-        1,
-        "{errors:?}"
-    );
-    assert_eq!(
-        errors
-            .iter()
-            .filter(|e| e.contains("relative `self::...` import"))
-            .count(),
-        1,
-        "{errors:?}"
-    );
-    assert_eq!(
-        errors
-            .iter()
-            .filter(|e| e.contains("relative `self::...` path"))
-            .count(),
-        1,
-        "{errors:?}"
-    );
-    assert_eq!(errors.len(), 4, "{errors:?}");
 }
 
 #[test]
@@ -1336,40 +1036,18 @@ fn core_rejects_nested_reexports_in_source_and_macro_templates() {
             format!("macro m() {{ {export} }}"),
             format!("macro_rules! m {{ ($p:path) => {{ {vis} use $p; }} }}"),
         ] {
-            let errors = scan_named_crate(
-                "unfold-core",
-                &[(
-                    "src/query/expiry/delta.rs",
-                    SourceScope::Production,
-                    &["query", "expiry", "delta"],
-                    &source,
-                )],
-            );
-            assert_eq!(errors.len(), 1, "{source}: {errors:?}");
-            assert!(
-                errors[0].contains("re-exports are only allowed"),
-                "{errors:?}"
-            );
+            let errors = scan_prod_crate("unfold-core", &[("src/query/expiry/delta.rs", &source)]);
+            assert_error_counts(&errors, &[("re-exports are only allowed", 1)]);
         }
     }
 }
 
 fn scan_engine_facade(facade: &str, definitions: &str) -> Vec<String> {
-    scan_named_crate(
+    scan_prod_crate(
         "unfold-core",
         &[
-            (
-                "src/engine.rs",
-                SourceScope::Production,
-                &["engine"],
-                facade,
-            ),
-            (
-                "src/engine/fit.rs",
-                SourceScope::Production,
-                &["engine", "fit"],
-                definitions,
-            ),
+            ("src/engine.rs", facade),
+            ("src/engine/fit.rs", definitions),
         ],
     )
 }
@@ -1426,34 +1104,29 @@ fn test_only_facade_exports_cannot_justify_production_visibility() {
         "mod fit; #[cfg(test)] pub(crate) use crate::engine::fit::Data;",
         "pub(crate) struct Data;",
     );
-    assert_eq!(errors.len(), 3, "{errors:?}");
+    assert_error_counts(
+        &errors,
+        &[
+            ("test-only re-exports", 1),
+            ("needs a pub(crate) re-export", 1),
+            ("make it private", 1),
+        ],
+    );
     assert!(
         errors
             .iter()
             .any(|e| e.contains("fit::Data") && e.ends_with("make it private")),
         "{errors:?}"
     );
-    assert!(
-        errors.iter().any(|e| e.contains("test-only re-exports")),
-        "{errors:?}"
-    );
-    assert!(
-        errors
-            .iter()
-            .any(|e| e.contains("needs a pub(crate) re-export")),
-        "{errors:?}"
-    );
 }
 
 #[test]
 fn facade_exports_match_the_defining_path_and_visibility() {
-    let errors = scan_named_crate(
+    let errors = scan_prod_crate(
         "unfold-core",
         &[
             (
                 "src/lib.rs",
-                SourceScope::Production,
-                &[],
                 r#"
             mod engine;
             pub use exn::Exn;
@@ -1465,8 +1138,6 @@ fn facade_exports_match_the_defining_path_and_visibility() {
             ),
             (
                 "src/engine/fit.rs",
-                SourceScope::Production,
-                &["engine", "fit"],
                 r#"
             pub struct Settings;
             pub(crate) struct ResultData;
@@ -1480,8 +1151,6 @@ fn facade_exports_match_the_defining_path_and_visibility() {
             ),
             (
                 "src/engine.rs",
-                SourceScope::Production,
-                &["engine"],
                 r#"
             mod fit;
             pub use crate::engine::fit::Settings;
@@ -1514,7 +1183,7 @@ fn facade_exports_match_the_defining_path_and_visibility() {
 #[test]
 fn named_and_tuple_fields_cannot_outscope_their_struct() {
     let errors = scan_module(
-        SourceScope::Production,
+        Production,
         &["a", "b", "c", "d"],
         &[],
         r#"
@@ -1525,23 +1194,17 @@ fn named_and_tuple_fields_cannot_outscope_their_struct() {
         struct Local { pub wide: u8, #[cfg(test)] pub test_only: u8, local: u8 }
     "#,
     );
-    assert_eq!(errors.len(), 5, "{errors:?}");
-    assert!(
-        errors
-            .iter()
-            .all(|e| e.contains("field visibility is wider")),
-        "{errors:?}"
-    );
+    assert_error_counts(&errors, &[("field visibility is wider", 5)]);
 }
 
 #[test]
 fn inherent_members_use_the_defining_type_scope_across_files() {
-    let errors = scan_crate(&[
-        (
-            "src/a/ops.rs",
-            SourceScope::Production,
-            &["a", "ops"],
-            r#"
+    let errors = scan_prod_crate(
+        "sample",
+        &[
+            (
+                "src/a/ops.rs",
+                r#"
             use crate::a::data::Record as Local;
             impl Local {
                 pub fn too_wide() {}
@@ -1553,12 +1216,10 @@ fn inherent_members_use_the_defining_type_scope_across_files() {
             }
             impl SomeTrait for Local { fn method() {} }
         "#,
-        ),
-        (
-            "src/a/data.rs",
-            SourceScope::Production,
-            &["a", "data"],
-            r#"
+            ),
+            (
+                "src/a/data.rs",
+                r#"
             pub(super) enum Record {}
             mod child {
                 use crate::a::data::Hidden;
@@ -1567,21 +1228,16 @@ fn inherent_members_use_the_defining_type_scope_across_files() {
             struct Hidden;
             impl Hidden { pub(super) fn too_wide() {} }
         "#,
-        ),
-    ]);
-    assert_eq!(errors.len(), 4, "{errors:?}");
-    assert!(
-        errors
-            .iter()
-            .all(|e| e.contains("associated item visibility is wider")),
-        "{errors:?}"
+            ),
+        ],
     );
+    assert_error_counts(&errors, &[("associated item visibility is wider", 4)]);
 }
 
 #[test]
 fn restricted_visibility_is_canonical_at_the_declaration_site() {
     let errors = scan_module(
-        SourceScope::Production,
+        Production,
         &["a", "b", "c"],
         &[],
         r#"
@@ -1605,17 +1261,9 @@ fn restricted_visibility_is_canonical_at_the_declaration_site() {
 
 fn scan_visibility(source: &str, importer: &[&str], imports: &str) -> Vec<String> {
     let path = format!("src/{}.rs", importer.join("/"));
-    scan_named_crate(
+    scan_prod_crate(
         "unfold-core",
-        &[
-            (
-                "src/pricing/black.rs",
-                SourceScope::Production,
-                &["pricing", "black"],
-                source,
-            ),
-            (&path, SourceScope::Production, importer, imports),
-        ],
+        &[("src/pricing/black.rs", source), (&path, imports)],
     )
 }
 
@@ -1675,19 +1323,12 @@ fn imports_across_subtrees_need_the_common_ancestor() {
 
 #[test]
 fn test_files_items_blocks_and_templates_do_not_widen_visibility() {
-    let errors = scan_named_crate(
+    let mut scan = collect_prod_crate(
         "unfold-core",
         &[
-            (
-                "src/ir/carry.rs",
-                SourceScope::Production,
-                &["ir", "carry"],
-                "pub(crate) fn schedule() {}",
-            ),
+            ("src/ir/carry.rs", "pub(crate) fn schedule() {}"),
             (
                 "src/pricing/american.rs",
-                SourceScope::Production,
-                &["pricing", "american"],
                 r#"
             fn f() { #[cfg(test)] { use crate::ir::carry::schedule; } }
             macro_rules! m { () => { #[cfg(test)] use crate::ir::carry::schedule; } }
@@ -1698,18 +1339,18 @@ fn test_files_items_blocks_and_templates_do_not_widen_visibility() {
             ),
             (
                 "src/pricing/american/helpers.rs",
-                SourceScope::Production,
-                &["pricing", "american", "helpers"],
-                "use crate::ir::carry::schedule;",
-            ),
-            (
-                "src/pricing/american/tests.rs",
-                SourceScope::Test,
-                &["pricing", "american", "tests"],
                 "use crate::ir::carry::schedule;",
             ),
         ],
     );
+    let test = "src/pricing/american/tests.rs";
+    scan.collect_source(
+        test.into(),
+        Test,
+        module_path_for(Path::new("src"), Path::new(test)),
+        "use crate::ir::carry::schedule;",
+    );
+    let errors = scan.run(RULES, &Default::default());
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(
         errors[0].contains("carry::schedule") && errors[0].ends_with("make it private"),
@@ -1753,19 +1394,12 @@ fn inferred_types_propagate_through_methods_aliases_and_fields_to_a_fixed_point(
 
 #[test]
 fn associated_types_and_imported_impl_owners_propagate_visibility() {
-    let errors = scan_named_crate(
+    let errors = scan_prod_crate(
         "unfold-core",
         &[
-            (
-                "src/ir/chain.rs",
-                SourceScope::Production,
-                &["ir", "chain"],
-                "pub(crate) struct Owner;",
-            ),
+            ("src/ir/chain.rs", "pub(crate) struct Owner;"),
             (
                 "src/ir/carry.rs",
-                SourceScope::Production,
-                &["ir", "carry"],
                 r#"
             use crate::ir::chain::Owner as Local;
             pub(crate) struct Output;
@@ -1774,12 +1408,7 @@ fn associated_types_and_imported_impl_owners_propagate_visibility() {
             impl Measure for Local { type Value = Output; fn extra(&self) -> Extra { Extra } }
         "#,
             ),
-            (
-                "src/pricing/american.rs",
-                SourceScope::Production,
-                &["pricing", "american"],
-                "use crate::ir::chain::Owner;",
-            ),
+            ("src/pricing/american.rs", "use crate::ir::chain::Owner;"),
         ],
     );
     assert!(errors.is_empty(), "{errors:?}");

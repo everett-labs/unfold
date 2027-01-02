@@ -534,6 +534,16 @@ dbg_macro = "deny"
 excessive_nesting = "deny"
 "#;
 
+    #[track_caller]
+    fn assert_diagnostics(errors: &[String], expected: &[&str]) {
+        for message in expected {
+            assert!(
+                errors.iter().any(|e| e.contains(message)),
+                "missing {message:?} in {errors:?}"
+            );
+        }
+    }
+
     #[test]
     fn manifest_sync_accepts_expected_binding_deltas() {
         let shared = r#"
@@ -586,35 +596,15 @@ tests_outside_test_module = "deny"
         )];
         let mut errors = Vec::new();
         check_manifest_sync(SAMPLE_ROOT, &bindings, &mut errors);
-        assert!(
-            errors
-                .iter()
-                .any(|e| e.contains("duplicate lint `unsafe_code`")),
-            "{errors:?}"
-        );
-        assert!(
-            errors
-                .iter()
-                .any(|e| e.contains("`unknown_lints` is \"warn\", expected \"deny\"")),
-            "{errors:?}"
-        );
-        assert!(
-            errors
-                .iter()
-                .any(|e| e.contains("missing `unused_must_use = \"deny\"`")),
-            "{errors:?}"
-        );
-        assert!(
-            errors
-                .iter()
-                .any(|e| e.contains("unexpected `extra_rust = \"deny\"`")),
-            "{errors:?}"
-        );
-        assert!(
-            errors
-                .iter()
-                .any(|e| e.contains("missing `excessive_nesting = \"deny\"`")),
-            "{errors:?}"
+        assert_diagnostics(
+            &errors,
+            &[
+                "duplicate lint `unsafe_code`",
+                "`unknown_lints` is \"warn\", expected \"deny\"",
+                "missing `unused_must_use = \"deny\"`",
+                "unexpected `extra_rust = \"deny\"`",
+                "missing `excessive_nesting = \"deny\"`",
+            ],
         );
     }
 
@@ -643,23 +633,13 @@ tests_outside_test_module = "deny"
         )];
         let mut errors = Vec::new();
         check_manifest_sync(&root_with_extra, &bindings, &mut errors);
-        assert!(
-            errors
-                .iter()
-                .any(|e| e.contains("duplicate [lints.rust] section")),
-            "{errors:?}"
-        );
-        assert!(
-            errors
-                .iter()
-                .any(|e| e.contains("instead of subtable [lints.rust.unsafe_code]")),
-            "{errors:?}"
-        );
-        assert!(
-            errors
-                .iter()
-                .any(|e| e.contains("extra lint `tests_outside_test_module` is already present")),
-            "{errors:?}"
+        assert_diagnostics(
+            &errors,
+            &[
+                "duplicate [lints.rust] section",
+                "instead of subtable [lints.rust.unsafe_code]",
+                "extra lint `tests_outside_test_module` is already present",
+            ],
         );
     }
 
@@ -720,17 +700,12 @@ tests_outside_test_module = "deny"
             &[("bindings/wasm/src/lib.rs".into(), drifted.into())],
             &mut drift_errors,
         );
-        assert!(
-            drift_errors
-                .iter()
-                .any(|e| e.contains("missing `clippy::unwrap_used`")),
-            "{drift_errors:?}"
-        );
-        assert!(
-            drift_errors
-                .iter()
-                .any(|e| e.contains("unexpected `clippy::expect_used`")),
-            "{drift_errors:?}"
+        assert_diagnostics(
+            &drift_errors,
+            &[
+                "missing `clippy::unwrap_used`",
+                "unexpected `clippy::expect_used`",
+            ],
         );
     }
 }
