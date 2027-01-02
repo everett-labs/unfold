@@ -16,6 +16,9 @@
 
 use std::borrow::Cow;
 
+use unfold_math::BinaryScale;
+use unfold_math::scaled_product;
+
 use crate::book::Contrast;
 use crate::contract::OptionKind;
 use crate::contract::QuoteSelection;
@@ -118,8 +121,13 @@ fn exercise_refutes(chain: &PreparedChain<'_>, spot: f64) -> bool {
         let mut breaches = chain.rows.iter().filter(|r| {
             r.kind == kind
                 && r.raw_spread().is_some_and(|q| {
-                    let tolerance = (2. * r.tick).max(EXERCISE_REFUTATION_REL_TOL * spot);
-                    kind.intrinsic(spot, r.strike) > q.ask.0 + tolerance
+                    let scale = BinaryScale::from_max([spot, r.strike, q.ask.0, r.tick]);
+                    let s = scale.normalize(spot);
+                    let k = scale.normalize(r.strike);
+                    let ask = scale.normalize(q.ask.0);
+                    let tick = scale.normalize(r.tick);
+                    let tolerance = (2. * tick).max(EXERCISE_REFUTATION_REL_TOL * s);
+                    kind.intrinsic(s, k) > ask + tolerance
                 })
         });
         breaches
@@ -225,13 +233,20 @@ fn impossible_ask<'a>(r: &Row, others: impl Iterator<Item = &'a Row>, max_d: f64
         return false;
     };
     let width = r.raw_spread().map_or(0., |s| s.width());
-    let slack = 4. * r.tick + width;
     others
         .filter(|q| {
             q.kind == r.kind
                 && q.strike != r.strike
                 && q.bid.is_some_and(|bid| {
-                    ask + slack < bid.0 - max_d * r.kind.intrinsic(r.strike, q.strike)
+                    let scale =
+                        BinaryScale::from_max([r.strike, q.strike, ask, bid.0, r.tick, width]);
+                    let ask = scale.normalize(ask);
+                    let bid = scale.normalize(bid.0);
+                    let slack = 4. * scale.normalize(r.tick) + scale.normalize(width);
+                    let step = r
+                        .kind
+                        .intrinsic(scale.normalize(r.strike), scale.normalize(q.strike));
+                    ask + slack < bid - max_d * step
                 })
         })
         .nth(1)
@@ -244,6 +259,8 @@ fn impossible_bid<'a>(r: &Row, others: impl Iterator<Item = &'a Row>, max_d: f64
     let Some(spread) = r.raw_spread() else {
         return false;
     };
+    let scale = BinaryScale::from_max([r.strike, spread.ask.0, r.tick]);
+    let r_strike = scale.normalize(r.strike);
     let [mut first, mut second] = [f64::INFINITY; 2];
     let (mut left, mut right) = (None, None);
     for q in others {
@@ -253,7 +270,9 @@ fn impossible_bid<'a>(r: &Row, others: impl Iterator<Item = &'a Row>, max_d: f64
         if q.kind != r.kind || q.strike == r.strike {
             continue;
         }
-        let bound = ask + max_d * r.kind.intrinsic(q.strike, r.strike);
+        let q_ask = scale.normalize(ask);
+        let q_strike = scale.normalize(q.strike);
+        let bound = q_ask + max_d * r.kind.intrinsic(q_strike, r_strike);
         second = second.min(first.max(bound));
         first = first.min(bound);
         if q.strike < r.strike {
@@ -265,9 +284,17 @@ fn impossible_bid<'a>(r: &Row, others: impl Iterator<Item = &'a Row>, max_d: f64
         }
     }
     let chord = left.zip(right).map_or(f64::INFINITY, |((a, p), (b, q))| {
-        p + (q - p) * ((r.strike - a) / (b - a))
+        let raw = if q == p {
+            p
+        } else {
+            let span = b - a;
+            scaled_product(&[p, b - r.strike], &[span])
+                + scaled_product(&[q, r.strike - a], &[span])
+        };
+        scale.normalize(raw)
     });
-    spread.bid.0 > second.min(chord) + 4. * r.tick + spread.width()
+    let slack = 4. * scale.normalize(r.tick) + scale.normalize(spread.width());
+    scale.normalize(spread.bid.0) > second.min(chord) + slack
 }
 
 #[cfg(test)]

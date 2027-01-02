@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use unfold_math::BinaryScale;
+
 use crate::ir::carry::Carry;
 use crate::ir::carry::CarrySource;
 use crate::ir::chain::PreparedChain;
@@ -130,10 +132,15 @@ fn extract_plateaus(data: &ParityData) -> Vec<ExercisePlateau> {
         .iter()
         .map(|e| {
             let discount = (e.spot - e.call.mid.0) / e.call.strike;
+            let pv_scale = BinaryScale::from_max([e.spot, e.put.strike, e.put.mid.0]);
+            let dividend_pv = pv_scale.denormalize(
+                pv_scale.normalize(e.put.mid.0) + pv_scale.normalize(e.spot)
+                    - discount * pv_scale.normalize(e.put.strike),
+            );
             ExercisePlateau {
                 expiry: e.expiry,
                 discount,
-                dividend_pv: e.put.mid.0 + e.spot - discount * e.put.strike,
+                dividend_pv,
             }
         })
         .collect()

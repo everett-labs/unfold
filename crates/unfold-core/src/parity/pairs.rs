@@ -12,13 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Prepare the linear carry fit in contract units. A two-sided pair gives
-//! C_bid - P_ask ≤ A - D K ≤ C_ask - P_bid. The joint fit scales these
-//! intervals only after filtering and estimating the reference forwards.
+//! Prepare the linear carry fit in power-of-two normalized slice units. A
+//! two-sided pair gives C_bid - P_ask ≤ A - D K ≤ C_ask - P_bid. Each expiry
+//! normalizes strikes and quotes by an exact power of two before screening so
+//! `D * K` stays near `O(1)` without mantissa rounding drift.
 
 use std::collections::HashMap;
 
 use exn::bail;
+use unfold_math::BinaryScale;
+use unfold_math::log_ratio;
 use unfold_math::median;
 use unfold_math::percentile_sorted;
 use unfold_math::smoothstep;
@@ -90,14 +93,20 @@ pub(super) fn collect_with(
         });
         let (slice, forward) = ParitySlice::from_screen(chain, screen, reference, published);
         let active = active_pairs(&slice.pairs);
-        let near = |d| near_forward(active.clone().filter_map(|p| p.observed(d)));
+        let denorm = |price: f64| {
+            let value = slice.scale.denormalize(price);
+            (value.is_finite() && value > 0.0).then_some(value)
+        };
+        let near = |d| near_forward(active.clone().filter_map(|p| p.observed(d))).and_then(denorm);
         let alternate =
             (slice.overlap_discount != screen.discount).then_some(slice.overlap_discount);
         let estimate = forward
             .or_else(|| near(screen.discount))
             .or_else(|| published.filter(ForwardAnchor::is_active).map(|a| a.price))
             .or_else(|| alternate.and_then(near))
-            .or_else(|| edge_reference(active, screen.max_discount, chain.spot_ref));
+            .or_else(|| {
+                edge_reference(active, screen.max_discount, chain.spot_ref).and_then(denorm)
+            });
         estimates.push(estimate);
         slices.push(slice);
     }
@@ -204,6 +213,7 @@ impl ParityData {
 }
 
 pub(super) struct ParitySlice {
+    pub(super) scale: BinaryScale,
     pub(super) pairs: Vec<Interval>,
     precision_cap: f64,
     cap_support: f64,
@@ -230,10 +240,14 @@ impl ParitySlice {
         let Some(anchor) = self.published.filter(ForwardAnchor::is_active) else {
             return prior;
         };
+        let published = self.scale.normalize(anchor.price);
+        if !published.is_finite() {
+            return prior;
+        }
         let (mut lower, mut upper) = (self.discount_bounds.lo(), self.discount_bounds.hi());
         for p in active_pairs(&self.pairs) {
             let (a, b) = implied_discounts(
-                anchor.price - p.strike,
+                published - p.strike,
                 p,
                 self.discount_bounds,
                 self.width_floor(p.pair_tick),
@@ -272,6 +286,7 @@ impl ParitySlice {
         published: Option<ForwardAnchor>,
     ) -> (Self, Option<f64>) {
         Self {
+            scale: screen.scale,
             pairs: select_pairs(chain, reference, published, screen),
             precision_cap: 0.0,
             cap_support: 0.0,
@@ -371,16 +386,21 @@ impl ParitySlice {
             None
         };
         if separation <= 0.0 && near.is_some() {
-            return near;
+            return near
+                .map(|v| self.scale.denormalize(v))
+                .filter(|v| v.is_finite() && *v > 0.0);
         }
         let prepaid =
             pilot.unwrap_or_else(|| sample_median(active.filter_map(|p| p.prepaid(discount))));
         let price = prepaid / discount;
-        (price.is_finite() && price > 0.0).then(|| {
-            near.map_or(price, |local| {
-                local + smoothstep(separation, 0.0, tick) * (price - local)
+        (price.is_finite() && price > 0.0)
+            .then(|| {
+                let blended = near.map_or(price, |local| {
+                    local + smoothstep(separation, 0.0, tick) * (price - local)
+                });
+                self.scale.denormalize(blended)
             })
-        })
+            .filter(|v| v.is_finite() && *v > 0.0)
     }
 
     /// A tilted line can just graze wide spreads. For those pairs, blend
@@ -433,6 +453,7 @@ pub(super) struct ForwardAnchor {
 
 #[derive(Clone, Copy)]
 pub(super) struct Interval {
+    pub(super) raw_strike: f64,
     pub(super) pair_tick: f64,
     pub(super) strike: f64,
     pub(super) lower: Option<f64>,
@@ -688,7 +709,11 @@ fn overlap_gaps(
             let (k, lower, upper) = bands[i];
             let dk = strike - k;
             let (from, to) = if dk == 0.0 {
-                (start, hi)
+                if lower <= b && b <= upper {
+                    (start, hi)
+                } else {
+                    continue;
+                }
             } else {
                 let a = (lower - b) / dk;
                 let c = (upper - b) / dk;
@@ -834,7 +859,9 @@ fn exercise_windows(
         let Some(put) = wing(OptionKind::Put, Some(discount)) else {
             continue;
         };
-        let pv = put.mid.0 + spot - discount * put.strike;
+        let pv_scale = BinaryScale::from_max([spot, put.strike, put.mid.0]);
+        let pv = pv_scale.normalize(put.mid.0) + pv_scale.normalize(spot)
+            - discount * pv_scale.normalize(put.strike);
         let confidence = call.support * put.support;
         if discount > 0. && pv > 0. && confidence > 0. {
             windows.push(ExerciseWindow {
@@ -869,8 +896,14 @@ fn allows_exercise(chain: &PreparedChain<'_>, expiry: usize, row: &Row, max_d: f
     !rows.iter().any(|q| {
         q.kind != row.kind
             && q.bid.is_some_and(|b| {
-                let step = q.kind.intrinsic(row.strike, q.strike);
-                step == 0.0 || b.0 > max_d * step + 2.0 * q.tick
+                if q.kind.intrinsic(row.strike, q.strike) == 0.0 {
+                    return true;
+                }
+                let scale = BinaryScale::from_max([row.strike, q.strike, b.0, q.tick]);
+                let step = q
+                    .kind
+                    .intrinsic(scale.normalize(row.strike), scale.normalize(q.strike));
+                scale.normalize(b.0) > max_d * step + 2.0 * scale.normalize(q.tick)
             })
     })
 }
@@ -956,11 +989,22 @@ fn exercise_wing(
     };
     let discount = call_discount.unwrap_or((spot - mid.0) / row.strike);
     let vertical = |q: &WingQuote| {
-        agreement(
-            PriceDifference::between(spread, q.spread),
-            discount * (depth - q.depth),
-            row.tick.hypot(q.row.tick),
-        )
+        let scale = BinaryScale::from_max([
+            depth,
+            q.depth,
+            spread.ask.0,
+            q.spread.ask.0,
+            row.tick,
+            q.row.tick,
+        ]);
+        let raw_gap = PriceDifference::between(spread, q.spread);
+        let gap = PriceDifference {
+            bid: scale.normalize(raw_gap.bid),
+            ask: scale.normalize(raw_gap.ask),
+        };
+        let expected = discount * (scale.normalize(depth) - scale.normalize(q.depth));
+        let tick = scale.normalize(row.tick).hypot(scale.normalize(q.row.tick));
+        agreement(gap, expected, tick)
     };
     let inner = candidates
         .iter()
@@ -978,7 +1022,7 @@ fn exercise_wing(
     let reliability = slice
         .pairs
         .iter()
-        .find(|p| p.strike == row.strike)
+        .find(|p| p.raw_strike == row.strike)
         .map_or(1., |p| p.reliability);
     Some(ExerciseWing {
         strike: row.strike,
@@ -1007,12 +1051,16 @@ fn exercise_bounds(chain: &PreparedChain<'_>, slices: &[ParitySlice]) -> Vec<(f6
     active_pairs(&slice.pairs)
         .filter_map(|p| {
             let index = strikes
-                .binary_search_by(|pair| pair.strike.total_cmp(&p.strike))
+                .binary_search_by(|pair| pair.strike.total_cmp(&p.raw_strike))
                 .ok()?;
             let pair = strikes[index];
             let call = chain.rows[pair.call].raw_spread()?;
             let put = chain.rows[pair.put].raw_spread()?;
-            Some((p.strike - put.ask.0, p.strike + call.ask.0, p.reliability))
+            Some((
+                p.raw_strike - put.ask.0,
+                p.raw_strike + call.ask.0,
+                p.reliability,
+            ))
         })
         .collect()
 }
@@ -1065,6 +1113,7 @@ fn edge_reference<'a>(
 }
 
 struct DiscountScreen {
+    scale: BinaryScale,
     impossible: bool,
     bounds: DiscountBounds,
     discount: f64,
@@ -1080,62 +1129,111 @@ impl DiscountScreen {
         let max_discount = bounds.hi();
         let t = chain.expiries[j].maturity;
         let mut impossible = false;
-        let pairs =
-            chain.pairs[j]
-                .iter()
-                .filter_map(|&pair| {
-                    let call = &chain.rows[pair.call];
-                    let put = &chain.rows[pair.put];
-                    let k = pair.strike;
-                    let lower = call.bid.zip(put.ask).map(|(c, p)| c.0 - p.0);
-                    let upper = call.ask.zip(put.bid).map(|(c, p)| c.0 - p.0);
-                    if lower.is_none() && upper.is_none() {
+        let feasible: Vec<_> = chain.pairs[j]
+            .iter()
+            .copied()
+            .filter(|&pair| {
+                let call = &chain.rows[pair.call];
+                let put = &chain.rows[pair.put];
+                let has_lower = call.bid.is_some() && put.ask.is_some();
+                let has_upper = call.ask.is_some() && put.bid.is_some();
+                if !has_lower && !has_upper {
+                    return false;
+                }
+                // Compare per pair in local binary units before cancellation at the zero-forward
+                // boundary.
+                if call.ask.zip(put.bid).is_some_and(|(c, p)| {
+                    let s = BinaryScale::from_max([pair.strike, c.0, p.0]);
+                    let (k, c_ask, p_bid) =
+                        (s.normalize(pair.strike), s.normalize(c.0), s.normalize(p.0));
+                    max_discount.mul_add(k, c_ask) - p_bid <= f64::EPSILON * p_bid
+                }) {
+                    impossible = true;
+                    return false;
+                }
+                american || (has_lower && has_upper)
+            })
+            .collect();
+        let scale = if feasible.is_empty() {
+            BinaryScale::ONE
+        } else {
+            let mut strikes: Vec<_> = feasible.iter().map(|p| p.strike).collect();
+            BinaryScale::from_positive(median(&mut strikes))
+        };
+        let pairs = feasible
+            .into_iter()
+            .filter_map(|pair| {
+                let call = &chain.rows[pair.call];
+                let put = &chain.rows[pair.put];
+                let k = scale.normalize(pair.strike);
+                if !(k.is_finite() && k > 0.0 && (max_discount * k).is_finite()) {
+                    return None;
+                }
+                let c_bid = call.bid.map(|p| scale.normalize(p.0));
+                let c_ask = call.ask.map(|p| scale.normalize(p.0));
+                let p_bid = put.bid.map(|p| scale.normalize(p.0));
+                let p_ask = put.ask.map(|p| scale.normalize(p.0));
+                let lower = c_bid.zip(p_ask).map(|(c, p)| c - p);
+                let upper = c_ask.zip(p_bid).map(|(c, p)| c - p);
+                let call_spread = call.raw_spread();
+                let put_spread = put.raw_spread();
+                let mid = call_spread.zip(put_spread).map(|(c, p)| {
+                    (
+                        scale.normalize(c.midpoint().0),
+                        scale.normalize(p.midpoint().0),
+                    )
+                });
+                let midpoint = mid.map(|(c, p)| c - p);
+                let spread = if american {
+                    call_spread.map_or(0., |s| scale.normalize(s.width()))
+                        + put_spread.map_or(0., |s| scale.normalize(s.width()))
+                } else {
+                    let (Some(lo), Some(hi)) = (lower, upper) else {
                         return None;
-                    }
-                    // Compare before cancellation at the zero-forward boundary.
-                    if call.ask.zip(put.bid).is_some_and(|(c, p)| {
-                        max_discount.mul_add(k, c.0) - p.0 <= f64::EPSILON * p.0
-                    }) {
-                        impossible = true;
-                        return None;
-                    }
-                    let call = call.raw_spread();
-                    let put = put.raw_spread();
-                    let mid = call.zip(put).map(|(c, p)| (c.midpoint().0, p.midpoint().0));
-                    let spread = if american {
-                        call.map_or(0., |s| s.width()) + put.map_or(0., |s| s.width())
-                    } else {
-                        let (Some(lo), Some(hi)) = (lower, upper) else {
-                            return None;
-                        };
-                        hi - lo
                     };
-                    Some((
-                        pair,
-                        Interval {
-                            strike: k,
-                            pair_tick: chain.pair_tick(pair),
-                            lower,
-                            upper,
-                            midpoint: mid.map(|(c, p)| c - p),
-                            spread,
-                            uncertainty,
-                            risk: if american { 0.012 * k * t.min(1.) } else { 0. },
-                            time_value: mid.map_or(0., |(c, p)| c.min(p)),
-                            reliability: 1.,
-                        },
-                    ))
-                })
-                .collect::<Vec<_>>();
+                    hi - lo
+                };
+                if !(lower.is_none_or(f64::is_finite)
+                    && upper.is_none_or(f64::is_finite)
+                    && midpoint.is_none_or(f64::is_finite)
+                    && spread.is_finite())
+                {
+                    return None;
+                }
+                Some((
+                    pair,
+                    Interval {
+                        raw_strike: pair.strike,
+                        strike: k,
+                        pair_tick: scale.normalize(chain.pair_tick(pair)),
+                        lower,
+                        upper,
+                        midpoint,
+                        spread,
+                        uncertainty,
+                        risk: if american { 0.012 * k * t.min(1.) } else { 0. },
+                        time_value: mid.map_or(0., |(c, p)| c.min(p)),
+                        reliability: 1.,
+                    },
+                ))
+            })
+            .collect::<Vec<_>>();
         let points = pairs
             .iter()
             .filter_map(|(_, p)| Some((p.strike, p.midpoint?)))
             .collect::<Vec<_>>();
-        let slopes = points
+        let mut slopes: Vec<_> = points
             .iter()
             .zip(&points[points.len().div_ceil(2)..])
-            .map(|(&(a, x), &(b, y))| (x - y) / (b - a));
-        let slope = (points.len() >= 2).then(|| sample_median(slopes));
+            .filter_map(|(&(a, x), &(b, y))| {
+                if b <= a {
+                    return None;
+                }
+                let s = (x - y) / (b - a);
+                s.is_finite().then_some(s)
+            })
+            .collect();
+        let slope = (!slopes.is_empty()).then(|| median(&mut slopes));
         let discount = bounds.clamp(slope.unwrap_or_else(|| {
             chain
                 .rate_curve
@@ -1143,6 +1241,7 @@ impl DiscountScreen {
                 .map_or_else(|| futures_discount_prior(chain.spec, t), |c| c.discount(t))
         }));
         Self {
+            scale,
             impossible,
             bounds,
             discount,
@@ -1159,6 +1258,10 @@ fn initial_references(
 ) -> Result<Vec<ForwardReference>> {
     let mut estimates = Vec::with_capacity(chain.expiries.len());
     for (j, screen) in screens.iter().enumerate() {
+        let denorm = |price: f64| {
+            let value = screen.scale.denormalize(price);
+            (value.is_finite() && value > 0.0).then_some(value)
+        };
         let observed = screen
             .pairs
             .iter()
@@ -1166,12 +1269,14 @@ fn initial_references(
         // Do not let a fabricated zero gap choose the screen's centre.
         let estimate = if observed.clone().count() > 3 {
             let price = sample_median(observed.clone().map(|(k, gap)| k + gap));
-            (price.is_finite() && price > 0.0).then_some(price)
+            (price.is_finite() && price > 0.0)
+                .then_some(price)
+                .and_then(denorm)
         } else {
             None
         };
         let estimate = estimate
-            .or_else(|| near_forward(observed))
+            .or_else(|| near_forward(observed).and_then(denorm))
             .or(chain.expiries[j].public_forward)
             // This only seeds the screen. One positive spread edge is
             // enough until the outliers have been identified.
@@ -1181,6 +1286,7 @@ fn initial_references(
                     screen.max_discount,
                     chain.spot_ref,
                 )
+                .and_then(denorm)
             });
         estimates.push(estimate);
     }
@@ -1274,19 +1380,46 @@ fn delivery_references(
 /// At a daily price limit a published future can diverge from near-ATM
 /// parity. Check two-sided consensus and corroborated bounds separately.
 fn futures_weight(published: f64, rough: f64, screen: &DiscountScreen) -> f64 {
+    let published_s = screen.scale.normalize(published);
     let mut pairs = Vec::new();
     for (_, pair) in &screen.pairs {
-        if (pair.strike / rough).ln().abs() > 0.12 {
+        if log_ratio(pair.raw_strike, rough).abs() > 0.12 {
             continue;
         }
-        pairs.push((published - pair.strike, pair, pair.pair_tick));
+        pairs.push(pair);
     }
 
     if pairs.len() < 2 {
         return FULL_WEIGHT;
     }
+    if !published_s.is_finite() || published_s <= 0.0 {
+        return 0.0;
+    }
 
-    let two_sided = pairs
+    // Re-scale by `published_s` when it exceeds slice scale so `discount * distance` stays O(1).
+    let local = if published_s > 1.0 {
+        BinaryScale::from_positive(published_s)
+    } else {
+        BinaryScale::ONE
+    };
+    let pub_norm = local.normalize(published_s);
+    let scaled: Vec<_> = pairs
+        .iter()
+        .map(|&&p| {
+            let interval = Interval {
+                pair_tick: local.normalize(p.pair_tick),
+                strike: local.normalize(p.strike),
+                lower: p.lower.map(|v| local.normalize(v)),
+                upper: p.upper.map(|v| local.normalize(v)),
+                midpoint: p.midpoint.map(|v| local.normalize(v)),
+                spread: local.normalize(p.spread),
+                ..p
+            };
+            (pub_norm - interval.strike, interval, interval.pair_tick)
+        })
+        .collect();
+
+    let two_sided = scaled
         .iter()
         .filter(|(_, p, _)| p.midpoint.is_some())
         .count();
@@ -1295,7 +1428,7 @@ fn futures_weight(published: f64, rough: f64, screen: &DiscountScreen) -> f64 {
         let mut centres = Vec::with_capacity(two_sided);
         let mut lower = [0_f64; 2];
         let mut upper = [0_f64; 2];
-        for &(distance, p, _) in &pairs {
+        for &(distance, ref p, _) in &scaled {
             let value = discount * distance;
             let lo = p.lo() - value;
             let hi = value - p.hi();
@@ -1316,13 +1449,13 @@ fn futures_weight(published: f64, rough: f64, screen: &DiscountScreen) -> f64 {
         } else {
             0.
         };
-        centre.max(lower[1]).max(upper[1]) / published
+        centre.max(lower[1]).max(upper[1]) / pub_norm
     };
     let mut discrepancy = discrepancy_at(screen.discount);
     // A bad endpoint can tilt the preliminary slope. Give each pair one
     // vote over the legal range and check all pairs at one common discount.
     if discrepancy > 0.012 && !screen.bounds.is_fixed() {
-        let votes = pairs.iter().map(|&(distance, interval, pair_tick)| {
+        let votes = scaled.iter().map(|&(distance, ref interval, pair_tick)| {
             let (lo, hi) = implied_discounts(distance, interval, screen.bounds, pair_tick, 1.0);
             project_discount(screen.discount, lo, hi)
         });
@@ -1389,12 +1522,12 @@ fn select_pairs(
     if selected.is_empty() && published.is_some_and(|a| a.is_active()) {
         selected.extend(screen.pairs.iter().map(|p| p.1));
         selected.sort_by(|a, b| {
-            (a.strike - forward)
+            (a.raw_strike - forward)
                 .abs()
-                .total_cmp(&(b.strike - forward).abs())
+                .total_cmp(&(b.raw_strike - forward).abs())
         });
         selected.truncate(5);
-        selected.sort_by(|a, b| a.strike.total_cmp(&b.strike));
+        selected.sort_by(|a, b| a.raw_strike.total_cmp(&b.raw_strike));
     }
 
     selected
@@ -1408,12 +1541,19 @@ fn usable_future(
 ) -> bool {
     let usable = |i: usize| {
         let row = &chain.rows[i];
-        let intrinsic = row.kind.intrinsic(forward, row.strike);
+        let scale =
+            BinaryScale::from_max([forward, row.strike, row.tick, row.ask.map_or(0.0, |p| p.0)]);
+        let f = scale.normalize(forward);
+        let k = scale.normalize(row.strike);
+        let tick = scale.normalize(row.tick);
+        let intrinsic = row.kind.intrinsic(f, k);
         row.ask
-            .is_none_or(|ask| ask.0 >= floor_factor * intrinsic - 2. * row.tick)
-            && row.raw_spread().is_none_or(|s| s.width() <= 0.04 * forward)
+            .is_none_or(|ask| scale.normalize(ask.0) >= floor_factor * intrinsic - 2. * tick)
+            && row
+                .raw_spread()
+                .is_none_or(|s| scale.normalize(s.width()) <= 0.04 * f)
     };
-    (pair.strike / forward).ln().abs() <= 0.08 && usable(pair.call) && usable(pair.put)
+    log_ratio(pair.strike, forward).abs() <= 0.08 && usable(pair.call) && usable(pair.put)
 }
 
 #[cfg(test)]
@@ -1439,7 +1579,9 @@ mod tests {
     use crate::parity::ParitySolver;
     use crate::parity::config::CarryConfig;
     use crate::parity::estimate::plateaus;
+    use crate::parity::pairs::active_pairs;
     use crate::parity::pairs::allows_exercise;
+    use crate::parity::pairs::collect;
     use crate::parity::pairs::near_forward;
     use crate::support::testing::CrrMarket;
     use crate::support::testing::american_spot;
@@ -1593,6 +1735,138 @@ mod tests {
             abs_diff_eq!(divs[0].estimated_cash, div_cash, epsilon = 0.25),
             "dividend cash understated or distorted: {divs:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn distant_large_outlier_strike_does_not_underflow_clean_pairs_or_ticks() -> crate::Result<()> {
+        // Five clean pairs near 1e-100 plus one 1e250 outlier must neither drop
+        // the clean pairs as impossible nor produce a NaN preliminary discount.
+        let mut quotes = Vec::new();
+        for i in 1..=5 {
+            let k = f64::from(i) * 1e-100;
+            let call = (3e-100 - k).max(0.0) + 0.5e-100;
+            let put = (k - 3e-100).max(0.0) + 0.5e-100;
+            quotes.push(Quote::call(k, call, call));
+            quotes.push(Quote::put(k, put, put));
+        }
+        quotes.push(Quote::call(1e250, 0.5e250, 0.5e250));
+        quotes.push(Quote::put(1e250, 0.5e250, 0.5e250));
+        let chain = OptionChain::new(
+            ContractSpec::linear_spot(European),
+            1e-104,
+            vec![ExpiryQuotes::new(0.5, quotes)],
+        );
+        let carry = ParitySolver::new(&CarryConfig::default()).estimate(&chain.prepare()?)?;
+        assert!(
+            abs_diff_eq!(carry.f[0], 3e-100, epsilon = 1e-102),
+            "{carry:?}"
+        );
+
+        // Tiny ticks at K ~ 100 alongside a 1e250 outlier must keep pair_tick positive
+        // and reject the outlier during screening rather than underflowing ticks to 0.
+        let tiny_tick = vec![
+            Quote::call(100.0, 5.0, 5.0),
+            Quote::put(100.0, 5.0, 5.0),
+            Quote::call(101.0, 4.0, 4.0),
+            Quote::put(101.0, 5.0, 5.0),
+            Quote::call(102.0, 3.0, 3.0),
+            Quote::put(102.0, 5.0, 5.0),
+            Quote::call(1e250, 0.5e250, 0.5e250),
+            Quote::put(1e250, 0.5e250, 0.5e250),
+        ];
+        let cfg = CarryConfig::default();
+        let chain_tiny = OptionChain::new(
+            ContractSpec::linear_futures(European, FuturesStyle),
+            1e-100,
+            vec![ExpiryQuotes::new(0.5, tiny_tick.clone())],
+        );
+        let data = collect(&chain_tiny.prepare()?, &cfg)?;
+        let active: Vec<_> = active_pairs(&data.slices[0].pairs).collect();
+        assert_eq!(active.len(), 3);
+        assert!(
+            active
+                .iter()
+                .all(|p| p.pair_tick > 0.0 && p.raw_strike <= 102.0)
+        );
+        assert_eq!(data.slices[0].measure_conflict()?, 0.0);
+
+        // End-to-end estimate with a solvable tick recovers F = 100 despite the 1e250 outlier.
+        let chain_solvable = OptionChain::new(
+            ContractSpec::linear_futures(European, FuturesStyle),
+            0.01,
+            vec![ExpiryQuotes::new(0.5, tiny_tick)],
+        );
+        let carry = ParitySolver::new(&cfg).estimate(&chain_solvable.prepare()?)?;
+        assert!(abs_diff_eq!(carry.f[0], 100.0, epsilon = 1e-4), "{carry:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn european_pairs_with_huge_scale_mismatch_avoid_zero_times_inf_and_zero_width_nan()
+    -> crate::Result<()> {
+        // Case 1: slice scale 1e-200 against published forward 1e200 (width_qp underflows to 0).
+        // Case 2: slice scale 1e200 against published forward 1e-200 (strike_qp overflows to +inf).
+        // In both cases `scaled_pairs` must drop unrepresentable cross-scale pairs without NaN
+        // and recover the published forward anchor cleanly.
+        let cases = [
+            (
+                1e-204,
+                vec![
+                    Quote::call(1e-200, 0.1e-200, 1.5e-200),
+                    Quote::put(1e-200, 1.4e-200, 2.5e-200),
+                ],
+                1e200,
+            ),
+            (
+                1e196,
+                vec![
+                    Quote::call(1e200, 0.1e200, 1.5e200),
+                    Quote::put(1e200, 1.4e200, 2.5e200),
+                ],
+                1e-200,
+            ),
+        ];
+        for (tick, quotes, published) in cases {
+            let mut expiry = ExpiryQuotes::new(0.25, quotes);
+            expiry.public_forward = Some(published);
+            let chain = OptionChain::new(
+                ContractSpec::linear_futures(European, FuturesStyle),
+                tick,
+                vec![expiry],
+            );
+            let carry = ParitySolver::new(&CarryConfig::default()).estimate(&chain.prepare()?)?;
+            assert!(
+                abs_diff_eq!(carry.f[0], published, epsilon = 1e-6 * published),
+                "published={published:e} {carry:?}"
+            );
+        }
+
+        // Impossible pairs (both American one-sided and European two-sided) must still trip
+        // `impossible` rather than silently falling back to spot_ref.
+        for (spec, quotes) in [
+            (
+                ContractSpec::linear_futures(American, Upfront),
+                vec![
+                    Quote::ask_only(OptionKind::Call, 100.0, 1.0),
+                    Quote::bid_only(OptionKind::Put, 100.0, 105.0),
+                ],
+            ),
+            (
+                ContractSpec::linear_futures(European, Upfront),
+                vec![
+                    Quote::call(100.0, 0.5, 1.0),
+                    Quote::put(100.0, 105.0, 106.0),
+                ],
+            ),
+        ] {
+            let mut chain = OptionChain::new(spec, 0.01, vec![ExpiryQuotes::new(0.25, quotes)]);
+            chain.spot_ref = Some(100.0);
+            let err = ParitySolver::new(&CarryConfig::default())
+                .estimate(&chain.prepare()?)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InsufficientQuotes, "{spec:?}");
+        }
         Ok(())
     }
 }

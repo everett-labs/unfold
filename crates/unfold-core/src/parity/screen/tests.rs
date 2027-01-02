@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use super::*;
+use crate::ContractSpec;
+use crate::ExerciseStyle::American;
 use crate::ExpiryQuotes;
 use crate::OptionChain;
 use crate::OptionKind::Call;
@@ -339,5 +341,128 @@ fn one_sided_penny_asks_are_screened_without_dropping_paired_bids() -> Result<()
         let forward = surface.expiry(0).unwrap().forward();
         approx::assert_abs_diff_eq!(forward, clean_fwd, epsilon = 0.05);
     }
+    Ok(())
+}
+
+#[test]
+fn extreme_scale_screening_preserves_bounds_and_avoids_chord_cancellation() -> Result<()> {
+    // Screening thresholds must stay scale-invariant across [1e-295, 1e307]
+    // without overflow or subnormal loss.
+    let cfg = CarryConfig {
+        allow_negative_rates: true,
+        max_rate: 0.05,
+    };
+    let max_d = 0.5_f64.exp();
+    for scale in [1e-295, 1e307] {
+        let tick = 0.1 * scale;
+        let k = scale;
+        let width = 0.05 * scale;
+        let slack = 4.0 * tick + width;
+        let bound = 0.2 * scale + max_d * 0.02 * scale;
+        for (bid, expected_dropped) in [(bound + 0.5 * slack, false), (bound + 1.5 * slack, true)] {
+            let quotes = vec![
+                Quote::call(k, bid, bid + width),
+                Quote::ask_only(Call, k + 0.01 * scale, 0.2 * scale),
+                Quote::ask_only(Call, k + 0.02 * scale, 0.2 * scale),
+            ];
+            let mut chain = OptionChain::new(
+                ContractSpec::linear_futures(American, Upfront),
+                tick,
+                vec![ExpiryQuotes::new(10.0, quotes)],
+            );
+            chain.expiries[0].public_forward = Some(scale);
+            let book = screened(chain.prepare()?, &cfg, |_| true)?;
+            let dropped = book
+                .rows
+                .iter()
+                .find(|r| r.strike == k)
+                .unwrap()
+                .bid
+                .is_none();
+            assert_eq!(
+                dropped, expected_dropped,
+                "bid screen scale={scale:e} bid={bid:e}"
+            );
+        }
+
+        let rich_bid = 1.2 * scale;
+        let lower_bound = rich_bid - max_d * 0.02 * scale;
+        for (ask, expected_dropped) in [(lower_bound, false), (0.1 * scale, true)] {
+            let quotes = vec![
+                Quote::ask_only(Call, k, ask),
+                Quote::call(k - 0.01 * scale, rich_bid, rich_bid + tick),
+                Quote::call(k - 0.02 * scale, rich_bid, rich_bid + tick),
+            ];
+            let mut chain = OptionChain::new(
+                ContractSpec::linear_futures(American, Upfront),
+                tick,
+                vec![ExpiryQuotes::new(10.0, quotes)],
+            );
+            chain.expiries[0].public_forward = Some(scale);
+            let book = screened(chain.prepare()?, &cfg, |_| true)?;
+            let dropped = book
+                .rows
+                .iter()
+                .find(|r| r.strike == k)
+                .unwrap()
+                .ask
+                .is_none();
+            assert_eq!(
+                dropped, expected_dropped,
+                "ask screen scale={scale:e} ask={ask:e}"
+            );
+        }
+    }
+
+    // Wide-span chord: a = 1e-200, k = 2e-200, b = 1e200 with asks p = 1e-200, q = 1e200
+    // has true chord value 2e-200. Naive `(k - a) / (b - a)` underflows to 0.0, giving
+    // a spurious chord of 1e-200 that would falsely reject a valid bid at 1.5e-200.
+    let valid_bid = Quote::put(2e-200, 1.5e-200, 1.51e-200);
+    let left = Quote::ask_only(Put, 1e-200, 1e-200);
+    let right = Quote::ask_only(Put, 1e200, 1e200);
+    let chain = OptionChain::new(
+        ContractSpec::linear_futures(American, Upfront),
+        1e-203,
+        vec![ExpiryQuotes::new(1.0, vec![left, valid_bid, right])],
+    );
+    let book = screened(chain.prepare()?, &CarryConfig::default(), |_| true)?;
+    let surviving = book
+        .rows
+        .iter()
+        .find(|r| r.strike == 2e-200)
+        .unwrap()
+        .bid
+        .is_some();
+    assert!(surviving, "valid bid falsely dropped by underflowing chord");
+
+    // Near-right-endpoint chord with p >> q: a = 1e-20, k = 1 - 2^-53, b = 1, p = 2^53, q = 0.5
+    // has true chord value 1.5. Subtraction `q - p` loses `q`, giving 1.0 and falsely dropping bid
+    // = 1.4.
+    let near_b = 1.0 - 0.5 * f64::EPSILON;
+    let p_huge = (1_u64 << 53) as f64;
+    let chain = OptionChain::new(
+        ContractSpec::linear_futures(American, Upfront),
+        0.01,
+        vec![ExpiryQuotes::new(
+            1.0,
+            vec![
+                Quote::ask_only(Call, 1e-20, p_huge),
+                Quote::call(near_b, 1.4, 1.41),
+                Quote::ask_only(Call, 1.0, 0.5),
+            ],
+        )],
+    );
+    let book = screened(chain.prepare()?, &CarryConfig::default(), |_| true)?;
+    let surviving = book
+        .rows
+        .iter()
+        .find(|r| r.strike == near_b)
+        .unwrap()
+        .bid
+        .is_some();
+    assert!(
+        surviving,
+        "valid bid near right endpoint falsely dropped by chord cancellation"
+    );
     Ok(())
 }

@@ -888,3 +888,67 @@ fn inverse_partial_public_forward_uses_parity_for_missing_expiries() {
         );
     }
 }
+
+#[test]
+fn inverse_and_linear_parity_preserve_extreme_scales() -> Result<()> {
+    // Inverse parity must remain scale-invariant well past 1e12 (no 1e-12 theta clamp).
+    let base_inverse = load_fixture("syn_crypto_inverse_pure");
+    let base_f = audited_surface(&base_inverse)?.expiry(0).unwrap().forward();
+    for factor in [1e-15, 1e12, 1e40] {
+        let mut scaled = base_inverse.clone();
+        scaled.spot_ref = scaled.spot_ref.map(|s| s * factor);
+        for expiry in &mut scaled.expiries {
+            expiry.public_forward = None;
+            for quote in &mut expiry.quotes {
+                quote.strike *= factor;
+            }
+        }
+        let f = audited_surface(&scaled)?.expiry(0).unwrap().forward();
+        let expected = base_f * factor;
+        assert!(
+            (f - expected).abs() <= 1e-8 * expected,
+            "inverse factor={factor:e}: got {f:e}, expected {expected:e}"
+        );
+    }
+
+    // Linear parity screening, contrast and overlap_gaps must stay finite at huge
+    // and tiny scales even when negative rates permit max_d = exp(50) (~5.18e21)
+    // so raw `max_d * K` overflows and an injected outlier triggers consensus_gaps/overlap_gaps.
+    let mut cfg = FitConfig::default();
+    cfg.carry.allow_negative_rates = true;
+    cfg.carry.max_rate = 0.05;
+    for scale in [1e-150, 1e290] {
+        let mut quotes = Vec::new();
+        for ratio in [0.85, 0.90, 0.95, 1.00, 1.05, 1.10, 1.15] {
+            let k = ratio * scale;
+            let call = scale * reference_call(ratio, 0.04);
+            let put = call - (scale - k);
+            // Displace one strike so consensus_gaps and overlap_gaps screen it out.
+            let bias = if ratio == 1.15 { 0.03 * scale } else { 0.0 };
+            let half = 1e-4 * scale;
+            quotes.push(Quote::call(
+                k,
+                (call + bias - half).max(half),
+                call + bias + half,
+            ));
+            quotes.push(Quote::put(k, (put - half).max(half), put + half));
+        }
+        let chain = OptionChain::new(
+            ContractSpec::linear_spot(European),
+            1e-4 * scale,
+            vec![ExpiryQuotes::new(1_000.0, quotes)],
+        );
+        let fit = unfold_with(&chain, &cfg)?;
+        assert!(
+            fit.audit.as_ref().is_some_and(|a| a.passed),
+            "scale={scale:e} {:?}",
+            fit.audit
+        );
+        let f = fit.surface.expiry(0).unwrap().forward();
+        assert!(
+            (f - scale).abs() <= 1e-2 * scale,
+            "linear scale={scale:e}: got {f:e}"
+        );
+    }
+    Ok(())
+}
