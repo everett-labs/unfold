@@ -1,5 +1,6 @@
 # Rust / Cargo build artifacts
 /target/
+/benches/target/
 **/*.rs.bk
 
 # OS / editor noise

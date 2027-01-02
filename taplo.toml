@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-exclude = ["fuzz/target/**", "target/**"]
+exclude = ["benches/target/**", "fuzz/target/**", "target/**"]
 include = ["Cargo.toml", "**/*.toml"]
 
 [formatting]
