@@ -1739,7 +1739,7 @@ fn invert_from<'a>(
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use std::f64::consts::PI;
     use std::iter;
 

@@ -1311,14 +1311,12 @@ mod tests {
 
     #[test]
     fn probe_enforces_hard_inequalities_for_non_negative_steep_wing_prices() -> Result<()> {
-        // Force an interior spline density constraint tightly active with a steep
-        // wing target so an overly loose hard-inequality tolerance would allow a
-        // negative interior European call or put price.
+        // A loose inequality tolerance allows negative prices on this steep wing.
         let knots = vec![0.5, 0.7, 0.85, 0.95, 1.0, 1.05, 1.15, 1.3, 1.6];
         let mut qp = Qp::default();
         let basis = Basis::new(&mut qp, knots, 2., 2.);
         let mut loss = vec![];
-        for &(x, target) in &[
+        for (x, target) in [
             (0.75, 0.25001),
             (0.90, 0.10001),
             (1.00, 0.005),
@@ -1326,8 +1324,7 @@ mod tests {
             (1.25, 1e-9),
         ] {
             let r = (basis.call(x) - Row::constant(target)) * 1e4;
-            loss.push((r.clone(), 1.));
-            loss.push((r * -1., 1.));
+            loss.extend([(r.clone(), 1.), (r * -1., 1.)]);
         }
         let x = qp.probe(loss)?;
         let curve = basis.solve(&x);

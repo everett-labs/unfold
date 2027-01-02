@@ -191,6 +191,13 @@ mod tests {
     use crate::parity::qp::checked_status;
     use crate::parity::qp::minimax_conflict;
     use crate::support::error::SolverStatus;
+    use crate::support::testing::pair;
+
+    fn check_conflict(input: &OptionChain, expected: f64) -> crate::Result<()> {
+        let data = pairs::collect(&input.prepare()?, &CarryConfig::default())?;
+        assert_abs_diff_eq!(data.slices[0].measure_conflict()?, expected, epsilon = 1e-6);
+        Ok(())
+    }
 
     #[test]
     fn solver_status_requires_convergence_and_finite_values() {
@@ -228,8 +235,7 @@ mod tests {
             for i in 0..count {
                 let k = 100.0 + f64::from(i);
                 let call = 110.0 - k + if i >= count - 3 { 0.24 } else { 0.0 };
-                quotes.push(Quote::call(k, call - 0.01, call + 0.01));
-                quotes.push(Quote::put(k, 9.99, 10.01));
+                quotes.extend(pair(k, call, 10., 0.01));
             }
             for _ in 0..2 {
                 let expiry = ExpiryQuotes::new(1.0, quotes.clone());
@@ -270,8 +276,7 @@ mod tests {
             if let Some(shift) = shift {
                 for k in [99.0, 100.0, 101.0, 102.0] {
                     let call = 105.0 - k + if k == 102.0 { shift } else { 0.0 };
-                    quotes.push(Quote::call(k, call - 0.01, call + 0.01));
-                    quotes.push(Quote::put(k, 4.99, 5.01));
+                    quotes.extend(pair(k, call, 5., 0.01));
                 }
             }
             let mut expiry = ExpiryQuotes::new(1.0, quotes);
@@ -319,8 +324,7 @@ mod tests {
         // entire gap: 0.25 + 0.25 at K=100 and 0.25 + 1.25 at K=110.
         for (put_tick, expected) in [(None, 2.0), (Some(1.25), 1.0)] {
             input.expiries[0].quotes[3].tick = put_tick;
-            let data = pairs::collect(&input.prepare()?, &CarryConfig::default())?;
-            assert_abs_diff_eq!(data.slices[0].measure_conflict()?, expected, epsilon = 1e-6);
+            check_conflict(&input, expected)?;
         }
 
         // One tick per leg closes the 4.2e-12 gap between the first two
@@ -340,8 +344,7 @@ mod tests {
         for count in [4, 6] {
             let expiry = ExpiryQuotes::new(1.0, quotes[..count].to_vec());
             let input = OptionChain::new(spec, 1e-13, vec![expiry]);
-            let data = pairs::collect(&input.prepare()?, &CarryConfig::default())?;
-            assert_abs_diff_eq!(data.slices[0].measure_conflict()?, 1.0, epsilon = 1e-6);
+            check_conflict(&input, 1.0)?;
         }
 
         // Each pair permits A > 0 alone. Together they imply D = 0.5 and
@@ -349,15 +352,9 @@ mod tests {
         // D = 0.6) misses each gap by one unit, or two ticks per leg.
         let spec = ContractSpec::linear_spot(European);
         for (low, high, ticks) in [(6.0, 16.0, 0.0), (8.0, 18.0, 2.0)] {
-            let quotes = vec![
-                Quote::call(10.0, 1.0, 1.0),
-                Quote::put(10.0, low, low),
-                Quote::call(30.0, 1.0, 1.0),
-                Quote::put(30.0, high, high),
-            ];
+            let quotes = [pair(10., 1., low, 0.), pair(30., 1., high, 0.)].concat();
             let input = OptionChain::new(spec, 0.25, vec![ExpiryQuotes::new(10.0, quotes)]);
-            let data = pairs::collect(&input.prepare()?, &CarryConfig::default())?;
-            assert_abs_diff_eq!(data.slices[0].measure_conflict()?, ticks, epsilon = 1e-6);
+            check_conflict(&input, ticks)?;
         }
         Ok(())
     }
@@ -378,12 +375,7 @@ mod tests {
             (margined, published, 1.0, 0.15, 1.04, 1.0),
         ] {
             let itm = 2.0 + 5.0 * implied;
-            let quotes = vec![
-                Quote::call(95.0, itm, itm),
-                Quote::put(95.0, 2.0, 2.0),
-                Quote::call(105.0, 2.0, 2.0),
-                Quote::put(105.0, itm, itm),
-            ];
+            let quotes = [pair(95., itm, 2., 0.), pair(105., 2., itm, 0.)].concat();
             let mut expiry = ExpiryQuotes::new(t, quotes);
             expiry.public_forward = forward;
             let tick = 0.01;

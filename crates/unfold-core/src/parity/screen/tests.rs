@@ -13,8 +13,6 @@
 // limitations under the License.
 
 use super::*;
-use crate::ContractSpec;
-use crate::ExerciseStyle::American;
 use crate::ExpiryQuotes;
 use crate::OptionChain;
 use crate::OptionKind::Call;
@@ -25,13 +23,23 @@ use crate::Quote;
 use crate::QuoteSelection::All;
 use crate::QuoteSelection::OtmOnly;
 use crate::query::carry::interpolate;
+use crate::support::testing::CALL_PILOT;
+use crate::support::testing::american_futures as input;
+use crate::support::testing::american_spot;
 use crate::support::testing::american_spot_chain_at_rate;
+use crate::support::testing::audited;
+use crate::support::testing::paired_expiry;
+use crate::support::testing::quoted;
 
-fn input(style: crate::PremiumStyle, tick: f64, quotes: Vec<Quote>) -> OptionChain {
-    let mut expiry = ExpiryQuotes::new(1., quotes);
-    expiry.public_forward = Some(100.);
-    let spec = ContractSpec::linear_futures(American, style);
-    OptionChain::new(spec, tick, vec![expiry])
+fn single_spot(quotes: Vec<Quote>) -> OptionChain {
+    american_spot(100., vec![ExpiryQuotes::new(0.5, quotes)])
+}
+
+fn spot_screen<'a>(chain: &'a PreparedChain<'a>) -> Result<ScreenedCarry<'a>> {
+    let screened = ParitySolver::new(&CarryConfig::default())
+        .screen_american(chain, QuoteSelection::ContractDefault)?;
+    screened.working.assert_consistent();
+    Ok(screened)
 }
 
 fn spot_book(spot: f64, wings: [Vec<Quote>; 2]) -> OptionChain {
@@ -43,9 +51,7 @@ fn spot_book(spot: f64, wings: [Vec<Quote>; 2]) -> OptionChain {
             ExpiryQuotes::new(t, quotes)
         })
         .collect();
-    let mut data = OptionChain::new(ContractSpec::linear_spot(American), 0.01, expiries);
-    data.spot_ref = Some(spot);
-    data
+    american_spot(spot, expiries)
 }
 
 fn assert_reference(data: &OptionChain, expected: Option<f64>) -> Result<()> {
@@ -101,8 +107,7 @@ fn penny_tick_exercise_breaches_must_exceed_two_basis_points_of_spot() -> Result
             ];
             ExpiryQuotes::new(t, quotes)
         });
-        let mut data = OptionChain::new(ContractSpec::linear_spot(American), 0.01, expiries.into());
-        data.spot_ref = Some(spot);
+        let data = american_spot(spot, expiries.into());
         assert_reference(&data, expected)?;
     }
     Ok(())
@@ -250,19 +255,10 @@ fn spot_screening_is_invariant_to_quote_order() -> Result<()> {
         Quote::call(102., 2., 2.02),
         Quote::put(102., 4., 4.02),
     ];
-    let carry_cfg = CarryConfig::default();
-    let run = |quotes: Vec<Quote>| -> Result<Vec<_>> {
-        let mut data = OptionChain::new(
-            ContractSpec::linear_spot(American),
-            0.01,
-            vec![ExpiryQuotes::new(0.5, quotes)],
-        );
-        data.spot_ref = Some(100.);
+    let run = |quotes| -> Result<Vec<_>> {
+        let data = single_spot(quotes);
         let chain = data.prepare()?;
-        let book = ParitySolver::new(&carry_cfg)
-            .screen_american(&chain, QuoteSelection::ContractDefault)?
-            .working;
-        book.assert_consistent();
+        let book = spot_screen(&chain)?.working;
         let mut rows: Vec<_> = book
             .rows
             .iter()
@@ -309,48 +305,26 @@ fn impossible_one_sided_asks_cannot_remove_their_bid_witnesses() -> Result<()> {
 
 #[test]
 fn one_sided_penny_asks_are_screened_without_dropping_paired_bids() -> Result<()> {
-    let ref_quotes = vec![Quote::call(100., 3.95, 4.05)];
-    let ref_surface = crate::unfold(&input(Upfront, 0.01, ref_quotes))?.surface;
-    let pricer = ref_surface.expiry(0).unwrap().pricer();
-    let mut base_quotes = Vec::new();
-    for k in (88..=112).step_by(4).map(f64::from) {
-        let call = pricer.price(Call, k)?;
-        let put = pricer.price(Put, k)?;
-        base_quotes.push(Quote::call(k, (call - 0.02).max(0.01), call + 0.02));
-        base_quotes.push(Quote::put(k, (put - 0.02).max(0.01), put + 0.02));
-    }
+    let pricer = CALL_PILOT.expiry(0).unwrap().pricer();
+    let mut base_quotes = paired_expiry(0.5, (88..=112).step_by(4).map(f64::from), |kind, k| {
+        let v = pricer.price(kind, k).unwrap();
+        quoted(kind, k, (v - 0.02).max(0.01), v + 0.02)
+    })
+    .quotes;
     // Legitimate far-OTM offer beyond live bids must survive screening.
     base_quotes.push(Quote::ask_only(Call, 145.0, 0.02));
-    let mut clean_chain = OptionChain::new(
-        ContractSpec::linear_spot(American),
-        0.01,
-        vec![ExpiryQuotes::new(0.5, base_quotes.clone())],
-    );
-    clean_chain.spot_ref = Some(100.0);
-    let clean_fit = crate::unfold(&clean_chain)?;
+    let clean_fit = crate::unfold(&single_spot(base_quotes.clone()))?;
     let clean_fwd = clean_fit.surface.expiry(0).unwrap().forward();
 
     // Inject two impossible one-sided penny asks inside the live bid wing.
-    let mut poisoned_quotes = base_quotes;
-    poisoned_quotes.push(Quote::ask_only(Call, 94.0, 0.01));
-    poisoned_quotes.push(Quote::ask_only(Call, 102.0, 0.01));
-    let carry_cfg = CarryConfig::default();
-    for reverse in [false, true] {
-        let mut quotes = poisoned_quotes.clone();
-        if reverse {
-            quotes.reverse();
-        }
-        let mut chain = OptionChain::new(
-            ContractSpec::linear_spot(American),
-            0.01,
-            vec![ExpiryQuotes::new(0.5, quotes)],
-        );
-        chain.spot_ref = Some(100.0);
+    for k in [94., 102.] {
+        base_quotes.push(Quote::ask_only(Call, k, 0.01));
+    }
+    for _ in 0..2 {
+        let chain = single_spot(base_quotes.clone());
+        base_quotes.reverse();
         let prepared = chain.prepare()?;
-        let book = ParitySolver::new(&carry_cfg)
-            .screen_american(&prepared, QuoteSelection::ContractDefault)?
-            .working;
-        book.assert_consistent();
+        let book = spot_screen(&prepared)?.working;
         // All 7 two-sided parity pairs survive, both poisoned penny asks are cleared,
         // and the legitimate far-OTM ask at 145 survives.
         assert_eq!(book.pairs[0].len(), 7);
@@ -361,13 +335,9 @@ fn one_sided_penny_asks_are_screened_without_dropping_paired_bids() -> Result<()
                 assert!(r.ask.is_some(), "legitimate OTM ask dropped at 145");
             }
         }
-        let fit = crate::unfold(&chain)?;
-        assert!(fit.audit.as_ref().unwrap().passed, "{:?}", fit.audit);
-        approx::assert_abs_diff_eq!(
-            fit.surface.expiry(0).unwrap().forward(),
-            clean_fwd,
-            epsilon = 0.05
-        );
+        let surface = audited(&chain)?;
+        let forward = surface.expiry(0).unwrap().forward();
+        approx::assert_abs_diff_eq!(forward, clean_fwd, epsilon = 0.05);
     }
     Ok(())
 }

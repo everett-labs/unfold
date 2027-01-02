@@ -24,6 +24,7 @@ use crate::Surface;
 use crate::audit_surface;
 use crate::ir::spline::CallSpline;
 use crate::query::audit::DEFAULT_SHAPE_TOLERANCE;
+use crate::query::expiry::distribution::DistributionView;
 use crate::query::expiry::interpolate_expiry;
 use crate::query::expiry::listed_expiry;
 use crate::support::testing::load_fixture;
@@ -31,6 +32,13 @@ use crate::unfold;
 use crate::unfold_with;
 
 const SOLVER_TOL: f64 = 1.0 / (1 << 30) as f64;
+
+fn dist(surface: &Surface) -> DistributionView<'_> {
+    listed_expiry(surface.view(), 0)
+        .unwrap()
+        .distribution()
+        .normalized()
+}
 
 fn single(curve: CallSpline) -> Surface {
     let mut chain = load_fixture("ext_bimodal_event");
@@ -61,10 +69,7 @@ fn triangle_with_put(power: f64, put: f64) -> CallSpline {
 #[test]
 fn moments_ignore_empty_support_and_resolve_remote_power_tails() -> crate::Result<()> {
     let surface = single(triangle());
-    let d = listed_expiry(surface.view(), 0)
-        .unwrap()
-        .distribution()
-        .normalized();
+    let d = dist(&surface);
     let width = f64::EPSILON / 2.;
     let hi = 0.5 + width;
     let m = d.condition(..=hi)?.moments()?;
@@ -72,10 +77,7 @@ fn moments_ignore_empty_support_and_resolve_remote_power_tails() -> crate::Resul
 
     // Both the rising triangle and the alpha=3 wing scale to Beta(2, 1).
     let surface = single(triangle_with_put(3., SOLVER_TOL));
-    let d = listed_expiry(surface.view(), 0)
-        .unwrap()
-        .distribution()
-        .normalized();
+    let d = dist(&surface);
     let tail = d.condition(..=1e-90)?.moments()?;
     for (m, span) in [(m, width), (tail, 1e-90)] {
         assert_abs_diff_eq!(m.variance / span.powi(2), 1. / 18., epsilon = 1e-13);
@@ -227,10 +229,7 @@ fn clipping_preserves_flat_density() -> crate::Result<()> {
     let mut curve = triangle();
     curve.pieces[0] = [0.5, -0.5, 1.3 / 8., 0.];
     let surface = single(curve);
-    let d = listed_expiry(surface.view(), 0)
-        .unwrap()
-        .distribution()
-        .normalized();
+    let d = dist(&surface);
     assert_eq!(d.condition((Excluded(0.505), Included(1.)))?.mode()?, None);
     assert_eq!(d.condition(0.505..=1.)?.mode()?, Some(0.505));
     Ok(())
@@ -254,10 +253,7 @@ fn mode_ties_respect_open_endpoints_and_plateaus() -> crate::Result<()> {
         2.,
         1.,
     ));
-    let d = listed_expiry(surface.view(), 0)
-        .unwrap()
-        .distribution()
-        .normalized();
+    let d = dist(&surface);
     assert_eq!(d.mode()?, Some(0.5));
     assert_eq!(d.condition((Excluded(0.5), Unbounded))?.mode()?, None);
     assert_eq!(d.condition(1.0..)?.mode()?, Some(1.));
@@ -292,10 +288,7 @@ fn log_mode_is_the_vertex_between_knots() -> crate::Result<()> {
 fn power_wing_near_unit_alpha_resolves_all_moments() -> crate::Result<()> {
     let alpha = 1.000001;
     let surface = single(triangle_with_put(alpha, SOLVER_TOL));
-    let d = listed_expiry(surface.view(), 0)
-        .unwrap()
-        .distribution()
-        .normalized();
+    let d = dist(&surface);
     let m = d.condition(..=0.5)?.moments()?;
 
     // Twice the conditioned ratio follows Beta(k, 1).
@@ -314,10 +307,7 @@ fn power_wing_near_unit_alpha_resolves_all_moments() -> crate::Result<()> {
 #[test]
 fn uniform_power_wing_preserves_subnormal_variance() -> crate::Result<()> {
     let surface = single(triangle_with_put(2., SOLVER_TOL));
-    let d = listed_expiry(surface.view(), 0)
-        .unwrap()
-        .distribution()
-        .normalized();
+    let d = dist(&surface);
     // Width² / 12 rounds to the smallest positive f64, then to zero.
     for (width, variance) in [(6e-162, f64::from_bits(1)), (5e-162, 0.)] {
         let m = d.condition(..=width)?.moments()?;
@@ -407,10 +397,7 @@ fn a_failed_fit_with_nonpositive_mass_keeps_negative_density_visible() {
     // The left wing contributes four times its put to the unit triangle.
     for put in [-0.25, -0.5] {
         let surface = single(triangle_with_put(2., put));
-        let d = listed_expiry(surface.view(), 0)
-            .unwrap()
-            .distribution()
-            .normalized();
+        let d = dist(&surface);
         assert!(d.density(0.25) < 0., "put={put}");
         assert!(d.density(1.) > 0., "put={put}");
     }
@@ -553,10 +540,7 @@ fn condition_checks_density_only_on_retained_spans() -> crate::Result<()> {
         curve.pieces[1][2] = -dip / 8.;
         curve.pieces[1][3] = 1. / 12.;
         let surface = single(curve);
-        let d = listed_expiry(surface.view(), 0)
-            .unwrap()
-            .distribution()
-            .normalized();
+        let d = dist(&surface);
         let short = interpolate_expiry(surface.view(), surface.maturities()[0] / 2.);
         assert_eq!(short.is_ok(), dip <= tolerance);
         assert_eq!(d.condition(0.75..1.5).is_ok(), dip <= tolerance);
@@ -602,10 +586,7 @@ fn conditional_quantiles_cross_both_wings() -> crate::Result<()> {
         3.,
         4.,
     ));
-    let d = listed_expiry(surface.view(), 0)
-        .unwrap()
-        .distribution()
-        .normalized();
+    let d = dist(&surface);
     // Retain half of each wing, for total mass 7/8.
     let view = d.condition(0.5 * 0.5_f64.sqrt()..1.5 + 2_f64.ln() / 4.)?;
     for (area, x) in [
@@ -630,10 +611,7 @@ fn backward_quantile_returns_the_start_of_a_plateau() -> crate::Result<()> {
     curve.pieces[1] = [0.1875, -0.125, 0., 0.];
     curve.right = 0.25 / 4.;
     let surface = single(curve);
-    let d = listed_expiry(surface.view(), 0)
-        .unwrap()
-        .distribution()
-        .normalized();
+    let d = dist(&surface);
     let view = d.condition(..)?;
     assert_eq!(view.cdf(1.5), 0.75);
     assert_eq!(view.quantile(0.75), Some(1.));
@@ -702,10 +680,7 @@ fn audit_retains_raw_density_when_queries_resolve_roundoff() -> crate::Result<()
     let mut curve = triangle();
     curve.pieces[0][2] = -residual / 8.0;
     let surface = single(curve);
-    let dist = listed_expiry(surface.view(), 0)
-        .unwrap()
-        .distribution()
-        .normalized();
+    let dist = dist(&surface);
     assert_eq!(dist.density(0.5), 0.0);
     // Just inside the join, integrating the raw negative endpoint
     // would give negative probability even though the audit passes.
@@ -770,14 +745,11 @@ fn analytic_tails_contribute_to_both_raw_moments_before_normalization() -> crate
             rate,
         ));
         let report = audit_surface(&surface, None, 1e-6, 0.0)?;
-        let dist = report.distribution;
-        assert!(!report.shape.passed && !dist.passed && !report.passed);
-        assert_eq!(dist.max_mass_error, (mass - 1.0_f64).abs());
-        assert_eq!(dist.max_mean_error, (mean - 1.0_f64).abs());
-        let cdf = listed_expiry(surface.view(), 0)
-            .unwrap()
-            .distribution()
-            .normalized();
+        let audit = report.distribution;
+        assert!(!report.shape.passed && !audit.passed && !report.passed);
+        assert_eq!(audit.max_mass_error, (mass - 1.0_f64).abs());
+        assert_eq!(audit.max_mean_error, (mean - 1.0_f64).abs());
+        let cdf = dist(&surface);
         assert_eq!(cdf.cdf(0.5), (power / 16.0) / mass);
         assert_eq!(cdf.prob_above(1.5), (rate / 32.0) / mass);
     }

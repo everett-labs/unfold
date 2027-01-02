@@ -1431,6 +1431,7 @@ mod tests {
     use crate::ExerciseStyle::European;
     use crate::ExpiryQuotes;
     use crate::OptionChain;
+    use crate::OptionKind;
     use crate::PremiumStyle::FuturesStyle;
     use crate::PremiumStyle::Upfront;
     use crate::Quote;
@@ -1439,6 +1440,12 @@ mod tests {
     use crate::parity::estimate::plateaus;
     use crate::parity::pairs::allows_exercise;
     use crate::parity::pairs::near_forward;
+    use crate::support::testing::CrrMarket;
+    use crate::support::testing::american_spot;
+    use crate::support::testing::audited;
+    use crate::support::testing::paired_expiry;
+    use crate::support::testing::quoted;
+    use crate::support::testing::spread;
 
     #[test]
     fn a_missing_opposite_with_a_live_vertical_bound_rules_out_exercise() -> crate::Result<()> {
@@ -1516,143 +1523,61 @@ mod tests {
 
     #[test]
     fn missing_opposite_quotes_do_not_fabricate_exercise_dividends() -> crate::Result<()> {
-        let spot = 100.0;
-        let rate = 0.04;
-        let vol = 0.30;
-        let times = [0.10, 0.25, 0.50, 0.75];
-        let expiries: Vec<_> = times
-            .into_iter()
+        let spot = 100.;
+        let market = CrrMarket {
+            spot,
+            rate: 0.04,
+            sigma: 0.30,
+            yield_rate: 0.,
+            cash: &[],
+        };
+        let expiries = [0.10, 0.25, 0.50, 0.75]
             .map(|t| {
-                let steps = 160usize;
-                let dt = t / steps as f64;
-                let up = (vol * dt.sqrt()).exp();
-                let disc = (-rate * dt).exp();
-                let p = ((rate * dt).exp() - up.recip()) / (up - up.recip());
-                let crr = |sign: f64, k: f64| {
-                    let mut vals = vec![0.0; steps + 2];
-                    for i in (0..=steps).rev() {
-                        let mut s = spot * up.powi(-(i as i32));
-                        for j in 0..=i {
-                            let hold = disc * ((1.0 - p) * vals[j] + p * vals[j + 1]);
-                            vals[j] = hold.max(sign * (s - k));
-                            s *= up * up;
-                        }
-                    }
-                    vals[0]
-                };
-                let mut quotes = Vec::new();
-                for k in (76..=124).step_by(4).map(f64::from) {
-                    let c = crr(1.0, k);
-                    let put = crr(-1.0, k);
-                    // Drop opposite OTM legs on interior ITM strikes while outer OTM
-                    // strikes (76, 80 and 120, 124) retain live positive bids.
-                    if ![112.0, 116.0].contains(&k) {
-                        quotes.push(Quote::call(k, (c - 0.02).max(0.01), c + 0.02));
-                    }
-                    if ![84.0, 88.0].contains(&k) {
-                        quotes.push(Quote::put(k, (put - 0.02).max(0.01), put + 0.02));
-                    }
-                }
-                ExpiryQuotes::new(t, quotes)
+                let mut e = paired_expiry(t, (76..=124).step_by(4).map(f64::from), |kind, k| {
+                    let v = market.ex_cash_price(kind, k, t, 160);
+                    quoted(kind, k, (v - 0.02).max(0.01), v + 0.02)
+                });
+                // Only interior strikes lose their opposite OTM leg.
+                e.quotes.retain(|q| match q.kind {
+                    OptionKind::Call => ![112., 116.].contains(&q.strike),
+                    OptionKind::Put => ![84., 88.].contains(&q.strike),
+                });
+                e
             })
-            .collect();
-        let mut chain = OptionChain::new(
-            ContractSpec::linear_spot(crate::ExerciseStyle::American),
-            0.01,
-            expiries,
-        );
-        chain.spot_ref = Some(spot);
+            .into();
+        let chain = american_spot(spot, expiries);
         let prepared = chain.prepare()?;
         let cfg = CarryConfig::default();
         assert!(
             plateaus(&prepared, &cfg, false)?.is_empty(),
             "dropped opposite quotes with live outer OTM bids must not fabricate an exercise window"
         );
-        let fit = crate::unfold(&chain)?;
-        assert!(fit.audit.as_ref().unwrap().passed, "{:?}", fit.audit);
-        assert!(
-            fit.surface.carry().dividends().unwrap().is_empty(),
-            "fabricated dividends: {:?}",
-            fit.surface.carry().dividends()
-        );
+        let surface = audited(&chain)?;
+        let events = surface.carry().dividends().unwrap();
+        assert!(events.is_empty(), "{events:?}");
         Ok(())
     }
 
     #[test]
     fn genuine_dividend_with_positive_rate_is_not_suppressed_by_exercise_guard() -> crate::Result<()>
     {
-        let spot = 100.0;
-        let rate = 0.05;
-        let vol = 0.18;
-        let div_time = 0.10;
-        let div_cash = 2.00;
-        let times = [0.05, 0.50, 0.75];
-        let expiries: Vec<_> = times
-            .into_iter()
+        let spot = 100.;
+        let div_cash = 2.;
+        let market = CrrMarket {
+            spot,
+            rate: 0.05,
+            sigma: 0.18,
+            yield_rate: 0.,
+            cash: &[(0.1, div_cash)],
+        };
+        let expiries = [0.05, 0.50, 0.75]
             .map(|t| {
-                let steps = 200usize;
-                let dt = t / steps as f64;
-                let up = (vol * dt.sqrt()).exp();
-                let disc = (-rate * dt).exp();
-                let p = ((rate * dt).exp() - up.recip()) / (up - up.recip());
-                let pv_at = |tau: f64| {
-                    if div_time > tau && div_time < t {
-                        div_cash * (-rate * (div_time - tau)).exp()
-                    } else {
-                        0.0
-                    }
-                };
-                let tree_s0 = spot - pv_at(0.0);
-                let crr = |sign: f64, k: f64| {
-                    let mut vals = vec![0.0; steps + 2];
-                    for i in (0..=steps).rev() {
-                        let pv = pv_at(i as f64 * dt);
-                        let mut node = tree_s0 * up.powi(-(i as i32));
-                        for j in 0..=i {
-                            let s = node + pv;
-                            let hold = if i == steps {
-                                0.0
-                            } else {
-                                disc * ((1.0 - p) * vals[j] + p * vals[j + 1])
-                            };
-                            vals[j] = hold.max(sign * (s - k));
-                            node *= up * up;
-                        }
-                    }
-                    vals[0]
-                };
-                let mut quotes = Vec::new();
-                for k in (50..=170).step_by(5).map(f64::from) {
-                    let c = crr(1.0, k);
-                    let put = crr(-1.0, k);
-                    if c > 0.02 {
-                        quotes.push(Quote::call(k, c - 0.01, c + 0.01));
-                    } else {
-                        quotes.push(Quote::ask_only(
-                            crate::OptionKind::Call,
-                            k,
-                            (c + 0.01).max(0.01),
-                        ));
-                    }
-                    if put > 0.02 {
-                        quotes.push(Quote::put(k, put - 0.01, put + 0.01));
-                    } else {
-                        quotes.push(Quote::ask_only(
-                            crate::OptionKind::Put,
-                            k,
-                            (put + 0.01).max(0.01),
-                        ));
-                    }
-                }
-                ExpiryQuotes::new(t, quotes)
+                paired_expiry(t, (50..=170).step_by(5).map(f64::from), |kind, k| {
+                    spread(kind, k, market.ex_cash_price(kind, k, t, 200), 0.01, 0.01)
+                })
             })
-            .collect();
-        let mut chain = OptionChain::new(
-            ContractSpec::linear_spot(crate::ExerciseStyle::American),
-            0.01,
-            expiries,
-        );
-        chain.spot_ref = Some(spot);
+            .into();
+        let chain = american_spot(spot, expiries);
         let prepared = chain.prepare()?;
         let cfg = CarryConfig::default();
         let plateaus = plateaus(&prepared, &cfg, false)?;
@@ -1660,9 +1585,8 @@ mod tests {
             !plateaus.is_empty(),
             "genuine $2.00 dividend window with r=5% was wrongly suppressed"
         );
-        let fit = crate::unfold(&chain)?;
-        assert!(fit.audit.as_ref().unwrap().passed, "{:?}", fit.audit);
-        let divs = fit.surface.carry().dividends().unwrap();
+        let surface = audited(&chain)?;
+        let divs = surface.carry().dividends().unwrap();
         assert_eq!(divs.len(), 1, "expected 1 recovered dividend: {divs:?}");
         assert!(
             abs_diff_eq!(divs[0].estimated_cash, div_cash, epsilon = 0.25),

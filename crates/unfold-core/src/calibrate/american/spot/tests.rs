@@ -14,16 +14,21 @@
 
 use super::*;
 use crate::calibrate::SplineConfig;
-use crate::calibrate::american::tests::spot::cash_error;
-use crate::calibrate::american::tests::spot::chain_at_rate;
-use crate::calibrate::american::tests::spot::check_prices;
 use crate::engine::FitConfig;
 use crate::engine::Pipeline;
 use crate::parity::ParitySolver;
+use crate::parity::ScreenedCarry;
 use crate::pricing::black::black_price;
 use crate::pricing::pricer::TerminalPrices;
 use crate::query::expiry::listed_expiry;
 use crate::support::error::SolverStatus;
+use crate::support::testing::american_spot_chain_at_rate as chain_at_rate;
+use crate::support::testing::audited;
+use crate::support::testing::cash_error;
+use crate::support::testing::check_prices;
+use crate::support::testing::paired_expiry;
+use crate::support::testing::quoted;
+use crate::support::testing::widen;
 
 #[test]
 fn step_comparison_distinguishes_reversals_and_aligned_progress_above_noise() {
@@ -90,6 +95,63 @@ fn financing_retry_reserves_later_cash_and_only_recovers_publishable_amounts() {
     }
 }
 
+struct Setup<'a> {
+    screened: ScreenedCarry<'a>,
+    bounds: Vec<(f64, f64)>,
+    selection: Vec<ResolvedQuoteSelection>,
+}
+
+impl<'a> Setup<'a> {
+    fn new(listed: &'a PreparedChain<'a>, cfg: &AmericanFitConfig) -> Result<Self> {
+        let screened =
+            ParitySolver::new(&cfg.carry_config()).screen_american(listed, cfg.quote_selection)?;
+        let bounds = screened
+            .carry
+            .times
+            .iter()
+            .map(|&t| cfg.discount_bounds(listed.spec, t, false))
+            .collect();
+        let selection = vec![ResolvedQuoteSelection::All; listed.expiries.len()];
+        Ok(Self {
+            screened,
+            bounds,
+            selection,
+        })
+    }
+
+    fn seed(&self, cfg: &AmericanFitConfig) -> Result<Seed> {
+        let config = FitConfig::default();
+        let seed = Pipeline::new(&config).american_seed(&self.screened);
+        spot_seed(
+            &self.screened.working,
+            seed,
+            cfg,
+            &self.bounds,
+            CashPolicy::Joint,
+        )
+    }
+
+    fn driver<'b>(&'b self, cfg: &'b AmericanFitConfig, seed: &'b Seed) -> Result<Driver<'b>> {
+        Driver::new(
+            &self.screened.working,
+            cfg,
+            &self.selection,
+            seed,
+            &self.bounds,
+            None,
+        )
+    }
+}
+
+fn accepted_pilot(driver: &Driver<'_>) -> Accepted {
+    Accepted {
+        surface: driver.pilot.clone(),
+        cache: TerminalPrices::default(),
+        status: SolverStatus::Solved,
+        basis: 0.,
+    }
+}
+
 #[test]
 fn failed_calendar_refinements_leave_no_cuts_for_damped_retries() -> Result<()> {
     // Invert the term structure so a single refinement cannot clear
@@ -100,27 +162,15 @@ fn failed_calendar_refinements_leave_no_cuts_for_damped_retries() -> Result<()> 
     for (expiry, t) in input.expiries.iter_mut().zip(times) {
         expiry.maturity = t;
     }
-    let config = FitConfig::default();
-    let pipeline = Pipeline::new(&config);
-    let mut cfg = pipeline.american_config();
+    let mut cfg = AmericanFitConfig::default();
     cfg.spline.max_cal_refinements = 1;
     cfg.american.max_iterations = 2;
     let listed = input.prepare()?;
-    let screened =
-        ParitySolver::new(&cfg.carry_config()).screen_american(&listed, cfg.quote_selection)?;
-    let chain = &screened.working;
-    let bounds = times.map(|t| cfg.discount_bounds(chain.spec, t, false));
-    let seed = spot_seed(
-        chain,
-        pipeline.american_seed(&screened),
-        &cfg,
-        &bounds,
-        CashPolicy::Joint,
-    )?;
-    let selection = [ResolvedQuoteSelection::All; 2];
+    let setup = Setup::new(&listed, &cfg)?;
+    let seed = setup.seed(&cfg)?;
     let mode = seed.select();
     let certify = |config: &AmericanFitConfig, proposed: &mut Vec<CalendarCut>| -> Result<()> {
-        let driver = Driver::new(chain, config, &selection, &seed, &bounds, None)?;
+        let driver = setup.driver(config, &seed)?;
         let trust = Trust::new(false);
         let mut step = driver.step(
             mode,
@@ -148,7 +198,7 @@ fn failed_calendar_refinements_leave_no_cuts_for_damped_retries() -> Result<()> 
     assert!(first.is_err_and(|e| e.kind() == SolverFailure));
     assert!(proposed.is_empty(), "cuts leaked before certification");
 
-    let driver = Driver::new(chain, &cfg, &selection, &seed, &bounds, None)?;
+    let driver = setup.driver(&cfg, &seed)?;
     let mut cuts = vec![];
     let mut spent = 0;
     let result = driver.stage(mode, Start::Pilot, false, &mut cuts, &mut spent);
@@ -162,25 +212,14 @@ fn failed_calendar_refinements_leave_no_cuts_for_damped_retries() -> Result<()> 
 fn nested_loss_discounts_wide_spread_and_low_reliability_misses() -> Result<()> {
     let times = [0.25, 0.5, 0.75];
     let input = chain_at_rate(&times, 0., &[], 0.05);
-    let config = FitConfig::default();
-    let pipeline = Pipeline::new(&config);
-    let cfg = pipeline.american_config();
-    let bounds = times.map(|t| cfg.discount_bounds(input.spec, t, false));
-    let selection = [ResolvedQuoteSelection::All; 3];
+    let cfg = AmericanFitConfig::default();
     let score =
         |input: &crate::OptionChain, surface: Option<&Candidate>, reliability: f64| -> Result<_> {
             let listed = input.prepare()?;
-            let screened = ParitySolver::new(&cfg.carry_config())
-                .screen_american(&listed, cfg.quote_selection)?;
-            let chain = &screened.working;
-            let seed = spot_seed(
-                chain,
-                pipeline.american_seed(&screened),
-                &cfg,
-                &bounds,
-                CashPolicy::Joint,
-            )?;
-            let mut driver = Driver::new(chain, &cfg, &selection, &seed, &bounds, None)?;
+            let setup = Setup::new(&listed, &cfg)?;
+            let chain = &setup.screened.working;
+            let seed = setup.seed(&cfg)?;
+            let mut driver = setup.driver(&cfg, &seed)?;
             let i = chain.expiries[0]
                 .rows
                 .clone()
@@ -229,31 +268,12 @@ fn short_term_prepaid_dividend_above_spot_uncertainty_survives_nested_pruning() 
     let cash = 0.45;
     let pv = cash * (-0.05 * 0.375_f64).exp();
     let mut input = chain_at_rate(&times, 0., &[(0.375, cash)], 0.05);
-    for expiry in &mut input.expiries {
-        for q in &mut expiry.quotes {
-            if let (Some(b), Some(a)) = (q.bid, q.ask) {
-                let mid = b.midpoint(a);
-                q.bid = Some((mid - 0.12).max(input.tick));
-                q.ask = Some(mid + 0.12);
-            }
-        }
-    }
+    widen(&mut input.expiries, 0.12, input.tick);
     let listed = input.prepare()?;
-    let config = FitConfig::default();
-    let pipeline = Pipeline::new(&config);
-    let cfg = pipeline.american_config();
-    let screened =
-        ParitySolver::new(&cfg.carry_config()).screen_american(&listed, cfg.quote_selection)?;
-    let chain = &screened.working;
-    let raw = &screened.carry;
-    let bounds = times.map(|t| cfg.discount_bounds(chain.spec, t, false));
-    let mut seed = spot_seed(
-        chain,
-        pipeline.american_seed(&screened),
-        &cfg,
-        &bounds,
-        CashPolicy::Joint,
-    )?;
+    let cfg = AmericanFitConfig::default();
+    let setup = Setup::new(&listed, &cfg)?;
+    let (chain, raw) = (&setup.screened.working, &setup.screened.carry);
+    let mut seed = setup.seed(&cfg)?;
     assert!(
         2. * seed.selection_noise[2] > pv && pv > 0.001 * seed.base.s0,
         "expected pv={pv} inside (uncertainty, 2 * selection_noise]: {:?}",
@@ -266,14 +286,8 @@ fn short_term_prepaid_dividend_above_spot_uncertainty_survives_nested_pruning() 
         .map(|(j, &dj)| (100. - if j >= 2 { pv } else { 0. }) / dj)
         .collect();
     seed.base = trial_carry(raw, chain, 100., f, d, vec![0., 0., pv, 0.])?;
-    let selection = [ResolvedQuoteSelection::All; 4];
-    let driver = Driver::new(chain, &cfg, &selection, &seed, &bounds, None)?;
-    let selected = Accepted {
-        surface: driver.pilot.clone(),
-        cache: TerminalPrices::default(),
-        status: SolverStatus::Solved,
-        basis: 0.,
-    };
+    let driver = setup.driver(&cfg, &seed)?;
+    let selected = accepted_pilot(&driver);
     let mut cuts = vec![];
     let mut spent = 0;
     let fit = driver.polish(selected, &seed, false, &mut cuts, &mut spent)?;
@@ -294,22 +308,14 @@ fn nested_pruning_checks_tiny_undeclared_payment_even_without_selection_noise() 
     input.spot_ref = Some(100. + tiny);
     let listed = input.prepare()?;
     let cfg = AmericanFitConfig::default();
-    let screened =
-        ParitySolver::new(&cfg.carry_config()).screen_american(&listed, cfg.quote_selection)?;
-    let (chain, raw) = (&screened.working, &screened.carry);
-    let bounds = times.map(|t| cfg.discount_bounds(chain.spec, t, false));
+    let setup = Setup::new(&listed, &cfg)?;
+    let (chain, raw) = (&setup.screened.working, &setup.screened.carry);
     let d: Vec<f64> = times.iter().map(|&t| (-0.05 * t).exp()).collect();
     let f: Vec<f64> = d.iter().map(|&dj| 100. / dj).collect();
     let base = trial_carry(raw, chain, 100. + tiny, f, d, vec![tiny, 0., 0.])?;
     let seed = Seed::anchored_with_payment(base, 0);
-    let selection = [ResolvedQuoteSelection::All; 3];
-    let driver = Driver::new(chain, &cfg, &selection, &seed, &bounds, None)?;
-    let selected = Accepted {
-        surface: driver.pilot.clone(),
-        cache: TerminalPrices::default(),
-        status: SolverStatus::Solved,
-        basis: 0.,
-    };
+    let driver = setup.driver(&cfg, &seed)?;
+    let selected = accepted_pilot(&driver);
     // Control: debias alone retains the tiny payment strictly above the
     // publication floor, so only nested pruning removes it.
     let support = [Some(tiny), None, None];
@@ -343,23 +349,11 @@ fn nested_pruning_checks_tiny_undeclared_payment_even_without_selection_noise() 
 fn cash_polish_recovers_the_jump_without_shrinkage() -> Result<()> {
     let times = [0.1, 0.3, 0.5, 0.8];
     let input = chain_at_rate(&times, 0., &[(0.2, 4.)], 0.05);
-    let config = FitConfig::default();
-    let pipeline = Pipeline::new(&config);
-    let cfg = pipeline.american_config();
     let listed = input.prepare()?;
-    let screened =
-        ParitySolver::new(&cfg.carry_config()).screen_american(&listed, cfg.quote_selection)?;
-    let chain = &screened.working;
-    let bounds = times.map(|t| cfg.discount_bounds(chain.spec, t, false));
-    let seed = spot_seed(
-        chain,
-        pipeline.american_seed(&screened),
-        &cfg,
-        &bounds,
-        CashPolicy::Joint,
-    )?;
-    let selection = [ResolvedQuoteSelection::All; 4];
-    let driver = Driver::new(chain, &cfg, &selection, &seed, &bounds, None)?;
+    let cfg = AmericanFitConfig::default();
+    let setup = Setup::new(&listed, &cfg)?;
+    let seed = setup.seed(&cfg)?;
+    let driver = setup.driver(&cfg, &seed)?;
     let mut cuts = vec![];
     let mut spent = 0;
     let mode = seed.select();
@@ -406,11 +400,8 @@ fn debias_recertifies_after_removing_a_spurious_payment() -> Result<()> {
     let input = chain_at_rate(&times, 0., &[], 0.);
     let listed = input.prepare()?;
     let mut cfg = AmericanFitConfig::default();
-    let screened =
-        ParitySolver::new(&cfg.carry_config()).screen_american(&listed, cfg.quote_selection)?;
-    let (chain, raw) = (&screened.working, &screened.carry);
-    let bounds = times.map(|t| cfg.discount_bounds(chain.spec, t, false));
-    let selection = [ResolvedQuoteSelection::All; 3];
+    let setup = Setup::new(&listed, &cfg)?;
+    let (chain, raw) = (&setup.screened.working, &setup.screened.carry);
     // Start debiasing with stale support on a flat book. Weak selection
     // can already discard the payment, so supply it explicitly.
     let base = trial_carry(
@@ -423,15 +414,10 @@ fn debias_recertifies_after_removing_a_spurious_payment() -> Result<()> {
     )?;
     let seed = Seed::anchored_with_payment(base, 1);
     let run = |cfg: &AmericanFitConfig, recertify: bool| -> Result<_> {
-        let driver = Driver::new(chain, cfg, &selection, &seed, &bounds, None)?;
+        let driver = setup.driver(cfg, &seed)?;
         let mut cuts = vec![];
         let mut spent = 0;
-        let selected = Accepted {
-            surface: driver.pilot.clone(),
-            cache: TerminalPrices::default(),
-            status: SolverStatus::Solved,
-            basis: 0.,
-        };
+        let selected = accepted_pilot(&driver);
         let events = selected.surface.carry().dividends().unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].latest, times[1]);
@@ -477,32 +463,12 @@ fn wide_spread_chain_converges_promptly_under_scaled_restart() -> Result<()> {
     let times = [0.1, 0.25, 0.45, 0.7, 1.0, 1.35];
     let mut input = chain_at_rate(&times, 0.01, &[], 0.04);
     input.spot_ref = None;
-    for expiry in &mut input.expiries {
-        for q in &mut expiry.quotes {
-            if let (Some(b), Some(a)) = (q.bid, q.ask) {
-                let mid = b.midpoint(a);
-                q.bid = Some((mid - 1.).max(0.01));
-                q.ask = Some(mid + 1.);
-            }
-        }
-    }
+    widen(&mut input.expiries, 1., input.tick);
     let listed = input.prepare()?;
-    let config = FitConfig::default();
-    let pipeline = Pipeline::new(&config);
-    let cfg = pipeline.american_config();
-    let screened =
-        ParitySolver::new(&cfg.carry_config()).screen_american(&listed, cfg.quote_selection)?;
-    let chain = &screened.working;
-    let bounds = times.map(|t| cfg.discount_bounds(chain.spec, t, false));
-    let seed = spot_seed(
-        chain,
-        pipeline.american_seed(&screened),
-        &cfg,
-        &bounds,
-        CashPolicy::Joint,
-    )?;
-    let selection = [ResolvedQuoteSelection::All; 6];
-    let driver = Driver::new(chain, &cfg, &selection, &seed, &bounds, None)?;
+    let cfg = AmericanFitConfig::default();
+    let setup = Setup::new(&listed, &cfg)?;
+    let seed = setup.seed(&cfg)?;
+    let driver = setup.driver(&cfg, &seed)?;
     let mut cuts = vec![];
     let mut spent = 0;
     let mode = seed.select();
@@ -526,24 +492,14 @@ fn warm_probe_path_never_crashes_with_invalid_input_on_steep_wings() -> Result<(
         .map(|&t| {
             let d = (-0.04_f64 * t).exp();
             let f = 100. / d;
-            let mut quotes = Vec::new();
-            for i in 0..95 {
-                let k = 60. + f64::from(i);
-                for kind in [OptionKind::Call, OptionKind::Put] {
-                    let v = black_price(kind, f, k, t, 0.12, d);
-                    let quote = if kind == OptionKind::Call {
-                        crate::Quote::call
-                    } else {
-                        crate::Quote::put
-                    };
-                    quotes.push(if v > 0.01 {
-                        quote(k, v - 0.005, v + 0.005)
-                    } else {
-                        crate::Quote::ask_only(kind, k, v + 0.01)
-                    });
+            paired_expiry(t, (60..155).map(f64::from), |kind, k| {
+                let v = black_price(kind, f, k, t, 0.12, d);
+                if v > 0.01 {
+                    quoted(kind, k, v - 0.005, v + 0.005)
+                } else {
+                    crate::Quote::ask_only(kind, k, v + 0.01)
                 }
-            }
-            crate::ExpiryQuotes::new(t, quotes)
+            })
         })
         .collect::<Vec<_>>();
     let input = crate::OptionChain::new(
@@ -552,7 +508,6 @@ fn warm_probe_path_never_crashes_with_invalid_input_on_steep_wings() -> Result<(
         expiries,
     );
     assert!(input.expiries.iter().map(|e| e.quotes.len()).sum::<usize>() > 1200);
-    let fit = crate::unfold(&input)?;
-    assert!(fit.audit.as_ref().unwrap().passed);
+    audited(&input)?;
     Ok(())
 }

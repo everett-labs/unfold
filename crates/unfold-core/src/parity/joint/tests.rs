@@ -20,9 +20,9 @@ use crate::ExerciseStyle::European;
 use crate::ExpiryQuotes;
 use crate::OptionChain;
 use crate::PremiumStyle::Upfront;
-use crate::Quote;
 use crate::parity::ParitySolver;
 use crate::parity::pairs;
+use crate::support::testing::pair;
 
 #[test]
 fn american_discount_is_continuous_when_a_pair_loses_support() -> crate::Result<()> {
@@ -32,8 +32,7 @@ fn american_discount_is_continuous_when_a_pair_loses_support() -> crate::Result<
             for k in [90., 95., 100., 105., 110.] {
                 let bump = if t == 0.5 && k == 100. { shift } else { 0. };
                 let call = 120. - (1. - 0.06 * t) * k + bump;
-                quotes.push(Quote::call(k, call - 0.05, call + 0.05));
-                quotes.push(Quote::put(k, 19.95, 20.05));
+                quotes.extend(pair(k, call, 20., 0.05));
             }
             ExpiryQuotes::new(t, quotes)
         });
@@ -62,8 +61,6 @@ fn american_discount_is_continuous_when_a_pair_loses_support() -> crate::Result<
 
 #[test]
 fn spread_shortcut_matches_huber_through_dividend_reweighting() -> crate::Result<()> {
-    use crate::OptionKind::Call;
-    use crate::OptionKind::Put;
     let times = [0.25, 0.50, 0.75];
     let cfg = CarryConfig::default();
     for (style, shift) in [
@@ -83,24 +80,17 @@ fn spread_shortcut_matches_huber_through_dividend_reweighting() -> crate::Result
             for k in [95.0, 100.0, 105.0] {
                 let center = t == 0.50 && k == 100.;
                 let call = prepaid - k + 10.0 + if center { shift } else { 0. };
+                let [mut c, mut p] = pair(k, call, 10., 0.01);
                 if style == American && center {
-                    quotes.extend(if shift < 0. {
-                        [
-                            Quote::ask_only(Call, k, call + 0.01),
-                            Quote::bid_only(Put, k, 9.99),
-                        ]
+                    if shift < 0. {
+                        c.bid = None;
+                        p.ask = None;
                     } else {
-                        [
-                            Quote::bid_only(Call, k, call - 0.01),
-                            Quote::ask_only(Put, k, 10.01),
-                        ]
-                    });
-                } else {
-                    quotes.extend([
-                        Quote::call(k, call - 0.01, call + 0.01),
-                        Quote::put(k, 9.99, 10.01),
-                    ]);
+                        c.ask = None;
+                        p.bid = None;
+                    }
                 }
+                quotes.extend([c, p]);
             }
             ExpiryQuotes::new(t, quotes)
         });
@@ -154,7 +144,7 @@ fn spread_shortcut_matches_huber_through_dividend_reweighting() -> crate::Result
 #[test]
 fn shared_upfront_forward_is_stationary() -> crate::Result<()> {
     let expiry = |t, call| {
-        let quotes = vec![Quote::call(100.0, call, call), Quote::put(100.0, 1.0, 1.0)];
+        let quotes = pair(100., call, 1., 0.).into();
         let mut e = ExpiryQuotes::new(t, quotes);
         e.delivery = Some("A".into());
         e
@@ -192,22 +182,14 @@ fn tight_single_strike_expiry_keeps_full_rate_prior_without_cancellation() -> cr
     let spec = ContractSpec::linear_futures(European, Upfront);
     let rate = 0.055;
     let times = [0.25, 0.5, 0.75, 1.0];
+    // One ATM pair carries no slope information, even at a tight tick.
     let expiries = times
-        .into_iter()
         .map(|t| {
-            // Single tight strike (1e-5 half-spread) at K = 100 on F = 100 carries zero slope
-            // information for D(T); centered WLS must give info_d == 0 and no bogus basis vote.
-            let mut e = ExpiryQuotes::new(
-                t,
-                vec![
-                    Quote::call(100.0, 5.0 - 1e-5, 5.0 + 1e-5),
-                    Quote::put(100.0, 5.0 - 1e-5, 5.0 + 1e-5),
-                ],
-            );
+            let mut e = ExpiryQuotes::new(t, pair(100., 5., 5., 1e-5).into());
             e.delivery = Some("A".into());
             e
         })
-        .collect();
+        .into();
     let mut input = OptionChain::new(spec, 1e-5, expiries);
     input.rate_curve = vec![crate::RatePoint::new(0.5, rate)];
     let chain = input.prepare()?;
@@ -250,11 +232,7 @@ fn zero_dte_slice_does_not_inflate_rate_info_or_veto_shared_basis() -> crate::Re
                 let parity = spot - d * k;
                 let tv = if (k - spot).abs() < 1e-6 { 2.0 } else { 0.5 };
                 let call = tv + parity.max(0.0);
-                let put = call - parity;
-                [
-                    Quote::call(k, call - half_spread, call + half_spread),
-                    Quote::put(k, put - half_spread, put + half_spread),
-                ]
+                pair(k, call, call - parity, half_spread)
             })
             .collect();
         ExpiryQuotes::new(t, quotes)

@@ -30,19 +30,76 @@ use crate::PremiumStyle::Upfront;
 use crate::Quote;
 use crate::parity::CarryConfig;
 use crate::parity::ParitySolver;
+use crate::support::testing::pair;
 use crate::unfold;
 
-fn prepare_european_obs(chain: &OptionChain) -> Result<(Carry, Vec<ExpiryObservations>)> {
+fn observe(chain: &OptionChain, selection: QuoteSelection) -> Result<(Carry, ExpiryObservations)> {
     let prepared = chain.prepare()?;
     let carry = ParitySolver::new(&CarryConfig::default()).estimate(&prepared)?;
-    let obs = observations(
+    let rules = [selection.resolve(chain.spec)?];
+    let mut obs = observations(
         &prepared,
         &carry,
-        QuoteSelection::All,
-        &[ResolvedQuoteSelection::All],
+        selection,
+        &rules,
         &SplineConfig::default(),
     )?;
-    Ok((carry, obs))
+    Ok((carry, obs.remove(0)))
+}
+
+fn all_quotes(chain: &OptionChain) -> Result<(Carry, ExpiryObservations)> {
+    observe(chain, QuoteSelection::All)
+}
+
+fn futures(spec: ContractSpec, t: f64, quotes: Vec<Quote>) -> OptionChain {
+    let mut expiry = ExpiryQuotes::new(t, quotes);
+    expiry.public_forward = Some(100.);
+    OptionChain::new(spec, 0.01, vec![expiry])
+}
+
+fn otm(quotes: Vec<Quote>) -> Result<(Carry, ExpiryObservations)> {
+    let input = futures(
+        ContractSpec::linear_futures(American, Upfront),
+        0.25,
+        quotes,
+    );
+    observe(&input, QuoteSelection::OtmOnly)
+}
+
+fn base_noise(carry: &Carry, obs: &ExpiryObservations, row: &Observation, half: f64) -> f64 {
+    let vega =
+        carry.premium_scale(0) * normalized_vega_sigma(row.x, obs.width.powi(2), carry.times[0]);
+    row.tick
+        .hypot(half)
+        .hypot(SplineConfig::default().noise_floor_vp / 100. * vega)
+}
+
+fn pair_at(obs: &ExpiryObservations, f: f64, k: f64) -> [&Observation; 2] {
+    let rows: Vec<_> = obs
+        .rows
+        .iter()
+        .filter(|o| (o.x * f - k).abs() < 1e-6)
+        .collect();
+    assert_eq!(rows.len(), 2, "K={k}");
+    [rows[0], rows[1]]
+}
+
+fn smile_quotes(
+    w: f64,
+    z_grid: &[f64],
+    half: f64,
+    shifts: impl Fn(usize) -> (f64, f64),
+) -> Vec<Quote> {
+    let spot = 100.;
+    let mut quotes = Vec::with_capacity(2 * z_grid.len());
+    for (idx, &z) in z_grid.iter().enumerate() {
+        let k = spot * (z * w).exp();
+        let c = spot * normalized_call_from_w(k / spot, w * w);
+        let p = c - (spot - k);
+        let (dc, dp) = shifts(idx);
+        quotes.extend(pair(k, c + dc, p + dp, half));
+    }
+    quotes
 }
 
 fn build_european_chain(
@@ -52,24 +109,13 @@ fn build_european_chain(
     half_spread: f64,
     shifts: impl Fn(usize) -> (f64, f64),
 ) -> OptionChain {
-    let spot = 100.0;
-    let tick = 0.01;
-    let mut quotes = Vec::with_capacity(2 * z_grid.len());
-    for (idx, &z) in z_grid.iter().enumerate() {
-        let k = spot * (z * w).exp();
-        let c = spot * normalized_call_from_w(k / spot, w * w);
-        let p = c - (spot - k);
-        let (dc, dp) = shifts(idx);
-        let (c_mid, p_mid) = (c + dc, p + dp);
-        quotes.push(Quote::call(k, c_mid - half_spread, c_mid + half_spread));
-        quotes.push(Quote::put(k, p_mid - half_spread, p_mid + half_spread));
-    }
+    let quotes = smile_quotes(w, z_grid, half_spread, shifts);
     let mut chain = OptionChain::new(
         ContractSpec::linear_spot(European),
-        tick,
+        0.01,
         vec![ExpiryQuotes::new(maturity, quotes)],
     );
-    chain.spot_ref = Some(spot);
+    chain.spot_ref = Some(100.);
     chain
 }
 
@@ -187,24 +233,9 @@ fn smile_core_stops_at_wide_gaps_and_deserts_without_chopping_half_strikes() -> 
     // Positive boundary on left wing: wide unquoted gap before an isolated put at 50.
     quotes.push(Quote::put(50.0, 0.05, 0.10));
 
-    let mut expiry = ExpiryQuotes::new(0.25, quotes);
-    expiry.public_forward = Some(100.0);
-    let input = OptionChain::new(
-        ContractSpec::linear_futures(American, Upfront),
-        0.01,
-        vec![expiry],
-    );
-    let chain = input.prepare()?;
-    let carry = ParitySolver::new(&CarryConfig::default()).estimate(&chain)?;
-    let obs = observations(
-        &chain,
-        &carry,
-        QuoteSelection::OtmOnly,
-        &[ResolvedQuoteSelection::OtmOnly],
-        &SplineConfig::default(),
-    )?;
-    let strikes = obs[0].smile_strikes();
-    let (lo, hi) = obs[0].smile_core(&strikes);
+    let (carry, obs) = otm(quotes)?;
+    let strikes = obs.smile_strikes();
+    let (lo, hi) = obs.smile_core(&strikes);
     let f = carry.f[0];
     assert!(
         lo <= (90.0_f64 / f).ln() + 1e-6 && lo > (50.0_f64 / f).ln() + 0.1,
@@ -233,25 +264,9 @@ fn tail_informative_filters_placeholder_asks_while_keeping_normal_wings() -> Res
         // Informative right-wing call: retained.
         Quote::call(120.0, 0.20, 1.80),
     ];
-    let mut expiry = ExpiryQuotes::new(0.25, quotes);
-    expiry.public_forward = Some(100.0);
-    let input = OptionChain::new(
-        ContractSpec::linear_futures(American, Upfront),
-        0.01,
-        vec![expiry],
-    );
-    let chain = input.prepare()?;
-    let carry = ParitySolver::new(&CarryConfig::default()).estimate(&chain)?;
-    let obs = observations(
-        &chain,
-        &carry,
-        QuoteSelection::OtmOnly,
-        &[ResolvedQuoteSelection::OtmOnly],
-        &SplineConfig::default(),
-    )?;
+    let (carry, obs) = otm(quotes)?;
     let by_strike = |k: f64| {
-        obs[0]
-            .rows
+        obs.rows
             .iter()
             .find(|o| (o.x * carry.f[0] - k).abs() < 1e-6)
             .unwrap()
@@ -273,8 +288,8 @@ fn observation_uncertainty_is_invariant_to_price_scale() -> Result<()> {
         _ => (0.0, 0.0),
     };
     let base_chain = build_european_chain(0.25, 0.20, &z_grid, 0.15, shift);
-    let (_, base_obs) = prepare_european_obs(&base_chain)?;
-    let base_mult = base_obs[0].noise_multiplier;
+    let (_, base_obs) = all_quotes(&base_chain)?;
+    let base_mult = base_obs.noise_multiplier;
     assert!(
         base_mult > 1.05 && base_mult < 4.95,
         "expected interior active multiplier, got {base_mult}"
@@ -293,9 +308,9 @@ fn observation_uncertainty_is_invariant_to_price_scale() -> Result<()> {
             q.bid = q.bid.map(|b| b * factor);
             q.ask = q.ask.map(|a| a * factor);
         }
-        let (_, obs) = prepare_european_obs(&scaled)?;
-        assert_abs_diff_eq!(obs[0].noise_multiplier, base_mult, epsilon = 1e-10);
-        for (a, b) in base_obs[0].rows.iter().zip(&obs[0].rows) {
+        let (_, obs) = all_quotes(&scaled)?;
+        assert_abs_diff_eq!(obs.noise_multiplier, base_mult, epsilon = 1e-10);
+        for (a, b) in base_obs.rows.iter().zip(&obs.rows) {
             assert_abs_diff_eq!(b.noise / factor, a.noise, epsilon = 1e-10);
         }
         let fit = unfold(&scaled)?;
@@ -320,8 +335,8 @@ fn wide_sparse_book_increases_smoothing_while_tight_dense_book_stays_neutral() -
     // Negative case: dense, tight, synchronous book stays untouched at 1.0.
     let dense_z: Vec<f64> = (-15..=15).map(|i| i as f64 * 0.1).collect();
     let tight_chain = build_european_chain(0.25, 0.20, &dense_z, 0.005, |_| (0.0, 0.0));
-    let (_, tight_obs) = prepare_european_obs(&tight_chain)?;
-    assert_abs_diff_eq!(tight_obs[0].noise_multiplier, 1.0, epsilon = 1e-12);
+    let (_, tight_obs) = all_quotes(&tight_chain)?;
+    assert_abs_diff_eq!(tight_obs.noise_multiplier, 1.0, epsilon = 1e-12);
 
     // Positive case: sparse, wide-spread book with noisy midpoint bumps activates smoothing.
     let sparse_z: Vec<f64> = (-5..=5).map(|i| i as f64 * 0.25).collect();
@@ -330,8 +345,8 @@ fn wide_sparse_book_increases_smoothing_while_tight_dense_book_stays_neutral() -
         (d, d)
     };
     let wide_chain = build_european_chain(0.25, 0.20, &sparse_z, 0.25, bump);
-    let (_, wide_obs) = prepare_european_obs(&wide_chain)?;
-    let mult = wide_obs[0].noise_multiplier;
+    let (_, wide_obs) = all_quotes(&wide_chain)?;
+    let mult = wide_obs.noise_multiplier;
     assert!(
         mult > 1.0 && mult <= 5.0,
         "expected wide sparse multiplier in (1, 5], got {mult}"
@@ -355,26 +370,17 @@ fn corroborated_parity_conflict_scales_smoothing_and_only_conflicting_pair_noise
     let w = 0.10;
     let z_grid: Vec<f64> = (-6..=6).map(|i| i as f64 * 0.2).collect();
     let clean_chain = build_european_chain(0.10, w, &z_grid, 0.005, |_| (0.0, 0.0));
-    let (_, clean_obs) = prepare_european_obs(&clean_chain)?;
-    assert_abs_diff_eq!(clean_obs[0].noise_multiplier, 1.0, epsilon = 1e-12);
-
-    let expected_base_noise =
-        |carry: &Carry, obs: &ExpiryObservations, o: &Observation, half_spread: f64| {
-            let vega = carry.premium_scale(0)
-                * normalized_vega_sigma(o.x, obs.width.powi(2), carry.times[0]);
-            o.tick
-                .hypot(half_spread)
-                .hypot((SplineConfig::default().noise_floor_vp / 100.0) * vega)
-        };
+    let (_, clean_obs) = all_quotes(&clean_chain)?;
+    assert_abs_diff_eq!(clean_obs.noise_multiplier, 1.0, epsilon = 1e-12);
 
     // Negative case: isolated single-strike parity dislocation must NOT trigger trust.
     let single_chain = build_european_chain(0.10, w, &z_grid, 0.005, |idx| {
         if idx == 6 { (0.30, -0.30) } else { (0.0, 0.0) }
     });
-    let (single_carry, single_obs) = prepare_european_obs(&single_chain)?;
-    assert_abs_diff_eq!(single_obs[0].noise_multiplier, 1.0, epsilon = 1e-12);
-    for row in &single_obs[0].rows {
-        let base = expected_base_noise(&single_carry, &single_obs[0], row, 0.005);
+    let (single_carry, single_obs) = all_quotes(&single_chain)?;
+    assert_abs_diff_eq!(single_obs.noise_multiplier, 1.0, epsilon = 1e-12);
+    for row in &single_obs.rows {
+        let base = base_noise(&single_carry, &single_obs, row, 0.005);
         assert_abs_diff_eq!(row.noise, base, epsilon = 1e-12);
     }
 
@@ -392,40 +398,28 @@ fn corroborated_parity_conflict_scales_smoothing_and_only_conflicting_pair_noise
         _ => (0.0, 0.0),
     };
     let conflict_chain = build_european_chain(0.10, w, &z_grid, 0.005, conflict_shifts);
-    let (conflict_carry, conflict_obs) = prepare_european_obs(&conflict_chain)?;
+    let (conflict_carry, conflict_obs) = all_quotes(&conflict_chain)?;
     // Channel A: slice-level multiplier activates.
-    let mult = conflict_obs[0].noise_multiplier;
+    let mult = conflict_obs.noise_multiplier;
     assert!(
         mult > 1.0 && mult <= 5.0,
         "expected corroborated conflict multiplier in (1, 5], got {mult}"
     );
     // Channel B: conflicting strike's noise rises while adjacent clean strike's noise is untouched.
-    let rows_at = |k: f64| -> Vec<&Observation> {
-        conflict_obs[0]
-            .rows
-            .iter()
-            .filter(|o| (o.x * conflict_carry.f[0] - k).abs() < 1e-6)
-            .collect()
-    };
-    let k_clean = 100.0;
-    let k_conflict = 100.0 * (z_grid[5] * w).exp();
-    let conflict_rows = rows_at(k_conflict);
-    assert_eq!(conflict_rows.len(), 2);
-    for row in conflict_rows {
-        let base = expected_base_noise(&conflict_carry, &conflict_obs[0], row, 0.005);
-        assert!(
-            row.noise > base * 2.0,
-            "expected conflicting pair noise to increase substantially: base={base}, actual={}",
-            row.noise
-        );
+    for (k, conflict) in [(100., false), (100. * (z_grid[5] * w).exp(), true)] {
+        for row in pair_at(&conflict_obs, conflict_carry.f[0], k) {
+            let base = base_noise(&conflict_carry, &conflict_obs, row, 0.005);
+            if conflict {
+                assert!(
+                    row.noise > 2. * base,
+                    "K={k} base={base}, noise={}",
+                    row.noise
+                );
+            } else {
+                assert_abs_diff_eq!(row.noise, base, epsilon = 1e-12);
+            }
+        }
     }
-    let clean_rows = rows_at(k_clean);
-    assert_eq!(clean_rows.len(), 2);
-    for row in clean_rows {
-        let base = expected_base_noise(&conflict_carry, &conflict_obs[0], row, 0.005);
-        assert_abs_diff_eq!(row.noise, base, epsilon = 1e-12);
-    }
-
     // End-to-end European fit passes audit and produces a single-peak density.
     let fit = unfold(&conflict_chain)?;
     assert!(fit.audit.expect("audit").passed);
@@ -450,8 +444,8 @@ fn dense_two_sided_coverage_fades_noise_multiplier_smoothly_to_one() -> Result<(
     for half_count in 8..=15 {
         let z_grid: Vec<f64> = (-half_count..=half_count).map(|i| i as f64 * 0.1).collect();
         let chain = build_european_chain(0.25, 0.20, &z_grid, 0.15, |_| (0.0, 0.0));
-        let (_, obs) = prepare_european_obs(&chain)?;
-        multipliers.push(obs[0].noise_multiplier);
+        let (_, obs) = all_quotes(&chain)?;
+        multipliers.push(obs.noise_multiplier);
     }
     let first = *multipliers.first().unwrap();
     let last = *multipliers.last().unwrap();
@@ -482,28 +476,12 @@ fn daily_conflict_conserves_probe_variance_and_upfront_attenuates_itm_parity() -
     let w = 0.15;
     let z_grid: Vec<f64> = (-5..=5).map(|i| i as f64 * 0.2).collect();
     let half_spread = 0.005;
-    let tick = 0.01;
     let build_futures = |style, shift: &dyn Fn(usize) -> f64| {
-        let mut quotes = Vec::with_capacity(2 * z_grid.len());
-        for (idx, &z) in z_grid.iter().enumerate() {
-            let k = 100.0 * (z * w).exp();
-            let c = 100.0 * normalized_call_from_w(k / 100.0, w * w);
-            let p = c - (100.0 - k);
-            let dc = shift(idx);
-            quotes.push(Quote::call(
-                k,
-                (c + dc - half_spread).max(0.05),
-                c + dc + half_spread,
-            ));
-            quotes.push(Quote::put(k, (p - half_spread).max(0.05), p + half_spread));
+        let mut quotes = smile_quotes(w, &z_grid, half_spread, |i| (shift(i), 0.));
+        for q in &mut quotes {
+            q.bid = q.bid.map(|bid| bid.max(0.05));
         }
-        let mut expiry = ExpiryQuotes::new(0.25, quotes);
-        expiry.public_forward = Some(100.0);
-        OptionChain::new(
-            ContractSpec::linear_futures(American, style),
-            tick,
-            vec![expiry],
-        )
+        futures(ContractSpec::linear_futures(American, style), 0.25, quotes)
     };
 
     // Part A: daily-margined American transfers part of `conflict` into `noise`
@@ -513,38 +491,17 @@ fn daily_conflict_conserves_probe_variance_and_upfront_attenuates_itm_parity() -
         4 | 7 => -0.25,
         _ => 0.0,
     });
-    let prepared = daily_chain.prepare()?;
-    let carry = ParitySolver::new(&CarryConfig::default()).estimate(&prepared)?;
-    let obs = observations(
-        &prepared,
-        &carry,
-        QuoteSelection::All,
-        &[ResolvedQuoteSelection::All],
-        &SplineConfig::default(),
-    )?;
-    assert!(
-        obs[0].noise_multiplier > 1.0,
-        "expected daily parity conflict to activate smoothing, got {}",
-        obs[0].noise_multiplier
-    );
-    let k_conflict = 100.0 * (z_grid[4] * w).exp();
-    let pair: Vec<&Observation> = obs[0]
-        .rows
-        .iter()
-        .filter(|o| (o.x * carry.f[0] - k_conflict).abs() < 1e-6)
-        .collect();
-    assert_eq!(pair.len(), 2);
+    let (carry, obs) = all_quotes(&daily_chain)?;
+    assert!(obs.noise_multiplier > 1., "{}", obs.noise_multiplier);
+    let pair = pair_at(&obs, carry.f[0], 100. * (z_grid[4] * w).exp());
     let raw_gap = half_gap(pair[0], pair[1]);
     assert!(
         raw_gap > 0.05,
         "expected positive parity gap, got {raw_gap}"
     );
     for row in pair {
-        let vega = carry.premium_scale(0)
-            * normalized_vega_sigma(row.x, obs[0].width.powi(2), carry.times[0]);
-        let base_noise = tick
-            .hypot(half_spread)
-            .hypot((SplineConfig::default().noise_floor_vp / 100.0) * vega);
+        assert_eq!(row.tick, 0.01);
+        let base_noise = base_noise(&carry, &obs, row, half_spread);
         assert!(
             row.noise > base_noise * 2.0,
             "expected Channel B noise rise: base={base_noise}, actual={}",
@@ -565,37 +522,16 @@ fn daily_conflict_conserves_probe_variance_and_upfront_attenuates_itm_parity() -
     // Part B: upfront American attenuates `parity_weight` on deep ITM legs so
     // early-exercise allowance is not misclassified as executable parity error.
     let upfront_chain = build_futures(Upfront, &|_| 0.0);
-    let prepared = upfront_chain.prepare()?;
-    let carry = ParitySolver::new(&CarryConfig::default()).estimate(&prepared)?;
-    let obs = observations(
-        &prepared,
-        &carry,
-        QuoteSelection::All,
-        &[ResolvedQuoteSelection::All],
-        &SplineConfig::default(),
-    )?;
-    let itm_call = obs[0]
-        .rows
-        .iter()
-        .filter(|o| (o.x * carry.f[0] - 100.0 * (z_grid[0] * w).exp()).abs() < 1e-6)
-        .min_by(|a, b| a.parity_weight.total_cmp(&b.parity_weight))
-        .unwrap();
-    let atm_leg = obs[0]
-        .rows
-        .iter()
-        .filter(|o| (o.x * carry.f[0] - 100.0).abs() < 1e-6)
-        .max_by(|a, b| a.parity_weight.total_cmp(&b.parity_weight))
-        .unwrap();
-    assert!(
-        itm_call.parity_weight < 0.05,
-        "expected deep ITM parity_weight attenuation, got {}",
-        itm_call.parity_weight
-    );
-    assert!(
-        atm_leg.parity_weight > 0.99,
-        "expected ATM leg parity_weight near 1.0, got {}",
-        atm_leg.parity_weight
-    );
+    let (carry, obs) = all_quotes(&upfront_chain)?;
+    let weights = |k| {
+        let mut pair = pair_at(&obs, carry.f[0], k).map(|row| row.parity_weight);
+        pair.sort_by(f64::total_cmp);
+        pair
+    };
+    let [a, b] = weights(100. * (z_grid[0] * w).exp());
+    assert!(a < 0.05, "ITM weights {a} {b}");
+    let [a, b] = weights(100.);
+    assert!(b > 0.99, "ATM weights {a} {b}");
     Ok(())
 }
 
@@ -604,16 +540,16 @@ fn single_strike_book_keeps_neutral_observation_uncertainty() -> Result<()> {
     // One wide two-sided strike has no neighboring strikes to establish a
     // curvature spacing scale, so observation uncertainty stays neutral (1.0).
     let one = build_european_chain(0.25, 0.20, &[0.0], 0.50, |_| (0.0, 0.0));
-    let (_, obs_one) = prepare_european_obs(&one)?;
-    assert_abs_diff_eq!(obs_one[0].noise_multiplier, 1.0, epsilon = 1e-12);
+    let (_, obs_one) = all_quotes(&one)?;
+    assert_abs_diff_eq!(obs_one.noise_multiplier, 1.0, epsilon = 1e-12);
 
     // Positive control: adding wide neighboring strikes activates uncertainty scaling.
     let multi = build_european_chain(0.25, 0.20, &[-0.25, 0.0, 0.25], 0.50, |_| (0.0, 0.0));
-    let (_, obs_multi) = prepare_european_obs(&multi)?;
+    let (_, obs_multi) = all_quotes(&multi)?;
     assert!(
-        obs_multi[0].noise_multiplier > 1.5,
+        obs_multi.noise_multiplier > 1.5,
         "expected multi-strike wide book to scale uncertainty, got {}",
-        obs_multi[0].noise_multiplier
+        obs_multi.noise_multiplier
     );
     Ok(())
 }
@@ -646,27 +582,20 @@ fn atm_width_ignores_intrinsic_straddling_wide_itm_quotes() -> Result<()> {
         vec![ExpiryQuotes::new(t, quotes)],
     );
     chain.spot_ref = Some(100.0);
-    let (_, obs) = prepare_european_obs(&chain)?;
-    assert_abs_diff_eq!(obs[0].width, true_w, epsilon = 5e-4);
+    let (_, obs) = all_quotes(&chain)?;
+    assert_abs_diff_eq!(obs.width, true_w, epsilon = 5e-4);
 
     // Fallback: when only intrinsic-straddling ITM quotes exist, width estimation
     // still succeeds instead of failing.
-    let mut fallback = OptionChain::new(
+    let mut expiry = chain.expiries.remove(0);
+    expiry.quotes.retain(|q| q.strike != 100.);
+    let fallback = futures(
         ContractSpec::linear_futures(European, FuturesStyle),
-        0.01,
-        vec![ExpiryQuotes::new(
-            t,
-            chain.expiries[0]
-                .quotes
-                .iter()
-                .filter(|q| q.strike != 100.0)
-                .cloned()
-                .collect(),
-        )],
+        t,
+        expiry.quotes,
     );
-    fallback.expiries[0].public_forward = Some(100.0);
-    let (_, fallback_obs) = prepare_european_obs(&fallback)?;
-    assert!(fallback_obs[0].width.is_finite() && fallback_obs[0].width > 0.0);
+    let (_, fallback_obs) = all_quotes(&fallback)?;
+    assert!(fallback_obs.width.is_finite() && fallback_obs.width > 0.0);
     Ok(())
 }
 
@@ -693,26 +622,24 @@ fn atm_width_is_not_hijacked_by_far_wing_otm_when_near_atm_is_wide_itm() -> Resu
                 base_quotes.push(Quote::put(k, intrinsic - 0.05, intrinsic + 0.15));
             }
         }
-        let build = |quotes: Vec<Quote>| {
-            let mut expiry = ExpiryQuotes::new(t, quotes);
-            expiry.public_forward = Some(100.0);
-            OptionChain::new(
+        let build = |quotes| {
+            futures(
                 ContractSpec::linear_futures(European, FuturesStyle),
-                0.01,
-                vec![expiry],
+                t,
+                quotes,
             )
         };
-        let (_, base_obs) = prepare_european_obs(&build(base_quotes.clone()))?;
+        let (_, base_obs) = all_quotes(&build(base_quotes.clone()))?;
         let mut with_far = base_quotes;
         // A 1-tick OTM call far in the wing has `has_smile_spread() == true`
         // and huge implied width (~4x near-ATM); it must not hijack `atm_width`.
         with_far.push(Quote::call(120.0, 0.01, 0.02));
-        let (_, far_obs) = prepare_european_obs(&build(with_far))?;
+        let (_, far_obs) = all_quotes(&build(with_far))?;
         assert!(
-            far_obs[0].width <= base_obs[0].width * 1.15,
+            far_obs.width <= base_obs.width * 1.15,
             "{label}: far wing hijacked atm_width: base={}, with_far={}",
-            base_obs[0].width,
-            far_obs[0].width
+            base_obs.width,
+            far_obs.width
         );
     }
     Ok(())
