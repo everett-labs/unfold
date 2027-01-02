@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use serde::Serialize;
+use unfold_math::log_ratio;
 use unfold_math::median;
 
 use crate::book::Contrast;
@@ -641,7 +642,7 @@ fn smooth_candidate(chain: &PreparedChain<'_>, surface: QuerySurface<'_>) -> boo
                 {
                     return None;
                 }
-                let slope = (forwards[idx] / forwards[idx - 1]).ln() / dt;
+                let slope = log_ratio(forwards[idx], forwards[idx - 1]) / dt;
                 slope.is_finite().then_some(slope)
             })
             .collect();
@@ -677,7 +678,7 @@ fn smooth_candidate(chain: &PreparedChain<'_>, surface: QuerySurface<'_>) -> boo
     {
         return false;
     }
-    let slope = (last_forward / spot).ln() / last_maturity;
+    let slope = log_ratio(last_forward, spot) / last_maturity;
     let tolerance = 2.0 * chain.min_tick();
     slope.is_finite()
         && tolerance.is_finite()

@@ -19,6 +19,7 @@ use ricemath_quad::Options;
 use ricemath_quad::Pair;
 use ricemath_quad::Workspace;
 use ricemath_quad::qag;
+use unfold_math::log_ratio;
 
 use crate::query::expiry::Ratio;
 use crate::query::expiry::distribution::Domain;
@@ -54,11 +55,9 @@ impl Center {
     }
 
     fn offset(self, Ratio(x): Ratio) -> f64 {
-        let delta = x - self.origin.0;
         let relative = match self.axis {
-            Axis::Linear => delta,
-            Axis::Log if delta.abs() < 0.5 * self.origin.0 => (delta / self.origin.0).ln_1p(),
-            Axis::Log => x.ln() - self.origin.0.ln(),
+            Axis::Linear => x - self.origin.0,
+            Axis::Log => log_ratio(x, self.origin.0),
         };
         relative - self.displacement
     }
@@ -129,11 +128,11 @@ impl Domain<'_> {
             }
             Self::Displayed => center.offset(a) + dx,
             Self::Spline(t) if matches!(center.axis, Axis::Log) => {
-                let offset = t.log_ratio(a) - center.origin.0.ln() - center.displacement;
+                let offset = t.log_x(a) - center.origin.0.ln() - center.displacement;
                 offset + t.s * (dx / a.0).ln_1p()
             }
             Self::Spline(t) => {
-                let log_start = t.log_ratio(a);
+                let log_start = t.log_x(a);
                 let start = Ratio(log_start.exp());
                 center.offset_from_log(start, log_start)
                     + start.0 * (t.s * (dx / a.0).ln_1p()).exp_m1()

@@ -18,6 +18,7 @@ use std::ops::Bound;
 use std::ops::RangeBounds;
 
 use exn::bail;
+use unfold_math::log_ratio;
 
 use crate::query::expiry::Contraction;
 use crate::query::expiry::Coordinate;
@@ -467,8 +468,8 @@ impl<'a> DistributionView<'a> {
             component: right,
             denom,
         };
-        let log_ratio =
-            log_quotient(left.weight, right.weight) + log_quotient(right.total, left.total);
+        let log_weight_ratio =
+            log_ratio(left.weight, right.weight) + log_ratio(right.total, left.total);
         let early_joins = lo.mode_joins();
         let late_joins = hi.mode_joins();
         let mut best = 0.;
@@ -485,7 +486,7 @@ impl<'a> DistributionView<'a> {
             let affine = if log {
                 None
             } else {
-                l.affine_direction(r, log_ratio)
+                l.affine_direction(r, log_weight_ratio)
             };
             let plateau = affine == Some(0.);
             let display = |x| Root::Ratio(Ratio(x)).output(self.coordinate, self.source.forward());
@@ -534,8 +535,15 @@ impl<'a> DistributionView<'a> {
             };
             // Partition before comparing heights. A nonzero slope on
             // a monotone span resolves a rounded tie.
-            let slopes =
-                blended_mode_slopes((l, r), [a, b], log, log_ratio, affine, blend, &mut interior);
+            let slopes = blended_mode_slopes(
+                (l, r),
+                [a, b],
+                log,
+                log_weight_ratio,
+                affine,
+                blend,
+                &mut interior,
+            );
             // Match each bound to its own endpoint. A knot strictly inside
             // the interval can share a rounded ratio with either bound.
             let start = if Ratio(a) != low.ratio()
@@ -719,7 +727,7 @@ impl Piece {
 
     // Compare weighted affine slopes before dividing by knot spacing.
     // A nonconstant line may have a derivative smaller than one subnormal.
-    fn affine_direction(self, other: Self, log_ratio: f64) -> Option<f64> {
+    fn affine_direction(self, other: Self, log_weight_ratio: f64) -> Option<f64> {
         let slope = |piece: Self| match piece.shape {
             Shape::Line(l, r) => Some((r - l, (piece.b.0 - piece.a.0).ln())),
             Shape::Power(2., w, log_b, _) => Some((2. * w, 2. * log_b)),
@@ -736,7 +744,7 @@ impl Piece {
         if r == 0. || l.signum() == r.signum() {
             return Some(l);
         }
-        let relative = log_ratio + log_quotient(l.abs(), r.abs()) + (right - left);
+        let relative = log_weight_ratio + log_ratio(l.abs(), r.abs()) + (right - left);
         Some(l.signum() * relative)
     }
 
@@ -820,7 +828,7 @@ impl Segment<'_> {
                 Ratio(1.)
             }
             Domain::Displayed => a,
-            Domain::Spline(t) => Ratio(t.log_ratio(a).exp()),
+            Domain::Spline(t) => Ratio(t.log_x(a).exp()),
         }
     }
 
@@ -895,7 +903,7 @@ fn blended_mode_slopes(
     (l, r): (Piece, Piece),
     [a, b]: [f64; 2],
     log: bool,
-    log_ratio: f64,
+    log_weight_ratio: f64,
     affine: Option<f64>,
     blend: impl Fn(f64, bool) -> [f64; 3],
     interior: &mut Vec<f64>,
@@ -914,10 +922,10 @@ fn blended_mode_slopes(
             if p > 0. && q < 0. {
                 // Compare magnitudes of x f'(x) before underflow.
                 // Nesting puts the increasing power on the early wing.
-                let relative = log_quotient(p, -q)
-                    + log_quotient(w, v)
-                    + log_ratio
-                    + log_quotient(k, h)
+                let relative = log_ratio(p, -q)
+                    + log_ratio(w, v)
+                    + log_weight_ratio
+                    + log_ratio(k, h)
                     + (log_r - log_l);
                 ModeSlopes::new([a, b].map(|x| {
                     if x == 0. {
@@ -942,7 +950,7 @@ fn blended_mode_slopes(
         (Shape::Exponential(_, w), Shape::Line(y, z)) if !log && (w > 0. || y > z) && y >= z => {
             ModeSlopes::new([-1.; 2])
         }
-        _ => visit_stationary_points(l, r, [a, b], log, log_ratio, blend, |x| {
+        _ => visit_stationary_points(l, r, [a, b], log, log_weight_ratio, blend, |x| {
             interior.push(x);
         }),
     }
@@ -1008,16 +1016,6 @@ impl ModeScale {
     }
 }
 
-// Dividing first preserves relative differences between very small factors.
-fn log_quotient(num: f64, den: f64) -> f64 {
-    let ratio = num / den;
-    if ratio.is_normal() {
-        ratio.ln()
-    } else {
-        num.ln() - den.ln()
-    }
-}
-
 struct ModeSlopes {
     endpoints: [f64; 2],
     min: f64,
@@ -1041,7 +1039,7 @@ fn visit_stationary_points(
     late: Piece,
     [a, b]: [f64; 2],
     log: bool,
-    log_ratio: f64,
+    log_weight_ratio: f64,
     blend: impl Fn(f64, bool) -> [f64; 3],
     mut visit: impl FnMut(f64),
 ) -> ModeSlopes {
@@ -1107,9 +1105,9 @@ fn visit_stationary_points(
             // Balance it against the line's constant curvature before
             // scaling by x², which can erase both terms near zero.
             let width = late.b.0 - late.a.0;
-            let relative = -log_ratio
-                + log_quotient(l - r, w)
-                + log_quotient(2., k - 1.)
+            let relative = -log_weight_ratio
+                + log_ratio(l - r, w)
+                + log_ratio(2., k - 1.)
                 + 2. * (log_b - k.ln())
                 - width.ln();
             // Scale the original join directly. Taking its log and then

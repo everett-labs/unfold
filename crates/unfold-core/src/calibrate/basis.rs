@@ -16,6 +16,7 @@
 
 use std::f64::consts::PI;
 
+use unfold_math::log_ratio;
 use unfold_math::smoothstep;
 
 use crate::calibrate::grid::tail_elasticity;
@@ -247,7 +248,7 @@ impl Basis {
             if is_outer && wing_quoted && abs_k >= 2.3 * w && !(bounded_left || bounded_right) {
                 if let Some(g) = guide {
                     let (wl, wr, p_tail) = (g.left, g.right, g.power);
-                    let dk = (x[i + 1] / x[i]).ln();
+                    let dk = log_ratio(x[i + 1], x[i]);
                     let (a_base, mult, floor) = if abs_k >= 3. * w {
                         let a = if mid < 1. {
                             let xl = (-quoted.0).max(1.5 * w * w).max(3. * w);

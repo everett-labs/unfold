@@ -21,6 +21,7 @@ use std::result;
 
 use exn::bail;
 use unfold_math::erfcx;
+use unfold_math::log_ratio;
 use unfold_math::norm_cdf_inv;
 use unfold_math::norm_pdf;
 use unfold_pricing::black_forward_delta;
@@ -76,7 +77,7 @@ pub(super) fn resolve(
     let delta_at = |k: f64, iv: f64| m * black_forward_delta(kind.pricing(), k / f, iv * sqrt_t);
     let mut failed = false;
     let mut verify = |Candidate(s_lo, s_hi, join, upward_jump)| -> Result<Option<DeltaPoint>> {
-        let [a, b] = [s_lo, s_hi].map(|s| log_ratio(z, s).exp());
+        let [a, b] = [s_lo, s_hi].map(|s| log_moneyness(z, s).exp());
         let mut centers = [a, b, join.unwrap_or(a)].map(|x| (f * x).to_bits());
         centers.sort_unstable();
         let mut probes = Vec::new();
@@ -227,7 +228,8 @@ fn fixed_d1(kind: OptionKind, delta: f64, m: f64) -> Result<Option<f64>> {
     Ok((tail > 0.).then(|| sign * norm_cdf_inv(tail)))
 }
 
-fn log_ratio(z: f64, s: f64) -> f64 {
+// ln(K / F) where Black d1 equals z at total standard deviation s.
+fn log_moneyness(z: f64, s: f64) -> f64 {
     s * (0.5 * s - z)
 }
 
@@ -365,11 +367,7 @@ impl Power {
 
     // Log magnitude of the put slope, excluding the intrinsic call slope.
     fn log_slope(self, x: f64) -> f64 {
-        let log_x = if x > 0.5 * self.join {
-            ((x - self.join) / self.join).ln_1p()
-        } else {
-            x.ln() - self.join.ln()
-        };
+        let log_x = log_ratio(x, self.join);
         self.put.abs().ln() + self.alpha.ln() - self.join.ln() + (self.alpha - 1.) * log_x
     }
 }
@@ -399,7 +397,7 @@ fn left_tail_cuts(mix: Mixture<'_>, end: f64, z: f64, mut split: impl FnMut(f64,
     if z <= 0. {
         return;
     }
-    let turn = log_ratio(z, z).exp();
+    let turn = log_moneyness(z, z).exp();
     if turn >= end {
         return;
     }
@@ -543,7 +541,11 @@ fn stationary_cuts(
 ) {
     let width = b - a;
     let u = |x: f64| (x - a) / width;
-    let turn = if z > 0. { log_ratio(z, z).exp() } else { 1. };
+    let turn = if z > 0. {
+        log_moneyness(z, z).exp()
+    } else {
+        1.
+    };
     let q = |x| abs_d2(z, turn, x);
     let derivative = |x, n| {
         wing.map_or((0., 0.), |(w, tail)| {
@@ -667,10 +669,10 @@ fn spline_cuts(mix: Mixture<'_>, z: f64, mut split: impl FnMut(f64, bool)) {
 fn intervals(f: f64, z: f64) -> Vec<(f64, f64)> {
     // |z| < 39 even for subnormal tails, so k(128) > 1024.
     let max = bisect(0., 1024., |k| representable(f, f * k.exp()));
-    let end = bisect(0., 128., |s| log_ratio(z, s) <= max);
+    let end = bisect(0., 128., |s| log_moneyness(z, s) <= max);
     if z > 0. {
         let min = -bisect(0., 1024., |k| representable(f, f * (-k).exp()));
-        let valid = |s| log_ratio(z, s) >= min;
+        let valid = |s| log_moneyness(z, s) >= min;
         if !valid(z) {
             return vec![(0., bisect(0., z, valid)), (bisect(end, z, valid), end)];
         }
@@ -701,9 +703,9 @@ impl Query<'_> {
         // inverting the quadratic via ln(x) can lose the discriminant.
         let mut split = |lo, hi, boundary, join| {
             let below = |s| match self.source {
-                Source::Mixture(_) => below_join(log_ratio(z, s).exp(), boundary),
+                Source::Mixture(_) => below_join(log_moneyness(z, s).exp(), boundary),
                 // The continuous wing end can round to one in ratio space.
-                Source::Contracted(_) => log_ratio(z, s) <= boundary,
+                Source::Contracted(_) => log_moneyness(z, s) <= boundary,
             };
             let side = below(lo);
             if below(hi) != side {
@@ -748,7 +750,7 @@ impl Query<'_> {
     fn candidates(&self, hint: f64) -> Result<Vec<Candidate>> {
         let black = |s| black_otm_price_at_fixed_d1(self.z, s);
         let residual = |s| {
-            let h = black(s) - self.price(log_ratio(self.z, s).exp())?;
+            let h = black(s) - self.price(log_moneyness(self.z, s).exp())?;
             if !h.is_finite() {
                 bail!(UnfoldError::solver_failure("nonfinite delta residual"));
             }

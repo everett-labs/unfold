@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use unfold_math::log_ratio;
 use unfold_math::median;
 use unfold_pricing::american::ExerciseTree;
 use unfold_pricing::implied_s_from_time_value;
@@ -90,7 +91,7 @@ pub(super) fn supported_term(chain: &PreparedChain<'_>, base: &Carry) -> bool {
 
 pub(super) fn slopes(at: &Carry) -> Vec<f64> {
     (1..at.f.len())
-        .map(|j| (at.f[j] / at.f[j - 1]).ln() / elapsed(&at.times, j))
+        .map(|j| log_ratio(at.f[j], at.f[j - 1]) / elapsed(&at.times, j))
         .collect()
 }
 
@@ -203,7 +204,7 @@ pub(super) fn spot_seed(
     let mut d = pilot.d;
     let mut later = (1..n)
         .filter(|&k| support[k - 1] && support[k])
-        .map(|k| (pilot.a[k] / pilot.a[k - 1]).ln() / elapsed(&pilot.times, k))
+        .map(|k| log_ratio(pilot.a[k], pilot.a[k - 1]) / elapsed(&pilot.times, k))
         .collect::<Vec<_>>();
     later.sort_by(f64::total_cmp);
     let yield_rate = later.get(later.len() / 2).copied().unwrap_or(0.).min(0.);
@@ -299,7 +300,7 @@ pub(super) fn spot_seed(
                 && !is_declared_cash(chain, k)
                 && elapsed(&pilot.times, k) >= MIN_GROWTH_SPAN
         })
-        .map(|k| (a_now(k) / a_now(k - 1)).ln() / elapsed(&pilot.times, k))
+        .map(|k| log_ratio(a_now(k), a_now(k - 1)) / elapsed(&pilot.times, k))
         .collect();
     let clean_yield_rate = if clean_a_slopes.is_empty() {
         yield_rate.clamp(min_growth, 0.)
@@ -474,7 +475,7 @@ fn crossing_rate(
             .filter_map(|j| {
                 let dt = raw.times[j] - raw.times[j - 1];
                 if dt > 0. {
-                    Some((cross[j] / cross[j - 1]).ln() / dt)
+                    Some(log_ratio(cross[j], cross[j - 1]) / dt)
                 } else {
                     None
                 }
@@ -547,7 +548,7 @@ fn crossing_rate(
             _ => support[j - 1].then(|| f[j - 1]),
         };
         if let Some(prev) = prev {
-            growth.push((forward / prev).ln() / elapsed(&raw.times, j));
+            growth.push(log_ratio(forward, prev) / elapsed(&raw.times, j));
         }
     }
     if growth.is_empty() {
@@ -833,14 +834,14 @@ fn cash_evidence(
             .filter_map(|i| {
                 let (x, _) = matched(i - 1)?;
                 let (y, _) = matched(i)?;
-                (x > 0. && y > 0.).then(|| (y / x).ln() / elapsed(&at.times, i))
+                (x > 0. && y > 0.).then(|| log_ratio(y, x) / elapsed(&at.times, i))
             })
             .collect::<Vec<_>>();
         if rates.is_empty() {
             if !support[0] {
                 continue;
             }
-            rates.push((at.a[0] / at.s0).ln() / at.times[0].max(1e-9));
+            rates.push(log_ratio(at.a[0], at.s0) / at.times[0].max(1e-9));
         }
         // With two reference intervals, another cash drop can depress the lower slope.
         rates.sort_by(f64::total_cmp);
@@ -1190,7 +1191,7 @@ impl DeclaredRefutation<'_> {
     fn observed_interior_drop(&self, j: usize) -> f64 {
         let n = self.base.f.len();
         let f_growth =
-            |k: usize| (self.base.f[k] / self.base.f[k - 1]).ln() / elapsed(&self.base.times, k);
+            |k: usize| log_ratio(self.base.f[k], self.base.f[k - 1]) / elapsed(&self.base.times, k);
         let is_clean_interval = |k: usize| {
             self.support[k - 1]
                 && self.support[k]
@@ -1208,7 +1209,7 @@ impl DeclaredRefutation<'_> {
             && self.base_h[0] == 0.
             && !is_declared_cash(self.chain, 0)
         {
-            ref_growths.push((self.base.f[0] / self.base.s0).ln() / self.base.times[0]);
+            ref_growths.push(log_ratio(self.base.f[0], self.base.s0) / self.base.times[0]);
         }
         if ref_growths.is_empty() {
             ref_growths = (1..n)
@@ -1291,7 +1292,7 @@ fn zero_rate_drift(
     }
     let mut clean = (1..f.len())
         .filter(|&j| support[j - 1] && support[j] && h[j] == 0.)
-        .map(|j| (f[j] / f[j - 1]).ln() / elapsed(times, j))
+        .map(|j| log_ratio(f[j], f[j - 1]) / elapsed(times, j))
         .collect::<Vec<_>>();
     if clean.is_empty() {
         return None;

@@ -15,6 +15,7 @@
 //! European-equivalent sensitivities of listed and interpolated expiries.
 
 use exn::bail;
+use unfold_math::log_ratio;
 use unfold_math::scaled_product;
 
 use crate::contract::DeltaBasis;
@@ -167,7 +168,7 @@ impl StickyScale {
                 return Ok(self.parity(Put, 0., 0.));
             }
             // p - x p' = -(alpha - 1) p, even when alpha is close to one.
-            let log_mag = put.ln() + (alpha - 1.).ln() + alpha * log_distance(x, left);
+            let log_mag = put.ln() + (alpha - 1.).ln() + alpha * log_ratio(x, left);
             let log_wm = w.ln() + m.ln();
             let delta = -(log_mag + log_wm).exp();
             let gamma = (log_mag + alpha.ln() + log_wm - underlying.ln()).exp();
@@ -308,7 +309,7 @@ impl StrikeScale {
             if put == 0. {
                 return Ok(self.wing(Put, 0., 0.));
             }
-            let distance = log_distance(x, left);
+            let distance = log_ratio(x, left);
             let base = put.ln() + alpha.ln() - left.ln();
             let slope = base + (alpha - 1.) * distance;
             let density = base + (alpha - 1.).ln() - left.ln() + (alpha - 2.) * distance;
@@ -353,13 +354,4 @@ pub(super) fn check_resolved(value: f64) -> Result<()> {
     }
 
     Ok(())
-}
-
-// Keep the distance accurate both near the join and for subnormal x / left.
-fn log_distance(x: f64, left: f64) -> f64 {
-    if x > left * 0.5 {
-        ((x - left) / left).ln_1p()
-    } else {
-        x.ln() - left.ln()
-    }
 }

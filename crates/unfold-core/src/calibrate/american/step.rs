@@ -163,8 +163,8 @@ impl Variables<'_> {
             total += carry.payments[j];
             let d = carry.discount[j];
             let b = carry.forward[j] * d + total;
-            let r = (d / previous.0).ln() / dt;
-            let q = (b / previous.1).ln() / dt;
+            let r = log_ratio(d, previous.0) / dt;
+            let q = log_ratio(b, previous.1) / dt;
             if j > 0 {
                 let shape = &self.shapes[j - 1];
                 cost += shape.funding.loss(r - slopes.0) + shape.yield_bend.loss(q - slopes.1);
@@ -487,7 +487,7 @@ impl<'a> Step<'a> {
         let target = reference.map_or(1., |curve| curve.discount(t).clamp(lo, hi));
         let ref_d = target.min(state.prev_ref);
         let projected = target > state.prev_ref;
-        let ref_slope = (ref_d / state.prev_ref).ln() / dt;
+        let ref_slope = log_ratio(ref_d, state.prev_ref) / dt;
         let prev = mem::replace(&mut state.prev, d.clone());
         let slope = if log_slopes {
             log_linearize(d.clone(), at.d[j], 1.)
