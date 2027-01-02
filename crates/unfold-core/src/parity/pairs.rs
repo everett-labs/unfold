@@ -274,6 +274,10 @@ impl ParitySlice {
         }
     }
 
+    pub(super) fn raw_strike(&self, interval: &Interval) -> f64 {
+        self.scale.denormalize(interval.strike)
+    }
+
     fn has_observation(&self) -> bool {
         active_pairs(&self.pairs).next().is_some() || self.published.is_some_and(|a| a.is_active())
     }
@@ -460,7 +464,6 @@ impl ForwardAnchor {
 
 #[derive(Clone, Copy)]
 pub(super) struct Interval {
-    pub(super) raw_strike: f64,
     pub(super) pair_tick: f64,
     pub(super) strike: f64,
     pub(super) lower: Option<f64>,
@@ -1023,7 +1026,7 @@ fn exercise_wing(
     let reliability = slice
         .pairs
         .iter()
-        .find(|p| p.raw_strike == row.strike)
+        .find(|p| slice.raw_strike(p) == row.strike)
         .map_or(1., |p| p.reliability);
     Some(ExerciseWing {
         strike: row.strike,
@@ -1051,15 +1054,16 @@ fn exercise_bounds(chain: &PreparedChain<'_>, slices: &[ParitySlice]) -> Vec<(f6
     let strikes = &chain.pairs[0];
     active_pairs(&slice.pairs)
         .filter_map(|p| {
+            let raw_strike = slice.raw_strike(p);
             let index = strikes
-                .binary_search_by(|pair| pair.strike.total_cmp(&p.raw_strike))
+                .binary_search_by(|pair| pair.strike.total_cmp(&raw_strike))
                 .ok()?;
             let pair = strikes[index];
             let call = chain.rows[pair.call].raw_spread()?;
             let put = chain.rows[pair.put].raw_spread()?;
             Some((
-                p.raw_strike - put.ask.0,
-                p.raw_strike + call.ask.0,
+                raw_strike - put.ask.0,
+                raw_strike + call.ask.0,
                 p.reliability,
             ))
         })
@@ -1167,7 +1171,7 @@ impl DiscountScreen {
                 let call = &chain.rows[pair.call];
                 let put = &chain.rows[pair.put];
                 let k = scale.normalize(pair.strike);
-                if !(k.is_finite() && k > 0.0 && (max_discount * k).is_finite()) {
+                if !(k.is_normal() && k > 0.0 && (max_discount * k).is_finite()) {
                     return None;
                 }
                 let c_bid = call.bid.map(|p| scale.normalize(p.0));
@@ -1204,7 +1208,6 @@ impl DiscountScreen {
                 Some((
                     pair,
                     Interval {
-                        raw_strike: pair.strike,
                         strike: k,
                         pair_tick: scale.normalize(chain.pair_tick(pair)),
                         lower,
@@ -1383,8 +1386,8 @@ fn delivery_references(
 fn futures_weight(published: f64, rough: f64, screen: &DiscountScreen) -> f64 {
     let published_s = screen.scale.normalize(published);
     let mut pairs = Vec::new();
-    for (_, pair) in &screen.pairs {
-        if log_ratio(pair.raw_strike, rough).abs() > 0.12 {
+    for (strike_pair, pair) in &screen.pairs {
+        if log_ratio(strike_pair.strike, rough).abs() > 0.12 {
             continue;
         }
         pairs.push(pair);
@@ -1523,12 +1526,12 @@ fn select_pairs(
     if selected.is_empty() && published.is_some_and(|a| a.is_active()) {
         selected.extend(screen.pairs.iter().map(|p| p.1));
         selected.sort_by(|a, b| {
-            (a.raw_strike - forward)
+            (screen.scale.denormalize(a.strike) - forward)
                 .abs()
-                .total_cmp(&(b.raw_strike - forward).abs())
+                .total_cmp(&(screen.scale.denormalize(b.strike) - forward).abs())
         });
         selected.truncate(5);
-        selected.sort_by(|a, b| a.raw_strike.total_cmp(&b.raw_strike));
+        selected.sort_by(|a, b| a.strike.total_cmp(&b.strike));
     }
 
     selected
@@ -1788,7 +1791,7 @@ mod tests {
         assert!(
             active
                 .iter()
-                .all(|p| p.pair_tick > 0.0 && p.raw_strike <= 102.0)
+                .all(|p| p.pair_tick > 0.0 && data.slices[0].raw_strike(p) <= 102.0)
         );
         assert_eq!(data.slices[0].measure_conflict()?, 0.0);
 

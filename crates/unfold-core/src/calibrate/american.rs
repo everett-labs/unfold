@@ -18,6 +18,7 @@ mod step;
 mod weights;
 
 use exn::bail;
+use unfold_math::BinaryScale;
 use unfold_math::clamp_to;
 use unfold_math::median;
 
@@ -695,9 +696,7 @@ impl DeliverySolver<'_> {
 // and spread widths (no C - P midpoints, avoiding American early-exercise bias).
 fn expiry_rate_info(chain: &PreparedChain<'_>, j: usize, raw_d: f64) -> f64 {
     let t = chain.expiries[j].maturity;
-    let mut s0 = 0.0;
-    let mut sk = 0.0;
-    let mut obs = Vec::new();
+    let mut valid = Vec::new();
     for p in &chain.pairs[j] {
         let (c, put) = (&chain.rows[p.call], &chain.rows[p.put]);
         let (Some(sc), Some(sp)) = (c.raw_spread(), put.raw_spread()) else {
@@ -705,14 +704,28 @@ fn expiry_rate_info(chain: &PreparedChain<'_>, j: usize, raw_d: f64) -> f64 {
         };
         let lower = sc.bid.0 - sp.ask.0;
         let upper = sc.ask.0 - sp.bid.0;
-        if lower > upper {
-            continue;
+        if lower <= upper {
+            valid.push((p.strike, c.tick + put.tick, upper - lower));
         }
-        let noise = (c.tick + put.tick).hypot(0.5 * (upper - lower)).max(1e-12);
+    }
+    if valid.len() < 2 {
+        return 0.0;
+    }
+
+    let unit = BinaryScale::from_max(valid.iter().map(|&(strike, ..)| strike));
+    let mut s0 = 0.0;
+    let mut sk = 0.0;
+    let mut obs = Vec::with_capacity(valid.len());
+    for (strike, ticks, width) in valid {
+        let k = unit.normalize(strike);
+        let noise = unit
+            .normalize(ticks)
+            .hypot(0.5 * unit.normalize(width))
+            .max(1e-12);
         let prec = 1.0 / (noise * noise);
         s0 += prec;
-        sk += prec * p.strike;
-        obs.push((p.strike, prec));
+        sk += prec * k;
+        obs.push((k, prec));
     }
 
     if obs.len() < 2 || s0 <= 0.0 {
