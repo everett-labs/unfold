@@ -299,10 +299,11 @@ fn syntax_errors_fail_loudly_instead_of_skipping_file() {
 }
 
 #[test]
-fn each_module_orders_visible_items_before_private_helpers() {
+fn each_module_orders_items_from_public_to_private() {
     let source = r#"
-        pub(crate) fn internal() {}
         pub fn entry() {}
+        pub(crate) fn internal() {}
+        pub(self) fn local() {}
         mod inner {
             pub(super) fn entry() {}
             fn helper() {}
@@ -322,16 +323,37 @@ fn each_module_orders_visible_items_before_private_helpers() {
         #[cfg(test)] pub fn fixture() {}
     "#;
     accepts(&layout(source));
+}
 
-    let source = r#"
-        fn first() {}
-        struct S;
+#[test]
+fn modules_and_inherent_methods_reject_each_visibility_inversion() {
+    let ordered = r#"
         pub fn entry() {}
         pub(crate) fn internal() {}
+        pub(super) fn shared() {}
+        fn helper() {}
     "#;
-    let order = "place externally visible items before private helpers (newspaper order)";
-    let expected = [4, 5].map(|line| format!("{LIB}:{line}:9: {order}"));
-    assert_eq!(layout(source), expected);
+    accepts(&layout(&format!("mod m {{ {ordered} }}")));
+    accepts(&layout(&format!(
+        "mod m {{ struct S; impl S {{ const N: u8 = 1; {ordered} }} }}"
+    )));
+
+    for body in [
+        "pub(crate) fn a() {} pub fn b() {}",
+        "pub(super) fn a() {} pub(crate) fn b() {}",
+        "pub(in crate::m) fn a() {} pub(in crate) fn b() {}",
+        "fn a() {} pub(super) fn b() {}",
+    ] {
+        let module = format!("mod m {{ {body} }}");
+        let methods = format!("mod m {{ struct S; impl S {{ {body} }} }}");
+        assert_one(&layout(&module), "order items by visibility");
+        assert_one(&layout(&methods), "order methods by visibility");
+    }
+
+    let body = "fn a() {} pub fn b() {} pub(crate) fn c() {}";
+    assert_counts(&layout(body), &[("order items by visibility", 2)]);
+    let methods = format!("impl S {{ {body} }}");
+    assert_counts(&layout(&methods), &[("order methods by visibility", 2)]);
 }
 
 #[test]
@@ -403,30 +425,100 @@ fn inline_modules_and_item_kinds_respect_visibility_order() {
 }
 
 #[test]
-fn impls_follow_their_types_and_imported_targets_are_visible() {
+fn impls_inherit_the_local_type_or_trait_visibility() {
     let source = r#"
         pub struct Surface;
         impl Surface { fn helper() {} }
         impl From<&Surface> for SurfaceSnapshot {}
+        impl TryFrom<SurfaceSnapshot> for Surface {}
+        pub(crate) struct Config;
+        impl Config { pub fn entry() {} }
+        pub(crate) trait Internal {}
+        impl Internal for Imported {}
         struct Local;
         impl Local { pub fn entry() {} }
         impl Debug for &Local {}
-        trait Internal {}
-        impl Internal for Imported {}
         fn helper() {}
     "#;
     accepts(&layout(source));
 
     for source in [
-        "impl Local {} pub struct Surface; struct Local;",
-        "pub struct S; fn helper() {} impl self::S {}",
-        "pub struct S<T>(T); fn helper() {} impl<T> S<T> {}",
-        "mod m { pub struct S; fn helper() {} impl crate::m::S {} }",
+        "impl Debug for Local {} pub struct Surface; struct Local;",
         "struct S; impl Trait for foreign::S {}",
         "pub trait T {} fn helper() {} impl T for Imported {}",
+        "pub(crate) struct S; fn helper() {} impl Debug for self::S {}",
     ] {
-        assert_eq!(layout(source).len(), 1, "{source}");
+        assert_one(&layout(source), "order items by visibility");
     }
+}
+
+#[test]
+fn imported_inherent_impls_use_the_widest_production_member() {
+    let source = r#"
+        pub(crate) fn entry() {}
+        impl Lattice {
+            const N: u8 = 1;
+            pub(crate) fn step() {}
+            fn helper() {}
+            #[cfg(test)] pub fn fixture() {}
+        }
+        pub(crate) fn next() {}
+        fn helper() {}
+        impl Empty {}
+        impl LocalOnly { #[cfg(test)] pub const N: u8 = 1; }
+    "#;
+    accepts(&layout(source));
+
+    for source in [
+        "impl Imported {} pub(crate) fn f() {}",
+        "impl Imported { fn helper() {} } pub fn f() {}",
+        "impl Imported { pub(super) fn f() {} } pub(crate) fn g() {}",
+        "pub(crate) fn f() {} impl Imported { pub fn g() {} }",
+        "pub(crate) fn f() {} impl Imported { fn g() {} pub const N: u8 = 0; }",
+        "fn f() {} impl Imported { pub(crate) type Output = u8; }",
+    ] {
+        assert_one(&layout(source), "order items by visibility");
+    }
+}
+
+#[test]
+fn local_types_allow_adjacent_impls_and_trailing_test_impls() {
+    let source = r#"
+        struct S;
+        impl S {}
+        enum E {}
+        impl Default for E {}
+        impl E {}
+        struct Expiry<'a>(&'a str);
+        /// # Construction
+        impl<'a> self::Expiry<'a> {}
+        /// # Queries
+        impl Expiry<'_> {}
+        fn helper() {}
+        #[cfg(test)] impl S {}
+    "#;
+    accepts(&layout(source));
+}
+
+#[test]
+fn local_inherent_impls_cannot_precede_or_be_separated_from_their_type() {
+    for source in [
+        "impl T {} struct T;",
+        "struct T; struct Other; impl T {}",
+        "struct T; const C: u8 = 0; impl T {}",
+        "struct T; fn helper() {} impl self::T {}",
+        "struct T<V>(V); type Alias = u8; impl<V> T<V> {}",
+        "mod m { enum T {} trait Other {} impl crate::m::T {} }",
+        "struct Other; struct T; impl From<T> for Other {} impl T {}",
+        "struct T; fn gap() {} impl Debug for T {} impl T {}",
+    ] {
+        assert_one(&layout(source), "place inherent impl `T`");
+    }
+
+    let split = "struct T; impl T {} struct Other;\nimpl T {}";
+    let errors = layout(split);
+    assert_one(&errors, "place inherent impl `T`");
+    assert!(errors[0].starts_with("src/lib.rs:2:1:"), "{errors:?}");
 }
 
 #[test]
@@ -478,10 +570,11 @@ fn inherent_impls_order_their_own_methods_and_trail_test_items() {
     let errors = layout(source);
     assert_eq!(errors.len(), 3);
     assert!(errors[0].contains("end of the inherent impl"));
-    assert!(errors[1].contains("visible methods"));
+    assert!(errors[1].contains("order methods by visibility"));
     assert!(errors[2].contains("end of the inherent impl"));
 
     let source = r#"
+        struct S;
         impl S {
             fn helper() {}
             #[cfg(test)] pub fn fixture() {}

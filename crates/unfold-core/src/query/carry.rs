@@ -42,6 +42,19 @@ pub struct CarryPoint {
     pub implied_yield: Option<f64>,
 }
 
+impl CarryPoint {
+    fn forward_only(maturity: f64, forward: f64) -> Self {
+        Self {
+            maturity,
+            forward,
+            discount_factor: None,
+            prepaid_forward: None,
+            zero_rate: None,
+            implied_yield: None,
+        }
+    }
+}
+
 /// Treatment of inferred dividends between listed spot expiries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DividendPolicy {
@@ -63,19 +76,6 @@ pub struct CarryQuery<'a> {
     pub delivery: Option<&'a str>,
     /// Only affects linear spot contracts.
     pub dividends: DividendPolicy,
-}
-
-impl CarryPoint {
-    fn forward_only(maturity: f64, forward: f64) -> Self {
-        Self {
-            maturity,
-            forward,
-            discount_factor: None,
-            prepaid_forward: None,
-            zero_rate: None,
-            implied_yield: None,
-        }
-    }
 }
 
 /// Interpolate with smooth dividends and no explicit delivery.

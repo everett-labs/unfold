@@ -479,8 +479,6 @@ impl Expiry {
     }
 }
 
-impl_common_expiry_pymethods!(Expiry);
-
 #[pymethods]
 impl Expiry {
     /// The input label for this expiry, or None if no label was supplied.
@@ -555,6 +553,8 @@ impl Expiry {
     }
 }
 
+impl_common_expiry_pymethods!(Expiry);
+
 self_cell!(
     struct ExpiryCell {
         owner: Surface,
@@ -586,8 +586,6 @@ impl InterpolatedExpiry {
     }
 }
 
-impl_common_expiry_pymethods!(InterpolatedExpiry);
-
 #[pymethods]
 impl InterpolatedExpiry {
     /// Carry interpolated at this maturity.
@@ -596,6 +594,8 @@ impl InterpolatedExpiry {
         carry_point(py, self.view().carry())
     }
 }
+
+impl_common_expiry_pymethods!(InterpolatedExpiry);
 
 fn carry_point(py: Python<'_>, point: unfold_core::CarryPoint) -> PyResult<Bound<'_, PyAny>> {
     let fields = pythonize(py, &CarryPoint::from(point))?.cast_into::<PyDict>()?;

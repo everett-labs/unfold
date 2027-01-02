@@ -87,6 +87,11 @@ impl<'a> TreeMarket<'a> {
         }
     }
 
+    pub(crate) fn tangent_for_expiry(&self, j: usize, min_steps: usize) -> Tangent {
+        let tree = self.for_expiry(j, min_steps);
+        Tangent::from_carry(self.carry, j, self.schedule(j), tree)
+    }
+
     pub(super) fn pricing_tree(surface: PricingSurface<'_>, j: usize) -> ExerciseTree {
         let carry = surface.carry;
         let group = carry.calendar.group_of(j);
@@ -99,11 +104,6 @@ impl<'a> TreeMarket<'a> {
             surface.min_tree_steps,
             surface.mode,
         )
-    }
-
-    pub(crate) fn tangent_for_expiry(&self, j: usize, min_steps: usize) -> Tangent {
-        let tree = self.for_expiry(j, min_steps);
-        Tangent::from_carry(self.carry, j, self.schedule(j), tree)
     }
 
     // Calibration uses the same grid here and in tangent_for_expiry.

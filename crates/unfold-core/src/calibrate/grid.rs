@@ -76,18 +76,18 @@ pub(super) fn coarse_body(w: f64, strikes: &[f64]) -> bool {
             .any(|p| p[0] <= 0. && p[1] >= 0. && p[1] - p[0] >= 0.5 * w)
 }
 
-pub(super) struct DeliveryGrid {
-    left: f64,
-    right: f64,
-    power: f64,
-    rate: f64,
-}
-
 #[derive(Clone)]
 pub(super) struct Grid {
     pub(super) knots: Vec<f64>,
     pub(super) power: f64,
     pub(super) rate: f64,
+}
+
+pub(super) struct DeliveryGrid {
+    left: f64,
+    right: f64,
+    power: f64,
+    rate: f64,
 }
 
 impl DeliveryGrid {

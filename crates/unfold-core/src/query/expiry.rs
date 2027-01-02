@@ -54,27 +54,6 @@ use crate::support::error::Result;
 use crate::support::error::non_negative;
 use crate::support::error::positive;
 
-#[derive(Clone, Copy)]
-pub(crate) struct ExpiryView<'a> {
-    surface: QuerySurface<'a>,
-    index: usize,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct InterpolatedExpiryView<'a> {
-    source: Source<'a>,
-    carry: CarryPoint,
-}
-
-impl fmt::Debug for InterpolatedExpiryView<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("InterpolatedExpiry")
-            .field("source", &self.source)
-            .field("carry", &self.carry)
-            .finish()
-    }
-}
-
 pub(crate) fn listed_expiry<'a>(view: QuerySurface<'a>, index: usize) -> Option<ExpiryView<'a>> {
     (index < view.n_expiries()).then_some(ExpiryView {
         surface: view,
@@ -236,6 +215,12 @@ macro_rules! smile_queries {
     };
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ExpiryView<'a> {
+    surface: QuerySurface<'a>,
+    index: usize,
+}
+
 impl<'a> ExpiryView<'a> {
     pub(crate) fn label(&self) -> Option<&'a str> {
         self.surface.carry.expiries[self.index].as_deref()
@@ -332,6 +317,21 @@ impl fmt::Debug for ExpiryView<'_> {
             .field("maturity", &self.maturity())
             .field("forward", &self.forward())
             .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct InterpolatedExpiryView<'a> {
+    source: Source<'a>,
+    carry: CarryPoint,
+}
+
+impl fmt::Debug for InterpolatedExpiryView<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InterpolatedExpiry")
+            .field("source", &self.source)
+            .field("carry", &self.carry)
+            .finish()
     }
 }
 
@@ -594,6 +594,21 @@ enum Mixture<'a> {
     },
 }
 
+impl<'a> Mixture<'a> {
+    fn components(self) -> impl Iterator<Item = (f64, ExpiryView<'a>)> {
+        match self {
+            Self::Fitted(e) => [Some((1., e)), None],
+            Self::Blended { lo, hi, weight, .. } => [Some((1. - weight, lo)), Some((weight, hi))],
+        }
+        .into_iter()
+        .flatten()
+    }
+
+    fn blend(self, f: impl Fn(ExpiryView<'a>) -> f64) -> f64 {
+        self.components().map(|(w, e)| w * f(e)).sum()
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Source<'a> {
     Mixture(Mixture<'a>),
@@ -621,20 +636,5 @@ impl Source<'_> {
             Self::Mixture(Mixture::Blended { forward, .. }) => forward,
             Self::Contracted(c) => c.forward,
         }
-    }
-}
-
-impl<'a> Mixture<'a> {
-    fn components(self) -> impl Iterator<Item = (f64, ExpiryView<'a>)> {
-        match self {
-            Self::Fitted(e) => [Some((1., e)), None],
-            Self::Blended { lo, hi, weight, .. } => [Some((1. - weight, lo)), Some((weight, hi))],
-        }
-        .into_iter()
-        .flatten()
-    }
-
-    fn blend(self, f: impl Fn(ExpiryView<'a>) -> f64) -> f64 {
-        self.components().map(|(w, e)| w * f(e)).sum()
     }
 }

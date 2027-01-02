@@ -119,28 +119,6 @@ impl Segment<'_> {
     }
 }
 
-impl Domain<'_> {
-    // Transport local displacements without rounding the two endpoints.
-    fn offset(self, center: Center, a: Ratio) -> impl Fn(f64) -> f64 {
-        move |dx| match self {
-            Self::Displayed if matches!(center.axis, Axis::Log) => {
-                center.offset(a) + (dx / a.0).ln_1p()
-            }
-            Self::Displayed => center.offset(a) + dx,
-            Self::Spline(t) if matches!(center.axis, Axis::Log) => {
-                let offset = t.log_x(a) - center.origin.0.ln() - center.displacement;
-                offset + t.s * (dx / a.0).ln_1p()
-            }
-            Self::Spline(t) => {
-                let log_start = t.log_x(a);
-                let start = Ratio(log_start.exp());
-                center.offset_from_log(start, log_start)
-                    + start.0 * (t.s * (dx / a.0).ln_1p()).exp_m1()
-            }
-        }
-    }
-}
-
 // Both t = k ln(b/x) and t = k(x-a) have unit exponential density.
 // Map [0, limit] to [0, end] via t/(1+t), including an infinite limit.
 // f(t) must grow sub-exponentially so zero weight safely handles underflow as t → ∞.
@@ -191,6 +169,28 @@ pub(super) fn integrate(f: impl Fn(f64) -> f64) -> Result<f64> {
         )));
     }
     Ok(result.value)
+}
+
+impl Domain<'_> {
+    // Transport local displacements without rounding the two endpoints.
+    fn offset(self, center: Center, a: Ratio) -> impl Fn(f64) -> f64 {
+        move |dx| match self {
+            Self::Displayed if matches!(center.axis, Axis::Log) => {
+                center.offset(a) + (dx / a.0).ln_1p()
+            }
+            Self::Displayed => center.offset(a) + dx,
+            Self::Spline(t) if matches!(center.axis, Axis::Log) => {
+                let offset = t.log_x(a) - center.origin.0.ln() - center.displacement;
+                offset + t.s * (dx / a.0).ln_1p()
+            }
+            Self::Spline(t) => {
+                let log_start = t.log_x(a);
+                let start = Ratio(log_start.exp());
+                center.offset_from_log(start, log_start)
+                    + start.0 * (t.s * (dx / a.0).ln_1p()).exp_m1()
+            }
+        }
+    }
 }
 
 #[cfg(test)]

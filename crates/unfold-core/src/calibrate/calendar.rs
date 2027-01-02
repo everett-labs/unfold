@@ -23,14 +23,14 @@ use crate::ir::chain::DeliveryPair;
 use crate::ir::spline::CallSpline;
 use crate::pricing::calendar::violations;
 
-pub(super) struct Refinement {
-    rows: BTreeMap<(DeliveryPair, u64), Source>,
-    refresh: bool,
-}
-
 pub(super) struct Separation {
     pub(super) violations: usize,
     pub(super) additions: Vec<CalendarCut>,
+}
+
+pub(super) struct Refinement {
+    rows: BTreeMap<(DeliveryPair, u64), Source>,
+    refresh: bool,
 }
 
 impl Refinement {

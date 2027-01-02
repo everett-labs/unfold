@@ -101,10 +101,10 @@ fn facade_exports_match_the_defining_path_and_visibility() {
     "#;
     let definitions = r#"
         pub struct Settings;
-        pub(crate) struct ResultData;
-        pub(super) fn helper() {}
         pub struct Internal;
+        pub(crate) struct ResultData;
         pub(crate) static UNLISTED: u8 = 0;
+        pub(super) fn helper() {}
         mod nested { pub struct Settings; }
         #[cfg(test)] pub fn gated_only() {}
     "#;

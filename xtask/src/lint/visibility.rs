@@ -266,16 +266,6 @@ impl Production {
     }
 }
 
-impl Context<'_> {
-    fn resolve_type(&self, path: &Path) -> Option<Key> {
-        if path.leading_colon.is_some() {
-            return None;
-        }
-        let key = resolve_path(&self.module_path, &path_segments(path));
-        self.index.resolve(key, false)
-    }
-}
-
 impl CrateIndex {
     // An external module may be declared without its source in a partial scan.
     pub(super) fn is_type(&self, target: &[String]) -> Option<bool> {
@@ -305,6 +295,16 @@ impl CrateIndex {
             key.splice(..len, target.iter().cloned());
         }
         None
+    }
+}
+
+impl Context<'_> {
+    fn resolve_type(&self, path: &Path) -> Option<Key> {
+        if path.leading_colon.is_some() {
+            return None;
+        }
+        let key = resolve_path(&self.module_path, &path_segments(path));
+        self.index.resolve(key, false)
     }
 }
 
@@ -353,16 +353,6 @@ fn live_member_visibility(item: &ImplItem) -> Option<&Visibility> {
     (!is_test_only(attrs)).then_some(vis)
 }
 
-// Visit only the interface. A field or inherent member can expose a
-// dependency no further than both its own visibility and its owner's.
-struct Signature<'a, 'p> {
-    production: &'p mut Production,
-    ctx: &'a Context<'a>,
-    limit: Scope,
-    inherited: bool,
-    owner: Option<Key>,
-}
-
 macro_rules! live_nodes {
     ($($method:ident($ty:ty, $node:ident) => $attrs:expr),+ $(,)?) => {
         $(
@@ -373,6 +363,16 @@ macro_rules! live_nodes {
             }
         )+
     };
+}
+
+// Visit only the interface. A field or inherent member can expose a
+// dependency no further than both its own visibility and its owner's.
+struct Signature<'a, 'p> {
+    production: &'p mut Production,
+    ctx: &'a Context<'a>,
+    limit: Scope,
+    inherited: bool,
+    owner: Option<Key>,
 }
 
 impl<'ast> Visit<'ast> for Signature<'_, '_> {

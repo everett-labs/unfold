@@ -124,6 +124,11 @@ type WorkspaceModules = BTreeMap<String, BTreeSet<Key>>;
 
 type Names = BTreeMap<String, BTreeSet<String>>;
 
+enum ImportTarget {
+    Crate(Key),
+    Alias(Option<Key>),
+}
+
 #[derive(Default)]
 struct CrateIndex {
     crate_name: String,
@@ -139,11 +144,6 @@ struct CrateIndex {
     layer_traits: Names,
     layer_imports: Names,
     production: RefCell<Production>,
-}
-
-enum ImportTarget {
-    Crate(Key),
-    Alias(Option<Key>),
 }
 
 impl CrateIndex {

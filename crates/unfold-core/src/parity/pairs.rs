@@ -262,60 +262,7 @@ impl ParitySlice {
     fn has_observation(&self) -> bool {
         active_pairs(&self.pairs).next().is_some() || self.published.is_some_and(|a| a.is_active())
     }
-}
 
-pub(super) const FULL_WEIGHT: f64 = 5000.0;
-
-#[derive(Clone, Copy)]
-pub(super) struct ForwardAnchor {
-    pub(super) price: f64,
-    pub(super) weight: f64,
-}
-
-impl ForwardAnchor {
-    fn is_active(&self) -> bool {
-        self.weight > 0.0
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct Interval {
-    pub(super) pair_tick: f64,
-    pub(super) strike: f64,
-    pub(super) lower: Option<f64>,
-    pub(super) upper: Option<f64>,
-    pub(super) midpoint: Option<f64>,
-    pub(super) spread: f64,
-    pub(super) uncertainty: f64,
-    pub(super) risk: f64,
-    pub(super) time_value: f64,
-    pub(super) reliability: f64,
-}
-
-impl Interval {
-    fn is_active(&self) -> bool {
-        self.reliability > 0.0
-    }
-
-    // Unbounded ends participate in intersections but never generate sweep edges.
-    fn lo(&self) -> f64 {
-        self.lower.unwrap_or(f64::NEG_INFINITY)
-    }
-
-    fn hi(&self) -> f64 {
-        self.upper.unwrap_or(f64::INFINITY)
-    }
-
-    fn prepaid(&self, discount: f64) -> Option<f64> {
-        self.midpoint.map(|m| m + discount * self.strike)
-    }
-
-    fn observed(&self, d: f64) -> Option<(f64, f64)> {
-        Some((self.strike, self.midpoint? / d))
-    }
-}
-
-impl ParitySlice {
     /// A dividend shifts all prepaid prices together. Only disagreement
     /// within the same expiry can reduce a pair's influence.
     fn from_screen(
@@ -473,6 +420,57 @@ impl ParitySlice {
             *gap += confidence * broad * (central_gap - *gap);
         }
         (gaps, resolution)
+    }
+}
+
+pub(super) const FULL_WEIGHT: f64 = 5000.0;
+
+#[derive(Clone, Copy)]
+pub(super) struct ForwardAnchor {
+    pub(super) price: f64,
+    pub(super) weight: f64,
+}
+
+impl ForwardAnchor {
+    fn is_active(&self) -> bool {
+        self.weight > 0.0
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Interval {
+    pub(super) pair_tick: f64,
+    pub(super) strike: f64,
+    pub(super) lower: Option<f64>,
+    pub(super) upper: Option<f64>,
+    pub(super) midpoint: Option<f64>,
+    pub(super) spread: f64,
+    pub(super) uncertainty: f64,
+    pub(super) risk: f64,
+    pub(super) time_value: f64,
+    pub(super) reliability: f64,
+}
+
+impl Interval {
+    fn is_active(&self) -> bool {
+        self.reliability > 0.0
+    }
+
+    // Unbounded ends participate in intersections but never generate sweep edges.
+    fn lo(&self) -> f64 {
+        self.lower.unwrap_or(f64::NEG_INFINITY)
+    }
+
+    fn hi(&self) -> f64 {
+        self.upper.unwrap_or(f64::INFINITY)
+    }
+
+    fn prepaid(&self, discount: f64) -> Option<f64> {
+        self.midpoint.map(|m| m + discount * self.strike)
+    }
+
+    fn observed(&self, d: f64) -> Option<(f64, f64)> {
+        Some((self.strike, self.midpoint? / d))
     }
 }
 

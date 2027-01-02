@@ -351,19 +351,19 @@ fn live_pairs(chain: &PreparedChain<'_>, expiry_index: usize) -> Vec<LivePair> {
         .collect()
 }
 
+struct CounterfactualOutcome {
+    level: ConfidenceLevel,
+    reasons: Vec<ConfidenceReason>,
+    suspect_strike: Option<SuspectStrike>,
+    sensitivity: Option<CounterfactualSensitivity>,
+}
+
 struct CounterfactualContext<'a> {
     input: &'a OptionChain,
     chain: &'a PreparedChain<'a>,
     surface: QuerySurface<'a>,
     cfg: &'a FitConfig,
     anchor: Option<Anchor<'a>>,
-}
-
-struct CounterfactualOutcome {
-    level: ConfidenceLevel,
-    reasons: Vec<ConfidenceReason>,
-    suspect_strike: Option<SuspectStrike>,
-    sensitivity: Option<CounterfactualSensitivity>,
 }
 
 impl CounterfactualContext<'_> {

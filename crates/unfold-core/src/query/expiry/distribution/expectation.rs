@@ -234,6 +234,10 @@ const DEFAULT_MAX_EVALUATIONS: usize = 100_000;
 const RULE_NODES: usize = 15;
 const TAIL: [(f64, f64); 4] = [(0.5, 1.), (0.25, 0.5), (0.125, 0.25), (0., 0.125)];
 
+fn log_add_exp(a: f64, b: f64) -> f64 {
+    a.max(b) + (-(a - b).abs()).exp().ln_1p()
+}
+
 // Each map integrates a conditional law on the open unit interval. Shallow
 // powers need separate maps near the join where a price can change by orders
 // of magnitude within a tiny fraction of the exponential probability.
@@ -246,10 +250,6 @@ struct Map<'a> {
     q: i32,
     lower_break: Option<f64>,
     upper_break: Option<f64>,
-}
-
-fn log_add_exp(a: f64, b: f64) -> f64 {
-    a.max(b) + (-(a - b).abs()).exp().ln_1p()
 }
 
 impl<'a> Map<'a> {
@@ -325,14 +325,6 @@ impl<'a> Map<'a> {
         };
         (x, jacobian)
     }
-}
-
-#[derive(Clone, Copy)]
-struct Panel<'a> {
-    map: Map<'a>,
-    lo: f64,
-    hi: f64,
-    tol: Tolerances,
 }
 
 #[derive(Clone, Copy)]
@@ -437,6 +429,14 @@ fn anchor_ulp(anchor: f64, scale: f64) -> f64 {
     } else {
         relative
     }
+}
+
+#[derive(Clone, Copy)]
+struct Panel<'a> {
+    map: Map<'a>,
+    lo: f64,
+    hi: f64,
+    tol: Tolerances,
 }
 
 impl<'a> Panel<'a> {

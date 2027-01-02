@@ -17,6 +17,48 @@
 use crate::contract::ContractSpec;
 use crate::ir::chain::DeliveryCalendar;
 
+/// How a forward at one fitted maturity was obtained.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CarrySource {
+    /// Joint fit across maturities for linear contracts.
+    JointFit {
+        /// Number of call/put pairs used at this maturity, possibly zero.
+        parity_pairs: usize,
+        /// Penalty weight on the published futures price. Zero disables the penalty.
+        /// Absent when no futures price was supplied.
+        public_forward_weight: Option<f64>,
+    },
+    /// Published forward used directly for an inverse contract.
+    PublicForward,
+    /// Inverse call/put parity, C - P = 1 - K/F.
+    InverseParity,
+    /// Missing inverse forward filled by log-linear interpolation.
+    Interpolated,
+    /// Missing inverse forward filled from the nearest endpoint.
+    FlatExtrapolation,
+    /// Supplied spot reference used when a delivery or inverse chain lacks direct anchors.
+    SpotReference,
+}
+
+/// Discrete dividends inferred between successive expiry dates.
+///
+/// A window can aggregate several payments. Times are in years from the snapshot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImpliedDividend {
+    /// Previous maturity, or zero for the first window.
+    pub earliest: f64,
+    /// Maturity ending the window.
+    pub latest: f64,
+    /// Ex-dividend time in years. Defaults to the window midpoint when no
+    /// declared ex-date is supplied for the window.
+    pub estimated_time: f64,
+    /// Fitted present value of all discrete dividends in this window.
+    pub present_value: f64,
+    /// Present value divided by the log-linearly interpolated discount factor at
+    /// [`estimated_time`](Self::estimated_time).
+    pub estimated_cash: f64,
+}
+
 /// Fitted carry curves and pricing inputs in maturity order.
 #[derive(Debug, Clone)]
 pub(crate) struct Carry {
@@ -134,29 +176,6 @@ impl Carry {
     }
 }
 
-/// How a forward at one fitted maturity was obtained.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum CarrySource {
-    /// Joint fit across maturities for linear contracts.
-    JointFit {
-        /// Number of call/put pairs used at this maturity, possibly zero.
-        parity_pairs: usize,
-        /// Penalty weight on the published futures price. Zero disables the penalty.
-        /// Absent when no futures price was supplied.
-        public_forward_weight: Option<f64>,
-    },
-    /// Published forward used directly for an inverse contract.
-    PublicForward,
-    /// Inverse call/put parity, C - P = 1 - K/F.
-    InverseParity,
-    /// Missing inverse forward filled by log-linear interpolation.
-    Interpolated,
-    /// Missing inverse forward filled from the nearest endpoint.
-    FlatExtrapolation,
-    /// Supplied spot reference used when a delivery or inverse chain lacks direct anchors.
-    SpotReference,
-}
-
 /// Discrete dividends inferred from a linear spot option chain.
 #[derive(Debug, Clone)]
 pub(crate) struct DividendSchedule {
@@ -182,23 +201,4 @@ impl DividendSchedule {
         debug_assert_eq!(self.cumulative.len(), n);
         debug_assert_eq!(self.published.len(), n);
     }
-}
-
-/// Discrete dividends inferred between successive expiry dates.
-///
-/// A window can aggregate several payments. Times are in years from the snapshot.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ImpliedDividend {
-    /// Previous maturity, or zero for the first window.
-    pub earliest: f64,
-    /// Maturity ending the window.
-    pub latest: f64,
-    /// Ex-dividend time in years. Defaults to the window midpoint when no
-    /// declared ex-date is supplied for the window.
-    pub estimated_time: f64,
-    /// Fitted present value of all discrete dividends in this window.
-    pub present_value: f64,
-    /// Present value divided by the log-linearly interpolated discount factor at
-    /// [`estimated_time`](Self::estimated_time).
-    pub estimated_cash: f64,
 }

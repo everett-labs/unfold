@@ -84,26 +84,6 @@ pub(crate) enum CommandFuzz {
     },
 }
 
-#[derive(Args)]
-pub(crate) struct Run {
-    #[arg(value_enum, default_value = "structured_surface")]
-    target: TargetArg,
-    #[arg(long, default_value_t = 60)]
-    seconds: u64,
-    #[arg(long, default_value_t = (parallelism() / 2).clamp(1, 8))]
-    workers: usize,
-    #[arg(long, default_value_t = 60)]
-    timeout: u64,
-    #[arg(long, default_value_t = 2048)]
-    max_len: usize,
-    /// Resident memory limit per libFuzzer worker in MB.
-    #[arg(long, default_value_t = 2048)]
-    rss_limit_mb: usize,
-    /// Leave empty corpora unseeded.
-    #[arg(long)]
-    no_seed: bool,
-}
-
 impl CommandFuzz {
     pub(crate) fn run(self) {
         match self {
@@ -146,6 +126,26 @@ impl CommandFuzz {
             }
         }
     }
+}
+
+#[derive(Args)]
+pub(crate) struct Run {
+    #[arg(value_enum, default_value = "structured_surface")]
+    target: TargetArg,
+    #[arg(long, default_value_t = 60)]
+    seconds: u64,
+    #[arg(long, default_value_t = (parallelism() / 2).clamp(1, 8))]
+    workers: usize,
+    #[arg(long, default_value_t = 60)]
+    timeout: u64,
+    #[arg(long, default_value_t = 2048)]
+    max_len: usize,
+    /// Resident memory limit per libFuzzer worker in MB.
+    #[arg(long, default_value_t = 2048)]
+    rss_limit_mb: usize,
+    /// Leave empty corpora unseeded.
+    #[arg(long)]
+    no_seed: bool,
 }
 
 impl Run {

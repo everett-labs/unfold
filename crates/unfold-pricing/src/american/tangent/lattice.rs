@@ -54,14 +54,6 @@ pub(super) struct Earlier {
     pub(super) payments: Vec<f64>,
 }
 
-pub(super) struct TangentLattice {
-    pub(super) spot_adjoint: Option<SpotAdjoint>,
-    pub(super) escrowed_spot: Jet,
-    min_log_jump: Jet,
-    pub(super) steps: Vec<TangentStep>,
-    pub(super) earlier: Vec<DiscountPath>,
-}
-
 /// Log-discount slopes for one independent earlier delivery knot.
 /// Separate from Jet so its size stays fixed for every tree.
 pub(super) struct DiscountPath {
@@ -129,6 +121,14 @@ pub(super) struct Node {
     pub(super) spot: Jet,
     pub(super) american: Jet,
     pub(super) european: Jet,
+}
+
+pub(super) struct TangentLattice {
+    pub(super) spot_adjoint: Option<SpotAdjoint>,
+    pub(super) escrowed_spot: Jet,
+    min_log_jump: Jet,
+    pub(super) steps: Vec<TangentStep>,
+    pub(super) earlier: Vec<DiscountPath>,
 }
 
 impl TangentLattice {

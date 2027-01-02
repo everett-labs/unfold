@@ -227,45 +227,6 @@ fn deserialize_spec<'de, D: serde::Deserializer<'de>>(
     .map_err(|err| DeError::custom(err.message()))
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ExpirySnapshot {
-    #[serde(serialize_with = "serialize_finite")]
-    maturity: f64,
-    label: Option<String>,
-    delivery: Option<String>,
-    quote_selection: SnapshotQuoteSelection,
-    #[serde(serialize_with = "serialize_finite")]
-    forward: f64,
-    #[serde(serialize_with = "serialize_finite")]
-    prepaid_forward: Option<f64>,
-    #[serde(serialize_with = "serialize_finite")]
-    discount_factor: Option<f64>,
-    #[serde(serialize_with = "serialize_finite")]
-    dividend_pv_step: Option<f64>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "serialize_finite"
-    )]
-    dividend_ex_time: Option<f64>,
-    carry_source: SnapshotCarrySource,
-    #[serde(serialize_with = "serialize_finite")]
-    width: f64,
-    #[serde(serialize_with = "serialize_range")]
-    quoted_strike_range: Option<(f64, f64)>,
-    #[serde(serialize_with = "serialize_values")]
-    breakpoints: Vec<f64>,
-    #[serde(serialize_with = "serialize_finite")]
-    left_tail_alpha: f64,
-    #[serde(serialize_with = "serialize_finite")]
-    right_tail_lambda: f64,
-    #[serde(serialize_with = "serialize_finite")]
-    left_tail_put: f64,
-    #[serde(serialize_with = "serialize_values")]
-    controls: Vec<f64>,
-}
-
 fn serialize_range<S: Serializer>(
     range: &Option<(f64, f64)>,
     serializer: S,
@@ -319,6 +280,45 @@ impl From<CarrySource> for SnapshotCarrySource {
             CarrySource::SpotReference => Self::SpotReference {},
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExpirySnapshot {
+    #[serde(serialize_with = "serialize_finite")]
+    maturity: f64,
+    label: Option<String>,
+    delivery: Option<String>,
+    quote_selection: SnapshotQuoteSelection,
+    #[serde(serialize_with = "serialize_finite")]
+    forward: f64,
+    #[serde(serialize_with = "serialize_finite")]
+    prepaid_forward: Option<f64>,
+    #[serde(serialize_with = "serialize_finite")]
+    discount_factor: Option<f64>,
+    #[serde(serialize_with = "serialize_finite")]
+    dividend_pv_step: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_finite"
+    )]
+    dividend_ex_time: Option<f64>,
+    carry_source: SnapshotCarrySource,
+    #[serde(serialize_with = "serialize_finite")]
+    width: f64,
+    #[serde(serialize_with = "serialize_range")]
+    quoted_strike_range: Option<(f64, f64)>,
+    #[serde(serialize_with = "serialize_values")]
+    breakpoints: Vec<f64>,
+    #[serde(serialize_with = "serialize_finite")]
+    left_tail_alpha: f64,
+    #[serde(serialize_with = "serialize_finite")]
+    right_tail_lambda: f64,
+    #[serde(serialize_with = "serialize_finite")]
+    left_tail_put: f64,
+    #[serde(serialize_with = "serialize_values")]
+    controls: Vec<f64>,
 }
 
 impl ExpirySnapshot {

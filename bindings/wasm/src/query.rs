@@ -36,6 +36,25 @@ use unfold_core::Surface;
 use crate::encode;
 use crate::invalid;
 
+// Keep only the last interpolation per surface so repeated queries share
+// the short-end contraction without retaining every maturity a slider visits.
+self_cell!(
+    pub(super) struct CachedSurface {
+        owner: Surface,
+        #[not_covariant]
+        dependent: Cache,
+    }
+);
+
+impl From<Surface> for CachedSurface {
+    fn from(surface: Surface) -> Self {
+        Self::new(surface, |s| Cache {
+            pricers: s.expiries().map(|_| None).collect(),
+            interpolated: None,
+        })
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(transparent)]
 pub(super) struct Query(Operation);
@@ -103,25 +122,6 @@ pub(super) enum Probability {
     ProbBetween(f64, f64),
     QuotedMass,
     Quantile(f64),
-}
-
-// Keep only the last interpolation per surface so repeated queries share
-// the short-end contraction without retaining every maturity a slider visits.
-self_cell!(
-    pub(super) struct CachedSurface {
-        owner: Surface,
-        #[not_covariant]
-        dependent: Cache,
-    }
-);
-
-impl From<Surface> for CachedSurface {
-    fn from(surface: Surface) -> Self {
-        Self::new(surface, |s| Cache {
-            pricers: s.expiries().map(|_| None).collect(),
-            interpolated: None,
-        })
-    }
 }
 
 impl CachedSurface {
@@ -267,12 +267,6 @@ struct InterpolatedSummary<'a> {
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]
-struct Settings {
-    coordinate: Strike,
-    min_tree_steps: Option<TreeSteps>,
-}
-
-#[derive(Clone, Copy, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 enum Strike {
     Price,
@@ -305,6 +299,12 @@ enum PriceQuery {
     Prices(Vec<(OptionKind, f64)>),
     EuropeanPrice(OptionKind, f64),
     EarlyExercisePremium(OptionKind, f64),
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+struct Settings {
+    coordinate: Strike,
+    min_tree_steps: Option<TreeSteps>,
 }
 
 impl Settings {

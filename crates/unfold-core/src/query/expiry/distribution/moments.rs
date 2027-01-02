@@ -53,102 +53,6 @@ pub struct Moments {
     pub excess_kurtosis: Option<f64>,
 }
 
-impl<'a> Contraction<'a> {
-    pub(in crate::query::expiry) fn new(
-        expiry: ExpiryView<'a>,
-        maturity: f64,
-        forward: f64,
-    ) -> Result<Self> {
-        let s = (maturity / expiry.maturity()).sqrt();
-        // Keep the O(s) shift when the mean rounds to one.
-        let (delta_sum, total) = Self::power_sum(expiry, s, f64::exp_m1)?;
-        let delta = delta_sum / total;
-        let log_mean = if delta > -0.5 {
-            delta.ln_1p()
-        } else {
-            // Near -1 the difference loses precision instead.
-            let (sum, _) = Self::power_sum(expiry, s, f64::exp)?;
-            (sum / total).ln()
-        };
-        let wing = expiry.wing();
-        let log_end = s * wing.log_end - log_mean;
-        let end = log_end.exp();
-        let k = wing.k / s;
-        let positive = |x: f64| x.is_finite() && x > 0.;
-        if !(positive(s)
-            && positive(total)
-            && log_mean.is_finite()
-            && log_end.is_finite()
-            && positive(end)
-            && positive(k))
-        {
-            bail!(UnfoldError::solver_failure(
-                "invalid contracted distribution"
-            ));
-        }
-        Ok(Self {
-            wing: PowerWing {
-                end: Ratio(end),
-                log_end,
-                k,
-                weight: wing.weight,
-            },
-            expiry,
-            forward,
-            s,
-            total,
-            log_mean,
-        })
-    }
-
-    // Integrate only the OTM side. Relative to the inverse strike the
-    // absolute payoff is x |exp(s log(z / h(x))) - 1|.
-    pub(in crate::query::expiry) fn time_value(self, x: Ratio) -> Result<f64> {
-        let log_x = x.0.ln();
-        if log_x <= self.wing.log_end {
-            let put = self.wing.below_log(log_x) / self.total * (x.0 / (self.wing.k + 1.));
-            return Ok(put - (x.0 - 1.).max(0.));
-        }
-        let strike = self.spline_bound(x);
-        if strike == Ratio::INFINITY {
-            return Ok(0.);
-        }
-        let (low, high) = if x.0 <= 1. {
-            (Ratio::ZERO, strike)
-        } else {
-            (strike, Ratio::INFINITY)
-        };
-        let mut premium = 0.;
-        for piece in self.expiry.pieces(low, high) {
-            let mass = piece.mass();
-            if mass > 0. {
-                premium += mass
-                    * Segment::displayed(piece)
-                        .centered(Center::log(strike), |y| (self.s * y).exp_m1().abs())?;
-            }
-        }
-        Ok(x.0 * (premium / self.total))
-    }
-
-    fn power_sum(expiry: ExpiryView<'_>, s: f64, exp: impl Fn(f64) -> f64) -> Result<(f64, f64)> {
-        let mut total = 0.;
-        let mut sum = 0.;
-        for piece in expiry.pieces(Ratio::ZERO, Ratio::INFINITY) {
-            let mass = piece.checked_mass()?;
-            if mass > 0. {
-                let mean = match piece.shape {
-                    Shape::Power(k, _, log_b, _) => exp(s * log_b - (s / k).ln_1p()),
-                    _ => Segment::displayed(piece)
-                        .centered(Center::log(Ratio(1.)), |y| exp(s * y))?,
-                };
-                sum += mass * mean;
-            }
-            total += mass;
-        }
-        Ok((sum, total))
-    }
-}
-
 impl<'a> DistributionView<'a> {
     pub(crate) fn mean(&self) -> Result<f64> {
         if let Some(mean) = self.known_mean() {
@@ -592,6 +496,102 @@ impl<'a> DistributionView<'a> {
             Peak::Attained(x) => Some(x),
             Peak::Unattained | Peak::OpenPlateau => None,
         })
+    }
+}
+
+impl<'a> Contraction<'a> {
+    pub(in crate::query::expiry) fn new(
+        expiry: ExpiryView<'a>,
+        maturity: f64,
+        forward: f64,
+    ) -> Result<Self> {
+        let s = (maturity / expiry.maturity()).sqrt();
+        // Keep the O(s) shift when the mean rounds to one.
+        let (delta_sum, total) = Self::power_sum(expiry, s, f64::exp_m1)?;
+        let delta = delta_sum / total;
+        let log_mean = if delta > -0.5 {
+            delta.ln_1p()
+        } else {
+            // Near -1 the difference loses precision instead.
+            let (sum, _) = Self::power_sum(expiry, s, f64::exp)?;
+            (sum / total).ln()
+        };
+        let wing = expiry.wing();
+        let log_end = s * wing.log_end - log_mean;
+        let end = log_end.exp();
+        let k = wing.k / s;
+        let positive = |x: f64| x.is_finite() && x > 0.;
+        if !(positive(s)
+            && positive(total)
+            && log_mean.is_finite()
+            && log_end.is_finite()
+            && positive(end)
+            && positive(k))
+        {
+            bail!(UnfoldError::solver_failure(
+                "invalid contracted distribution"
+            ));
+        }
+        Ok(Self {
+            wing: PowerWing {
+                end: Ratio(end),
+                log_end,
+                k,
+                weight: wing.weight,
+            },
+            expiry,
+            forward,
+            s,
+            total,
+            log_mean,
+        })
+    }
+
+    // Integrate only the OTM side. Relative to the inverse strike the
+    // absolute payoff is x |exp(s log(z / h(x))) - 1|.
+    pub(in crate::query::expiry) fn time_value(self, x: Ratio) -> Result<f64> {
+        let log_x = x.0.ln();
+        if log_x <= self.wing.log_end {
+            let put = self.wing.below_log(log_x) / self.total * (x.0 / (self.wing.k + 1.));
+            return Ok(put - (x.0 - 1.).max(0.));
+        }
+        let strike = self.spline_bound(x);
+        if strike == Ratio::INFINITY {
+            return Ok(0.);
+        }
+        let (low, high) = if x.0 <= 1. {
+            (Ratio::ZERO, strike)
+        } else {
+            (strike, Ratio::INFINITY)
+        };
+        let mut premium = 0.;
+        for piece in self.expiry.pieces(low, high) {
+            let mass = piece.mass();
+            if mass > 0. {
+                premium += mass
+                    * Segment::displayed(piece)
+                        .centered(Center::log(strike), |y| (self.s * y).exp_m1().abs())?;
+            }
+        }
+        Ok(x.0 * (premium / self.total))
+    }
+
+    fn power_sum(expiry: ExpiryView<'_>, s: f64, exp: impl Fn(f64) -> f64) -> Result<(f64, f64)> {
+        let mut total = 0.;
+        let mut sum = 0.;
+        for piece in expiry.pieces(Ratio::ZERO, Ratio::INFINITY) {
+            let mass = piece.checked_mass()?;
+            if mass > 0. {
+                let mean = match piece.shape {
+                    Shape::Power(k, _, log_b, _) => exp(s * log_b - (s / k).ln_1p()),
+                    _ => Segment::displayed(piece)
+                        .centered(Center::log(Ratio(1.)), |y| exp(s * y))?,
+                };
+                sum += mass * mean;
+            }
+            total += mass;
+        }
+        Ok((sum, total))
     }
 }
 

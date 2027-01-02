@@ -38,6 +38,18 @@ use crate::query::expiry::Source;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 
+/// One resolved smile point in Delta coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct DeltaPoint {
+    pub basis: DeltaBasis,
+    /// Strike in contract strike units.
+    pub strike: f64,
+    /// Strict annualized Black-76 IV at `strike`.
+    pub iv: f64,
+    /// Achieved signed Black delta recomputed at `(strike, iv)` under `basis`.
+    pub delta: f64,
+}
+
 /// Find a strike matching the target under the specified basis, then verify
 /// the signed delta with the strict IV at the representable strike.
 pub(super) fn resolve(
@@ -158,18 +170,6 @@ pub(super) fn resolve(
         bail!(UnfoldError::solver_failure("strict IV missed delta"));
     }
     Ok(found)
-}
-
-/// One resolved smile point in Delta coordinates.
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
-pub struct DeltaPoint {
-    pub basis: DeltaBasis,
-    /// Strike in contract strike units.
-    pub strike: f64,
-    /// Strict annualized Black-76 IV at `strike`.
-    pub iv: f64,
-    /// Achieved signed Black delta recomputed at `(strike, iv)` under `basis`.
-    pub delta: f64,
 }
 
 impl<'a> Mixture<'a> {
@@ -685,13 +685,13 @@ fn below_join(x: f64, j: f64) -> bool {
     if j < 1. { x < j } else { x <= j }
 }
 
+// Adjacent s endpoints (equal for an exact root), optional join ratio, upward jump.
+struct Candidate(f64, f64, Option<f64>, bool);
+
 struct Query<'a> {
     source: Source<'a>,
     z: f64,
 }
-
-// Adjacent s endpoints (equal for an exact root), optional join ratio, upward jump.
-struct Candidate(f64, f64, Option<f64>, bool);
 
 impl Query<'_> {
     // A join ratio marks the first float after a join, even if another cut coincides.

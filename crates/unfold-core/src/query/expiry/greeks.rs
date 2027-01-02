@@ -31,6 +31,41 @@ use crate::query::expiry::Source;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 
+/// IV-independent Sticky-Moneyness sensitivities derived directly from the
+/// fitted European-equivalent price curve `c(K / F)`.
+///
+/// For fitted and blended expiries, gamma measures price curvature using the
+/// terminal distribution's density tolerance without normalizing by total mass.
+/// Away from tolerance clipping or join residuals, it matches finite differences
+/// under a sticky-moneyness shift of the fitted curve.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct SurfaceGreeks {
+    pub basis: DeltaBasis,
+    pub sticky_moneyness_delta: f64,
+    pub sticky_moneyness_gamma: f64,
+}
+
+impl SurfaceGreeks {
+    fn is_finite(self) -> bool {
+        self.sticky_moneyness_delta.is_finite() && self.sticky_moneyness_gamma.is_finite()
+    }
+}
+
+/// First and second strike derivatives of [`european_price`](crate::Expiry::european_price)
+/// in native contract premium units (`delta`: premium per strike, `gamma`: premium per
+/// strike squared — quote currency for linear contracts, underlying coin units for
+/// inverse contracts). Independent of [`DeltaBasis`].
+///
+/// For fitted and blended expiries, gamma measures price curvature using the
+/// terminal distribution's density tolerance without normalizing by total mass.
+/// Away from tolerance clipping or join residuals, it matches finite differences
+/// of `european_price`.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct DualGreeks {
+    pub delta: f64,
+    pub gamma: f64,
+}
+
 pub(super) fn black(
     scale: GreekScale,
     kind: OptionKind,
@@ -95,26 +130,6 @@ pub(super) struct StickyScale {
     pub(super) multiplier: f64,
     pub(super) underlying: f64,
     weight: f64,
-}
-
-/// IV-independent Sticky-Moneyness sensitivities derived directly from the
-/// fitted European-equivalent price curve `c(K / F)`.
-///
-/// For fitted and blended expiries, gamma measures price curvature using the
-/// terminal distribution's density tolerance without normalizing by total mass.
-/// Away from tolerance clipping or join residuals, it matches finite differences
-/// under a sticky-moneyness shift of the fitted curve.
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
-pub struct SurfaceGreeks {
-    pub basis: DeltaBasis,
-    pub sticky_moneyness_delta: f64,
-    pub sticky_moneyness_gamma: f64,
-}
-
-impl SurfaceGreeks {
-    fn is_finite(self) -> bool {
-        self.sticky_moneyness_delta.is_finite() && self.sticky_moneyness_gamma.is_finite()
-    }
 }
 
 impl StickyScale {
@@ -259,21 +274,6 @@ pub(super) struct StrikeScale {
     pub(super) premium: f64,
     forward: f64,
     weight: f64,
-}
-
-/// First and second strike derivatives of [`european_price`](crate::Expiry::european_price)
-/// in native contract premium units (`delta`: premium per strike, `gamma`: premium per
-/// strike squared — quote currency for linear contracts, underlying coin units for
-/// inverse contracts). Independent of [`DeltaBasis`].
-///
-/// For fitted and blended expiries, gamma measures price curvature using the
-/// terminal distribution's density tolerance without normalizing by total mass.
-/// Away from tolerance clipping or join residuals, it matches finite differences
-/// of `european_price`.
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
-pub struct DualGreeks {
-    pub delta: f64,
-    pub gamma: f64,
 }
 
 impl StrikeScale {

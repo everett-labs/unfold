@@ -77,6 +77,35 @@ impl fmt::Debug for Surface {
 }
 
 impl Surface {
+    /// Number of distinct fitted maturities.
+    pub fn n_expiries(&self) -> usize {
+        self.slices.len()
+    }
+
+    /// Times to expiry in years, in the same order as [`Self::expiries`].
+    /// Returns the same slice as [`CarryCurve::maturities`].
+    pub fn maturities(&self) -> &[f64] {
+        self.carry.maturities()
+    }
+
+    /// Forward prices, rates and dividends in the same expiry order as [`Self::maturities`].
+    pub fn carry(&self) -> &CarryCurve {
+        &self.carry
+    }
+
+    /// Contract conventions used to fit and reprice the chain.
+    pub fn spec(&self) -> ContractSpec {
+        self.carry.data.spec
+    }
+
+    /// Resolved rule for reporting strike ranges and scoring quotes. Returns
+    /// [`QuoteSelection::ContractDefault`] when the rule varies by delivery.
+    /// The default American joint fit considers all listed quotes even
+    /// when only OTM quotes are scored.
+    pub fn quote_selection(&self) -> QuoteSelection {
+        self.view().quote_selection()
+    }
+
     pub(crate) fn new(
         data: FittedSurface,
         cache: QueryCache,
@@ -106,35 +135,6 @@ impl Surface {
             solver_tol: self.solver_tol,
         };
         self.cache.view(data, self.default_min_tree_steps)
-    }
-
-    /// Number of distinct fitted maturities.
-    pub fn n_expiries(&self) -> usize {
-        self.slices.len()
-    }
-
-    /// Times to expiry in years, in the same order as [`Self::expiries`].
-    /// Returns the same slice as [`CarryCurve::maturities`].
-    pub fn maturities(&self) -> &[f64] {
-        self.carry.maturities()
-    }
-
-    /// Forward prices, rates and dividends in the same expiry order as [`Self::maturities`].
-    pub fn carry(&self) -> &CarryCurve {
-        &self.carry
-    }
-
-    /// Contract conventions used to fit and reprice the chain.
-    pub fn spec(&self) -> ContractSpec {
-        self.carry.data.spec
-    }
-
-    /// Resolved rule for reporting strike ranges and scoring quotes. Returns
-    /// [`QuoteSelection::ContractDefault`] when the rule varies by delivery.
-    /// The default American joint fit considers all listed quotes even
-    /// when only OTM quotes are scored.
-    pub fn quote_selection(&self) -> QuoteSelection {
-        self.view().quote_selection()
     }
 }
 

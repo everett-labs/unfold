@@ -113,55 +113,6 @@ pub(crate) enum CashPolicy {
     NoPayments,
 }
 
-pub(super) struct Step<'a> {
-    calendar_limit: Option<CalendarLimit>,
-    spot: Option<SpotMode<'a>>,
-    predictor: PredictorPolicy,
-    tangents: Option<&'a Tangents>,
-    cuts: CutStatus,
-    current: &'a Candidate,
-    reliability: &'a [f64],
-    dynamic_weights: Option<DynamicWeights<'a>>,
-    probe: &'a Probe<'a>,
-    bounds: &'a [DiscountBounds],
-    cfg: &'a AmericanFitConfig,
-    selected: &'a [bool],
-    damping: f64,
-    scaled: bool,
-    basis: f64,
-    basis_active: bool,
-    funding_prior: Option<&'a FundingPrior>,
-    dividend_prior: Option<&'a DividendPrior>,
-    fixed_curve_shift: Option<f64>,
-    model: Variables<'a>,
-}
-
-impl Step<'_> {
-    pub(super) fn current(&self) -> &Candidate {
-        self.current
-    }
-
-    pub(super) fn predictor(&self) -> PredictorPolicy {
-        self.predictor
-    }
-
-    pub(super) fn set_predictor(&mut self, predictor: PredictorPolicy) {
-        self.predictor = predictor;
-    }
-
-    pub(super) fn damping(&self) -> f64 {
-        self.damping
-    }
-
-    pub(super) fn mark_cuts_exhausted(&mut self) {
-        self.cuts.exhausted = true;
-    }
-
-    pub(super) fn mark_widespread_cuts(&mut self) {
-        self.cuts.widespread = true;
-    }
-}
-
 pub(crate) struct AmericanFit {
     pub(crate) surface: FittedSurface,
     pub(crate) status: SolverStatus,
@@ -251,6 +202,55 @@ impl<'a> AmericanSolver<'a> {
 
     pub(crate) fn supported_term(chain: &PreparedChain<'_>, base: &Carry) -> bool {
         supported_term(chain, base)
+    }
+}
+
+pub(super) struct Step<'a> {
+    calendar_limit: Option<CalendarLimit>,
+    spot: Option<SpotMode<'a>>,
+    predictor: PredictorPolicy,
+    tangents: Option<&'a Tangents>,
+    cuts: CutStatus,
+    current: &'a Candidate,
+    reliability: &'a [f64],
+    dynamic_weights: Option<DynamicWeights<'a>>,
+    probe: &'a Probe<'a>,
+    bounds: &'a [DiscountBounds],
+    cfg: &'a AmericanFitConfig,
+    selected: &'a [bool],
+    damping: f64,
+    scaled: bool,
+    basis: f64,
+    basis_active: bool,
+    funding_prior: Option<&'a FundingPrior>,
+    dividend_prior: Option<&'a DividendPrior>,
+    fixed_curve_shift: Option<f64>,
+    model: Variables<'a>,
+}
+
+impl Step<'_> {
+    pub(super) fn current(&self) -> &Candidate {
+        self.current
+    }
+
+    pub(super) fn predictor(&self) -> PredictorPolicy {
+        self.predictor
+    }
+
+    pub(super) fn set_predictor(&mut self, predictor: PredictorPolicy) {
+        self.predictor = predictor;
+    }
+
+    pub(super) fn damping(&self) -> f64 {
+        self.damping
+    }
+
+    pub(super) fn mark_cuts_exhausted(&mut self) {
+        self.cuts.exhausted = true;
+    }
+
+    pub(super) fn mark_widespread_cuts(&mut self) {
+        self.cuts.widespread = true;
     }
 }
 

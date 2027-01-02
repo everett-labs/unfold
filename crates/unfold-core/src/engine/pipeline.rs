@@ -42,6 +42,13 @@ use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
 use crate::support::error::SolverStatus;
 
+pub(super) struct Calibrated {
+    pub(super) surface: FittedSurface,
+    pub(super) cache: Option<TerminalPrices>,
+    pub(super) solver_status: SolverStatus,
+    pub(super) american_iterations: usize,
+}
+
 pub(super) struct CalibrationRun<'a> {
     pub(super) chain: &'a PreparedChain<'a>,
     pub(super) name: &'a str,
@@ -50,13 +57,6 @@ pub(super) struct CalibrationRun<'a> {
     pub(super) anchor: Option<Anchor<'a>>,
     pub(super) cash_policy: CashPolicy,
     pub(super) timing: &'a mut Timing,
-}
-
-pub(super) struct Calibrated {
-    pub(super) surface: FittedSurface,
-    pub(super) cache: Option<TerminalPrices>,
-    pub(super) solver_status: SolverStatus,
-    pub(super) american_iterations: usize,
 }
 
 impl CalibrationRun<'_> {

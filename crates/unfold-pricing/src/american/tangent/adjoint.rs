@@ -118,106 +118,6 @@ impl Trace {
     }
 }
 
-impl SpotAdjoint {
-    pub(super) fn backward(
-        &self,
-        lattice: &TangentLattice,
-        trace: Trace,
-        kind: OptionKind,
-        strike: f64,
-        american: f64,
-        european: f64,
-    ) -> Earlier {
-        let sign = if kind == OptionKind::Call { 1. } else { -1. };
-        let last = lattice.steps.len() - 1;
-        let mut states = vec![State::default(); last + 1];
-        states[0] = State { american, european };
-        let mut bars = vec![Sensitivity::default(); self.links.len()];
-        let mut jump = 0.;
-        let mut escrowed_spot = 0.;
-        let mut offset = 0;
-        let spread = trace.up - trace.down;
-        for (level, step) in lattice.steps.iter().enumerate() {
-            let node = &step.node;
-            let discount = node.discount.value;
-            let growth = node.growth.value;
-            let probability = (growth - trace.down) / spread;
-            let p = probability.clamp(MIN_PROB, 1. - MIN_PROB);
-            let mut prob_bar = 0.;
-            let children = (level < last).then(|| trace.row(level + 1));
-            let row = trace.row(level);
-            // Descending indices let the next row reuse the state-price buffer.
-            for i in (0..=level).rev() {
-                let visit = &row[i];
-                let spot = visit.spot;
-                let State { american, european } = states[i];
-                let mut spot_bar = 0.;
-                let continuing = match visit.decision {
-                    Decision::Continue => american,
-                    Decision::Exercise => {
-                        if sign * (spot + node.cash(kind).value - strike) > 0. {
-                            spot_bar = american * sign;
-                            bars[offset].cash += spot_bar;
-                        }
-                        0.
-                    }
-                    Decision::Event(e) => {
-                        let event = &step.events[e];
-                        let at = spot * event.growth.value + event.cash(kind).value;
-                        let payoff = sign * (at - strike);
-                        if payoff > 0. {
-                            let bar = &mut bars[offset + 1 + e];
-                            let delta = american * event.discount.value * sign;
-                            bar.discount += american * payoff;
-                            bar.growth += delta * spot;
-                            bar.cash += delta;
-                            spot_bar = delta * event.growth.value;
-                        }
-                        0.
-                    }
-                };
-                if let Some(children) = children {
-                    let weighted = |v: &Visit| {
-                        continuing * (v.american - v.european)
-                            + (continuing + european) * v.european
-                    };
-                    let low = weighted(&children[i]);
-                    let high = weighted(&children[i + 1]);
-                    bars[offset].discount += p * high + (1. - p) * low;
-                    prob_bar += discount * (high - low);
-                    let up = discount * p;
-                    let down = discount * (1. - p);
-                    states[i + 1].american += up * continuing;
-                    states[i + 1].european += up * european;
-                    states[i] = State {
-                        american: down * continuing,
-                        european: down * european,
-                    };
-                } else {
-                    let weight = continuing + european;
-                    let delta = weight * discount * trace.terminal_delta[i];
-                    bars[offset].discount += weight * (visit.european / discount);
-                    bars[offset].growth += delta * spot;
-                    spot_bar += delta * growth;
-                }
-                escrowed_spot += spot_bar * (spot / lattice.escrowed_spot.value);
-                jump += spot_bar * spot * (2. * i as f64 - level as f64);
-            }
-            if (MIN_PROB..=1. - MIN_PROB).contains(&probability) {
-                bars[offset].growth += prob_bar / spread;
-                jump += prob_bar * (trace.down - p * (trace.up + trace.down)) / spread;
-            }
-            offset += 1 + step.events.len();
-        }
-        if trace.drift_bound {
-            if let Some((index, slope)) = self.jump_source {
-                bars[index].growth += jump * slope;
-            }
-        }
-        self.project(kind, bars, -escrowed_spot)
-    }
-}
-
 // The schedule includes the fixed origin. Only the two adjacent knots
 // receive a derivative, even at a rounded endpoint beyond maturity.
 #[derive(Clone, Copy)]
@@ -377,6 +277,104 @@ impl SpotAdjoint {
             event_anchor,
             jump_source,
         }
+    }
+
+    pub(super) fn backward(
+        &self,
+        lattice: &TangentLattice,
+        trace: Trace,
+        kind: OptionKind,
+        strike: f64,
+        american: f64,
+        european: f64,
+    ) -> Earlier {
+        let sign = if kind == OptionKind::Call { 1. } else { -1. };
+        let last = lattice.steps.len() - 1;
+        let mut states = vec![State::default(); last + 1];
+        states[0] = State { american, european };
+        let mut bars = vec![Sensitivity::default(); self.links.len()];
+        let mut jump = 0.;
+        let mut escrowed_spot = 0.;
+        let mut offset = 0;
+        let spread = trace.up - trace.down;
+        for (level, step) in lattice.steps.iter().enumerate() {
+            let node = &step.node;
+            let discount = node.discount.value;
+            let growth = node.growth.value;
+            let probability = (growth - trace.down) / spread;
+            let p = probability.clamp(MIN_PROB, 1. - MIN_PROB);
+            let mut prob_bar = 0.;
+            let children = (level < last).then(|| trace.row(level + 1));
+            let row = trace.row(level);
+            // Descending indices let the next row reuse the state-price buffer.
+            for i in (0..=level).rev() {
+                let visit = &row[i];
+                let spot = visit.spot;
+                let State { american, european } = states[i];
+                let mut spot_bar = 0.;
+                let continuing = match visit.decision {
+                    Decision::Continue => american,
+                    Decision::Exercise => {
+                        if sign * (spot + node.cash(kind).value - strike) > 0. {
+                            spot_bar = american * sign;
+                            bars[offset].cash += spot_bar;
+                        }
+                        0.
+                    }
+                    Decision::Event(e) => {
+                        let event = &step.events[e];
+                        let at = spot * event.growth.value + event.cash(kind).value;
+                        let payoff = sign * (at - strike);
+                        if payoff > 0. {
+                            let bar = &mut bars[offset + 1 + e];
+                            let delta = american * event.discount.value * sign;
+                            bar.discount += american * payoff;
+                            bar.growth += delta * spot;
+                            bar.cash += delta;
+                            spot_bar = delta * event.growth.value;
+                        }
+                        0.
+                    }
+                };
+                if let Some(children) = children {
+                    let weighted = |v: &Visit| {
+                        continuing * (v.american - v.european)
+                            + (continuing + european) * v.european
+                    };
+                    let low = weighted(&children[i]);
+                    let high = weighted(&children[i + 1]);
+                    bars[offset].discount += p * high + (1. - p) * low;
+                    prob_bar += discount * (high - low);
+                    let up = discount * p;
+                    let down = discount * (1. - p);
+                    states[i + 1].american += up * continuing;
+                    states[i + 1].european += up * european;
+                    states[i] = State {
+                        american: down * continuing,
+                        european: down * european,
+                    };
+                } else {
+                    let weight = continuing + european;
+                    let delta = weight * discount * trace.terminal_delta[i];
+                    bars[offset].discount += weight * (visit.european / discount);
+                    bars[offset].growth += delta * spot;
+                    spot_bar += delta * growth;
+                }
+                escrowed_spot += spot_bar * (spot / lattice.escrowed_spot.value);
+                jump += spot_bar * spot * (2. * i as f64 - level as f64);
+            }
+            if (MIN_PROB..=1. - MIN_PROB).contains(&probability) {
+                bars[offset].growth += prob_bar / spread;
+                jump += prob_bar * (trace.down - p * (trace.up + trace.down)) / spread;
+            }
+            offset += 1 + step.events.len();
+        }
+        if trace.drift_bound {
+            if let Some((index, slope)) = self.jump_source {
+                bars[index].growth += jump * slope;
+            }
+        }
+        self.project(kind, bars, -escrowed_spot)
     }
 
     fn project(&self, kind: OptionKind, bars: Vec<Sensitivity>, escrow: f64) -> Earlier {
