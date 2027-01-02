@@ -428,13 +428,13 @@ fn inline_modules_and_item_kinds_respect_visibility_order() {
 fn impls_inherit_the_local_type_or_trait_visibility() {
     let source = r#"
         pub struct Surface;
+        impl Surface { fn helper() {} }
         impl From<&Surface> for SurfaceSnapshot {}
         impl TryFrom<SurfaceSnapshot> for Surface {}
         pub(crate) struct Config;
         impl Config { pub fn entry() {} }
         pub(crate) trait Internal {}
         impl Internal for Imported {}
-        impl Surface { fn helper() {} }
         struct Local;
         impl Local { pub fn entry() {} }
         impl Debug for &Local {}
@@ -520,38 +520,136 @@ fn local_inherent_impls_cannot_precede_or_be_separated_from_their_type() {
 }
 
 #[test]
-fn narrower_inherent_impls_follow_their_own_visibility_section() {
+fn primary_inherent_impls_stay_in_the_declaration_group_even_with_narrower_members() {
+    for source in [
+        "pub struct T; impl T { fn helper() {} } pub struct Other;",
+        "pub enum T {} impl T { pub(crate) fn a() {} } pub fn b() {}",
+        "pub struct T; impl T {} pub(crate) fn b() {}",
+        "pub struct T; impl T { fn a() {} } #[pymethods] impl T {}",
+        "pub struct T<V>(V); impl T<u32> {} impl T<u64> {} pub struct Other;",
+    ] {
+        accepts(&layout(source));
+    }
+    let source = r#"
+        pub(super) struct Step;
+        impl Step { fn exercise_cash(&self) {} }
+        pub(super) struct ExerciseEvent;
+        impl ExerciseEvent { fn exercise_cash(&self) {} }
+    "#;
+    accepts(&layout(source));
+
+    for source in [
+        "pub struct T; pub struct Other; impl T { pub fn a() {} }",
+        "pub struct T; pub struct Other; impl T { fn helper() {} }",
+        "pub enum T {} pub fn gap() {} impl T { pub(crate) fn a() {} }",
+        "impl T { fn helper() {} } pub struct T;",
+    ] {
+        assert_one(
+            &layout(source),
+            "place inherent impl `T` immediately after its type declaration",
+        );
+    }
+}
+
+#[test]
+fn split_inherent_impls_follow_their_own_visibility_section() {
     let source = r#"
         pub struct Foo;
         impl Foo { pub fn a() {} #[cfg(test)] fn fixture() {} }
         pub enum Bar {}
+        impl Bar { fn helper() {} }
         pub struct Other;
         impl Foo { pub(crate) fn b() {} }
         impl ExpiryView<'_> { pub(crate) fn a() {} }
         impl ExpiryView<'_> { pub(super) fn b() {} fn c() {} }
         impl Foo { fn c() {} }
-        impl Bar { fn helper() {} }
     "#;
     accepts(&layout(source));
 
-    for source in [
-        "pub struct T; impl T { fn helper() {} } pub struct Other;",
-        "pub enum T {} impl T { pub(crate) fn a() {} } pub fn b() {}",
-        "impl T { fn helper() {} } pub struct T;",
-        "pub struct T; impl T {} pub(crate) fn b() {}",
-    ] {
-        assert_one(&layout(source), "order items by visibility");
-    }
+    let source = r#"
+        pub struct Foo;
+        impl Foo { pub fn a() {} }
+        impl Debug for Foo {}
+        impl Foo { pub(crate) fn b() {} }
+    "#;
+    accepts(&layout(source));
+
+    let primary = "pub struct T; impl T { pub fn a() {} }";
+    let split = "impl T { fn helper() {} }";
+    accepts(&layout(&format!("{primary} pub struct Other; {split}")));
     assert_one(
-        &layout("pub struct T; pub struct Other; impl T { pub fn a() {} }"),
-        "place inherent impl `T`",
+        &layout(&format!("{primary} {split} pub struct Other;")),
+        "order items by visibility",
     );
-    let closed = "pub struct T; impl T { fn a() {} } #[pymethods] impl T {}";
+    let closed = format!("{primary} {split} #[pymethods] impl T {{}}");
     assert_counts(
-        &layout(closed),
+        &layout(&closed),
         &[
             ("order items by visibility", 1),
             ("place inherent impl `T`", 1),
+        ],
+    );
+}
+
+#[test]
+fn local_alias_impls_use_declaration_then_member_visibility_without_adjacency() {
+    let source = r#"
+        pub type Alias = T;
+        pub struct Other;
+        impl Alias { pub(crate) fn a() {} }
+        pub fn entry() {}
+        impl Alias { fn b() {} }
+    "#;
+    accepts(&layout(source));
+    assert_one(
+        &layout(&format!("{source} pub(crate) fn later() {{}}")),
+        "order items by visibility",
+    );
+}
+
+#[test]
+fn invalid_local_splits_report_only_the_split_error_even_when_separated() {
+    for source in [
+        "pub struct T; impl T { pub fn a() {} } pub struct Other; impl T { pub fn b() {} }",
+        "pub struct T; impl T { pub(crate) fn a() {} } pub struct Other; impl T { pub fn b() {} }",
+        "pub struct T; impl T { fn a() {} } pub struct Other; impl T { fn b() {} }",
+        "pub struct T; impl T { pub fn a() {} } impl T { fn b() {} } impl T { pub fn c() {} }",
+    ] {
+        assert_one(
+            &layout(source),
+            "split inherent impl `T` only into strictly narrower visibility blocks",
+        );
+    }
+}
+
+#[test]
+fn invalid_local_splits_preserve_adjacency_for_sibling_impls() {
+    for source in [
+        "pub struct T; impl T { pub fn a() {} } impl T { pub fn b() {} } #[pymethods] impl T {}",
+        r#"
+            pub struct T<V>(V);
+            impl T<u32> { pub fn a() {} }
+            impl T<u32> { pub fn b() {} }
+            impl T<u64> { pub fn c() {} }
+        "#,
+    ] {
+        assert_one(&layout(source), "split inherent impl `T`");
+    }
+}
+
+#[test]
+fn invalid_local_splits_after_test_items_still_report_module_order() {
+    let source = r#"
+        pub struct T;
+        impl T { pub fn a() {} }
+        #[cfg(test)] mod tests {}
+        impl T { pub fn b() {} }
+    "#;
+    assert_counts(
+        &layout(source),
+        &[
+            ("split inherent impl `T`", 1),
+            ("move #[cfg(test)] items to the end of the module", 1),
         ],
     );
 }
@@ -697,6 +795,17 @@ fn export_impls_join_the_declaration_group_separately_from_rust_methods() {
 }
 
 #[test]
+fn duplicate_local_exports_report_only_the_duplicate_and_preserve_adjacency() {
+    for source in [
+        "pub struct T; #[pymethods] impl T {} pub struct Other; #[pymethods] impl T {}",
+        "pub struct T; #[pymethods] impl T {} fn helper() {} #[pymethods] impl T {}",
+        "pub struct T; #[pymethods] impl T {} #[pymethods] impl T {} impl T {}",
+    ] {
+        assert_one(&layout(source), "duplicate export inherent impl `T`");
+    }
+}
+
+#[test]
 fn macros_can_straddle_only_the_visibility_boundary() {
     let source = r#"
         use a::B;
@@ -724,8 +833,8 @@ fn macros_can_straddle_only_the_visibility_boundary() {
 fn inherent_impls_order_their_own_methods_and_trail_test_items() {
     let source = r#"
         #[cfg(not(test))] pub struct S;
-        pub(in crate) fn run() {}
         #[cfg(not(test))] impl S {}
+        pub(in crate) fn run() {}
         #[cfg(test)] struct S;
         #[cfg(test)] impl S {
             fn helper() {}

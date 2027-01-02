@@ -315,6 +315,22 @@ pub struct ExerciseGradient {
     pub volatility: f64,
 }
 
+impl ExerciseGradient {
+    fn map(self, f: impl Fn(f64) -> f64) -> Self {
+        self.zip(self, |x, _| f(x))
+    }
+
+    fn zip(self, rhs: Self, f: impl Fn(f64, f64) -> f64) -> Self {
+        Self {
+            spot: f(self.spot, rhs.spot),
+            forward: f(self.forward, rhs.forward),
+            discount: f(self.discount, rhs.discount),
+            payment_pv: f(self.payment_pv, rhs.payment_pv),
+            volatility: f(self.volatility, rhs.volatility),
+        }
+    }
+}
+
 /// A spot curve knot excluding the origin. Floored prepaid knots have no
 /// sensitivity to their prepaid input.
 pub struct SpotKnot {
@@ -334,22 +350,6 @@ pub struct DividendSpec {
 /// The triangular exercise trace cannot be represented or allocated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TraceUnavailable;
-
-impl ExerciseGradient {
-    fn map(self, f: impl Fn(f64) -> f64) -> Self {
-        self.zip(self, |x, _| f(x))
-    }
-
-    fn zip(self, rhs: Self, f: impl Fn(f64, f64) -> f64) -> Self {
-        Self {
-            spot: f(self.spot, rhs.spot),
-            forward: f(self.forward, rhs.forward),
-            discount: f(self.discount, rhs.discount),
-            payment_pv: f(self.payment_pv, rhs.payment_pv),
-            volatility: f(self.volatility, rhs.volatility),
-        }
-    }
-}
 
 impl Jet {
     // Match the scalar price exactly, but keep the continuation gradient

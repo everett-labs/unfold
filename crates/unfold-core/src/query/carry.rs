@@ -42,6 +42,19 @@ pub struct CarryPoint {
     pub implied_yield: Option<f64>,
 }
 
+impl CarryPoint {
+    fn forward_only(maturity: f64, forward: f64) -> Self {
+        Self {
+            maturity,
+            forward,
+            discount_factor: None,
+            prepaid_forward: None,
+            zero_rate: None,
+            implied_yield: None,
+        }
+    }
+}
+
 /// Treatment of inferred dividends between listed spot expiries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DividendPolicy {
@@ -112,19 +125,6 @@ pub(super) fn interpolate_in_group<'a>(
         exn::bail!(UnfoldError::invalid_input("non-finite carry point"));
     }
     Ok((point, group))
-}
-
-impl CarryPoint {
-    fn forward_only(maturity: f64, forward: f64) -> Self {
-        Self {
-            maturity,
-            forward,
-            discount_factor: None,
-            prepaid_forward: None,
-            zero_rate: None,
-            implied_yield: None,
-        }
-    }
 }
 
 fn point_at(carry: &Carry, j: usize) -> CarryPoint {

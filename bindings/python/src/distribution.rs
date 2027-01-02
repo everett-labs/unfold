@@ -41,6 +41,18 @@ pub(crate) enum Source {
     Interpolated(InterpolatedExpiry),
 }
 
+impl Source {
+    fn base(&self) -> (unfold_core::Distribution<'_>, f64) {
+        match self {
+            Self::Fitted(e) => {
+                let view = e.view();
+                (view.distribution(), view.forward())
+            }
+            Self::Interpolated(e) => (e.view().distribution(), e.view().forward()),
+        }
+    }
+}
+
 self_cell!(
     struct DistributionCell {
         owner: Source,
@@ -180,18 +192,6 @@ impl Distribution {
 
     fn quantiles(&self, probs: &Bound<'_, PyAny>) -> PyResult<Vec<Option<f64>>> {
         Ok(self.view().quantiles(&grid(probs, "probs")?))
-    }
-}
-
-impl Source {
-    fn base(&self) -> (unfold_core::Distribution<'_>, f64) {
-        match self {
-            Self::Fitted(e) => {
-                let view = e.view();
-                (view.distribution(), view.forward())
-            }
-            Self::Interpolated(e) => (e.view().distribution(), e.view().forward()),
-        }
     }
 }
 
