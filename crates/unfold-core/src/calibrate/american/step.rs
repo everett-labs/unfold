@@ -1565,23 +1565,6 @@ impl<'a> Step<'a> {
         Ok((change, res))
     }
 
-    #[cfg(test)]
-    fn exact_rate_change(&self, trial: &Carry) -> f64 {
-        self.rate_change_with(self.model.next_basis, |j| trial.d[j].ln())
-    }
-}
-
-impl SpotAnchor {
-    fn penalty(self) -> Option<f64> {
-        match self {
-            Self::Fixed => None,
-            Self::Anchored => Some(0.1),
-            Self::Unanchored => Some(1e-4),
-        }
-    }
-}
-
-impl<'a> Step<'a> {
     fn long_spot_anchor(&self) -> Option<SpotAnchor> {
         self.spot
             .filter(|_| self.probe.chain.expiries.len() > 5)
@@ -2270,6 +2253,21 @@ impl<'a> Step<'a> {
         };
         qp.penalty((h - Row::constant(prior)) * (1. / tick), ridge);
         dh
+    }
+
+    #[cfg(test)]
+    fn exact_rate_change(&self, trial: &Carry) -> f64 {
+        self.rate_change_with(self.model.next_basis, |j| trial.d[j].ln())
+    }
+}
+
+impl SpotAnchor {
+    fn penalty(self) -> Option<f64> {
+        match self {
+            Self::Fixed => None,
+            Self::Anchored => Some(0.1),
+            Self::Unanchored => Some(1e-4),
+        }
     }
 }
 

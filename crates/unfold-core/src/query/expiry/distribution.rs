@@ -548,44 +548,6 @@ pub(super) struct PowerWing {
     weight: f64,
 }
 
-impl PowerWing {
-    fn log_density(self, log_x: f64, weight: DensityWeight, log_weight: f64) -> f64 {
-        let distance = log_x - self.log_end;
-        let power = match weight {
-            DensityWeight::Unit => (self.k - 1.) * distance - self.log_end,
-            DensityWeight::Ratio => self.k * distance,
-            DensityWeight::SquaredRatio => (self.k + 1.) * distance + self.log_end,
-        };
-        log_weight + self.k.ln() + power
-    }
-
-    fn below_log(self, log_x: f64) -> f64 {
-        if log_x == f64::NEG_INFINITY {
-            return 0.;
-        }
-        self.weight * (self.k * (log_x - self.log_end)).exp()
-    }
-
-    fn piece(self, low: Point, high: Point) -> Option<Piece> {
-        let a = low.ratio();
-        let (b, log_b) = if high.log() < self.log_end {
-            (high.ratio(), high.log())
-        } else {
-            (self.end, self.log_end)
-        };
-        // A narrow ratio interval can also have coincident logarithms.
-        let width = match (low, high) {
-            (Point::Ratio(_), Point::Ratio(_)) => -a.log_relative_to(b, log_b),
-            _ => log_b - low.log(),
-        };
-        (width > 0.).then(|| Piece {
-            a,
-            b,
-            shape: Shape::Power(self.k, self.below_log(log_b), log_b, width),
-        })
-    }
-}
-
 impl<'a> Contraction<'a> {
     pub(super) fn scaled_dual(self, x: Ratio, scale: StrikeScale) -> Result<DualGreeks> {
         match self.point(x.0.ln(), DensityWeight::Unit, self.total) {
@@ -1156,6 +1118,44 @@ impl<'a> ExpiryView<'a> {
     }
 }
 
+impl PowerWing {
+    fn log_density(self, log_x: f64, weight: DensityWeight, log_weight: f64) -> f64 {
+        let distance = log_x - self.log_end;
+        let power = match weight {
+            DensityWeight::Unit => (self.k - 1.) * distance - self.log_end,
+            DensityWeight::Ratio => self.k * distance,
+            DensityWeight::SquaredRatio => (self.k + 1.) * distance + self.log_end,
+        };
+        log_weight + self.k.ln() + power
+    }
+
+    fn below_log(self, log_x: f64) -> f64 {
+        if log_x == f64::NEG_INFINITY {
+            return 0.;
+        }
+        self.weight * (self.k * (log_x - self.log_end)).exp()
+    }
+
+    fn piece(self, low: Point, high: Point) -> Option<Piece> {
+        let a = low.ratio();
+        let (b, log_b) = if high.log() < self.log_end {
+            (high.ratio(), high.log())
+        } else {
+            (self.end, self.log_end)
+        };
+        // A narrow ratio interval can also have coincident logarithms.
+        let width = match (low, high) {
+            (Point::Ratio(_), Point::Ratio(_)) => -a.log_relative_to(b, log_b),
+            _ => log_b - low.log(),
+        };
+        (width > 0.).then(|| Piece {
+            a,
+            b,
+            shape: Shape::Power(self.k, self.below_log(log_b), log_b, width),
+        })
+    }
+}
+
 impl<'a> Mixture<'a> {
     fn distribution_components(self) -> impl Iterator<Item = (f64, ExpiryView<'a>)> {
         self.components().filter(|(w, _)| *w > 0.)
@@ -1242,9 +1242,7 @@ impl Cumulative {
 impl Ratio {
     const ZERO: Self = Self(0.);
     const INFINITY: Self = Self(f64::INFINITY);
-}
 
-impl Ratio {
     fn log_relative_to(self, end: Ratio, log_b: f64) -> f64 {
         let (a, b) = (self.0, end.0);
         // Use the ratio directly when `b` retains the full log boundary.

@@ -47,16 +47,6 @@ pub(crate) enum TargetArg {
     All,
 }
 
-impl TargetArg {
-    fn names(self) -> impl Iterator<Item = &'static str> {
-        let arg = self.to_possible_value().unwrap();
-        TARGETS
-            .iter()
-            .map(|&(name, _)| name)
-            .filter(move |name| matches!(self, Self::All) || *name == arg.get_name())
-    }
-}
-
 #[derive(Subcommand)]
 pub(crate) enum CommandFuzz {
     /// List the libFuzzer targets.
@@ -146,6 +136,16 @@ pub(crate) struct Run {
     /// Leave empty corpora unseeded.
     #[arg(long)]
     no_seed: bool,
+}
+
+impl TargetArg {
+    fn names(self) -> impl Iterator<Item = &'static str> {
+        let arg = self.to_possible_value().unwrap();
+        TARGETS
+            .iter()
+            .map(|&(name, _)| name)
+            .filter(move |name| matches!(self, Self::All) || *name == arg.get_name())
+    }
 }
 
 impl Run {

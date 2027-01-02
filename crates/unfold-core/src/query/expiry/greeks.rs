@@ -45,12 +45,6 @@ pub struct SurfaceGreeks {
     pub sticky_moneyness_gamma: f64,
 }
 
-impl SurfaceGreeks {
-    fn is_finite(self) -> bool {
-        self.sticky_moneyness_delta.is_finite() && self.sticky_moneyness_gamma.is_finite()
-    }
-}
-
 /// First and second strike derivatives of [`european_price`](crate::Expiry::european_price)
 /// in native contract premium units (`delta`: premium per strike, `gamma`: premium per
 /// strike squared — quote currency for linear contracts, underlying coin units for
@@ -354,4 +348,10 @@ pub(super) fn check_resolved(value: f64) -> Result<()> {
     }
 
     Ok(())
+}
+
+impl SurfaceGreeks {
+    fn is_finite(self) -> bool {
+        self.sticky_moneyness_delta.is_finite() && self.sticky_moneyness_gamma.is_finite()
+    }
 }

@@ -106,6 +106,66 @@ impl Surface {
         self.view().quote_selection()
     }
 
+    /// Fitted expiry at a zero-based index in ascending maturity order.
+    /// Returns `None` if the index is out of bounds.
+    pub fn expiry(&self, index: usize) -> Option<Expiry<'_>> {
+        listed_expiry(self.view(), index).map(|inner| Expiry { inner })
+    }
+
+    /// Find a fitted expiry by its exact, case-sensitive label.
+    /// Expiries without a label are skipped.
+    pub fn expiry_by_label(&self, label: &str) -> Option<Expiry<'_>> {
+        expiry_by_label(self.view(), label).map(|inner| Expiry { inner })
+    }
+
+    /// All fitted expiries in ascending maturity order, including unlabelled ones.
+    ///
+    /// ```
+    /// # fn example(surface: &unfold_core::Surface) {
+    /// for expiry in surface.expiries() {
+    ///     println!("T={} F={}", expiry.maturity(), expiry.forward());
+    /// }
+    /// # }
+    /// ```
+    pub fn expiries(&self) -> impl ExactSizeIterator<Item = Expiry<'_>> + DoubleEndedIterator {
+        listed_expiries(self.view()).map(|inner| Expiry { inner })
+    }
+
+    /// Interpolate with default carry settings through the last listed expiry.
+    /// Positive maturities before the first expiry require an available spot price:
+    /// linear spot uses the fitted spot, inverse spot requires `spot_ref`, and
+    /// futures do not support short-end extrapolation.
+    pub fn interpolate_expiry(&self, maturity: f64) -> Result<InterpolatedExpiry<'_>> {
+        interpolate_expiry(self.view(), maturity).map(|inner| InterpolatedExpiry { inner })
+    }
+
+    /// Blend at fixed strike-to-forward ratio using the delivery's ATM variance clock.
+    /// Before the first expiry, contract its log returns by the square root
+    /// of relative maturity and recenter to preserve the forward. This requires
+    /// an available spot price as in [`Self::interpolate_expiry`].
+    pub fn interpolate_expiry_with(
+        &self,
+        maturity: f64,
+        query: CarryQuery<'_>,
+    ) -> Result<InterpolatedExpiry<'_>> {
+        interpolate_expiry_with(self.view(), maturity, query)
+            .map(|inner| InterpolatedExpiry { inner })
+    }
+
+    /// Export fitted values without serializing caches.
+    pub fn to_snapshot(&self) -> SurfaceSnapshot {
+        self.into()
+    }
+
+    /// Restore a supported, consistent snapshot without refitting.
+    /// Restoration enforces a minimum curve safety standard. Surfaces that fail
+    /// shape audits may not be restorable.
+    /// Returns [`InvalidInput`](crate::ErrorKind::InvalidInput) for unsupported
+    /// versions or inconsistent data. This does not run a calendar or American audit.
+    pub fn from_snapshot(snapshot: SurfaceSnapshot) -> Result<Self> {
+        snapshot.try_into()
+    }
+
     pub(crate) fn new(
         data: FittedSurface,
         cache: QueryCache,
@@ -135,72 +195,6 @@ impl Surface {
             solver_tol: self.solver_tol,
         };
         self.cache.view(data, self.default_min_tree_steps)
-    }
-}
-
-impl Surface {
-    /// Fitted expiry at a zero-based index in ascending maturity order.
-    /// Returns `None` if the index is out of bounds.
-    pub fn expiry(&self, index: usize) -> Option<Expiry<'_>> {
-        listed_expiry(self.view(), index).map(|inner| Expiry { inner })
-    }
-
-    /// Find a fitted expiry by its exact, case-sensitive label.
-    /// Expiries without a label are skipped.
-    pub fn expiry_by_label(&self, label: &str) -> Option<Expiry<'_>> {
-        expiry_by_label(self.view(), label).map(|inner| Expiry { inner })
-    }
-
-    /// All fitted expiries in ascending maturity order, including unlabelled ones.
-    ///
-    /// ```
-    /// # fn example(surface: &unfold_core::Surface) {
-    /// for expiry in surface.expiries() {
-    ///     println!("T={} F={}", expiry.maturity(), expiry.forward());
-    /// }
-    /// # }
-    /// ```
-    pub fn expiries(&self) -> impl ExactSizeIterator<Item = Expiry<'_>> + DoubleEndedIterator {
-        listed_expiries(self.view()).map(|inner| Expiry { inner })
-    }
-}
-
-impl Surface {
-    /// Interpolate with default carry settings through the last listed expiry.
-    /// Positive maturities before the first expiry require an available spot price:
-    /// linear spot uses the fitted spot, inverse spot requires `spot_ref`, and
-    /// futures do not support short-end extrapolation.
-    pub fn interpolate_expiry(&self, maturity: f64) -> Result<InterpolatedExpiry<'_>> {
-        interpolate_expiry(self.view(), maturity).map(|inner| InterpolatedExpiry { inner })
-    }
-
-    /// Blend at fixed strike-to-forward ratio using the delivery's ATM variance clock.
-    /// Before the first expiry, contract its log returns by the square root
-    /// of relative maturity and recenter to preserve the forward. This requires
-    /// an available spot price as in [`Self::interpolate_expiry`].
-    pub fn interpolate_expiry_with(
-        &self,
-        maturity: f64,
-        query: CarryQuery<'_>,
-    ) -> Result<InterpolatedExpiry<'_>> {
-        interpolate_expiry_with(self.view(), maturity, query)
-            .map(|inner| InterpolatedExpiry { inner })
-    }
-}
-
-impl Surface {
-    /// Export fitted values without serializing caches.
-    pub fn to_snapshot(&self) -> SurfaceSnapshot {
-        self.into()
-    }
-
-    /// Restore a supported, consistent snapshot without refitting.
-    /// Restoration enforces a minimum curve safety standard. Surfaces that fail
-    /// shape audits may not be restorable.
-    /// Returns [`InvalidInput`](crate::ErrorKind::InvalidInput) for unsupported
-    /// versions or inconsistent data. This does not run a calendar or American audit.
-    pub fn from_snapshot(snapshot: SurfaceSnapshot) -> Result<Self> {
-        snapshot.try_into()
     }
 }
 

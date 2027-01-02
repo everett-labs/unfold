@@ -428,13 +428,13 @@ fn inline_modules_and_item_kinds_respect_visibility_order() {
 fn impls_inherit_the_local_type_or_trait_visibility() {
     let source = r#"
         pub struct Surface;
-        impl Surface { fn helper() {} }
         impl From<&Surface> for SurfaceSnapshot {}
         impl TryFrom<SurfaceSnapshot> for Surface {}
         pub(crate) struct Config;
         impl Config { pub fn entry() {} }
         pub(crate) trait Internal {}
         impl Internal for Imported {}
+        impl Surface { fn helper() {} }
         struct Local;
         impl Local { pub fn entry() {} }
         impl Debug for &Local {}
@@ -490,10 +490,8 @@ fn local_types_allow_adjacent_impls_and_trailing_test_impls() {
         impl Default for E {}
         impl E {}
         struct Expiry<'a>(&'a str);
-        /// # Construction
-        impl<'a> self::Expiry<'a> {}
-        /// # Queries
-        impl Expiry<'_> {}
+        impl<'a> self::Expiry<'a> { pub fn new() {} }
+        impl Debug for Expiry<'_> {}
         fn helper() {}
         #[cfg(test)] impl S {}
     "#;
@@ -515,10 +513,187 @@ fn local_inherent_impls_cannot_precede_or_be_separated_from_their_type() {
         assert_one(&layout(source), "place inherent impl `T`");
     }
 
-    let split = "struct T; impl T {} struct Other;\nimpl T {}";
+    let split = "struct T; impl Debug for T {} struct Other;\nimpl T {}";
     let errors = layout(split);
     assert_one(&errors, "place inherent impl `T`");
     assert!(errors[0].starts_with("src/lib.rs:2:1:"), "{errors:?}");
+}
+
+#[test]
+fn narrower_inherent_impls_follow_their_own_visibility_section() {
+    let source = r#"
+        pub struct Foo;
+        impl Foo { pub fn a() {} #[cfg(test)] fn fixture() {} }
+        pub enum Bar {}
+        pub struct Other;
+        impl Foo { pub(crate) fn b() {} }
+        impl ExpiryView<'_> { pub(crate) fn a() {} }
+        impl ExpiryView<'_> { pub(super) fn b() {} fn c() {} }
+        impl Foo { fn c() {} }
+        impl Bar { fn helper() {} }
+    "#;
+    accepts(&layout(source));
+
+    for source in [
+        "pub struct T; impl T { fn helper() {} } pub struct Other;",
+        "pub enum T {} impl T { pub(crate) fn a() {} } pub fn b() {}",
+        "impl T { fn helper() {} } pub struct T;",
+        "pub struct T; impl T {} pub(crate) fn b() {}",
+    ] {
+        assert_one(&layout(source), "order items by visibility");
+    }
+    assert_one(
+        &layout("pub struct T; pub struct Other; impl T { pub fn a() {} }"),
+        "place inherent impl `T`",
+    );
+    let closed = "pub struct T; impl T { fn a() {} } #[pymethods] impl T {}";
+    assert_counts(
+        &layout(closed),
+        &[
+            ("order items by visibility", 1),
+            ("place inherent impl `T`", 1),
+        ],
+    );
+}
+
+#[test]
+fn splits_must_narrow_the_effective_visibility_of_local_types() {
+    for source in [
+        "struct S; impl S { pub fn a() {} } impl S { fn b() {} }",
+        "pub(crate) struct S; impl S { pub fn a() {} } impl S { pub(crate) fn b() {} }",
+    ] {
+        assert_one(&layout(source), "split inherent impl `S`");
+    }
+
+    let source = r#"
+        pub(crate) struct S;
+        impl S { pub(crate) fn a() {} }
+        pub(crate) struct Other;
+        impl S { fn b() {} }
+    "#;
+    accepts(&layout(source));
+}
+
+#[test]
+fn duplicate_inherent_impls_share_a_key_across_lifetimes_and_local_paths() {
+    for source in [
+        "pub struct T; impl T { pub fn a() {} } impl T { pub fn b() {} }",
+        "struct T; impl self::T {} impl T {}",
+        "mod m { enum T {} impl T {} impl crate::m::T {} }",
+        "struct T<V>(V); impl<V> T<V> {} impl<V> self::T<V> {}",
+        "struct Expiry<'a>(&'a str); impl<'a> Expiry<'a> {} impl self::Expiry<'_> {}",
+        "impl<'a> Expiry<'a> {} impl Expiry<'_> {}",
+        "impl Ratio { fn a() {} } impl Other {} impl Ratio { fn b() {} }",
+        "impl<'a> view::T<Vec<&'a str>> {} impl view::T<Vec<&'_ str>> {}",
+        "impl<'a, T: 'a> Foo<'a, T> {} impl<'b, T: 'b> Foo<'b, T> {}",
+        "impl<'a, 'b> Pair<'a, 'b> {} impl Pair<'_, '_> {}",
+        "impl<'a, 'b: 'a> Pair<'a, 'b> {} impl<'x, 'y: 'x> Pair<'x, 'y> {}",
+        "impl<'a, 'b> Pair<'a, 'b> where 'b: 'a {} impl<'x, 'y> Pair<'x, 'y> where 'y: 'x {}",
+        "#[cfg(unix)] impl T {} #[cfg(unix)] impl T {}",
+    ] {
+        assert_one(
+            &layout(source),
+            "only into strictly narrower visibility blocks",
+        );
+    }
+    let errors = layout("impl other::Ratio {}\n#[doc = \"more\"]\nimpl other::Ratio {}");
+    assert_eq!(
+        errors,
+        [
+            "src/lib.rs:3:1: split inherent impl `other::Ratio` only into strictly narrower visibility blocks"
+        ]
+    );
+}
+
+#[test]
+fn mixed_visibility_blocks_reserve_their_entire_range() {
+    for member in ["fn helper() {}", "const N: usize = 1;", "type Output = u8;"] {
+        let first = format!("pub struct T; impl T {{ pub fn a() {{}} {member} }}");
+        accepts(&layout(&first));
+        let source = format!("{first} impl T {{ fn b() {{}} }}");
+        assert_one(&layout(&source), "split inherent impl `T`");
+    }
+    let source = r#"
+        impl T { pub fn a() {} fn helper() {} }
+        impl T { pub(crate) fn b() {} }
+        impl T { pub(super) fn c() {} }
+    "#;
+    assert_counts(&layout(source), &[("split inherent impl `T`", 2)]);
+}
+
+#[test]
+fn inherent_impls_distinguish_specializations_bounds_and_cfg() {
+    let source = r#"
+        struct Foo<T>(T);
+        impl Foo<u32> {}
+        impl Foo<u64> {}
+        impl<T: Copy> Foo<T> {}
+        impl<T: Debug> Foo<T> {}
+        impl<T> Foo<T> where T: Copy {}
+        impl<T> Foo<T> where T: Debug {}
+        #[cfg(unix)] impl<T> Foo<T> {}
+        #[cfg(windows)] impl<T> Foo<T> {}
+        impl Array<1> {}
+        impl Array<2> {}
+        impl<const N: usize> Array<N> {}
+        impl left::T {}
+        impl right::T {}
+        mod nested { impl left::T {} }
+    "#;
+    accepts(&layout(source));
+
+    for source in [
+        "impl Expiry<'static> {} impl<'a> Expiry<'a> {}",
+        "impl Expiry<'static> {} impl Expiry<'_> {}",
+        "impl Foo<&'static str> {} impl<'a> Foo<&'a str> {}",
+        "impl<T: 'static> Foo<T> {} impl<'a, T: 'a> Foo<'a, T> {}",
+        "impl<'a, T: 'static> Foo<'a, T> {} impl<'a, T: 'a> Foo<'a, T> {}",
+        "impl<'a, T> Foo<'a, T> where T: 'static {} impl<'a, T> Foo<'a, T> where T: 'a {}",
+        "impl<'a> Pair<'a, 'a> {} impl<'a, 'b> Pair<'a, 'b> {}",
+        "impl<'a> Pair<'a, 'a> {} impl Pair<'_, '_> {}",
+        "impl<'a> Foo<&'a str, &'a str> {} impl Foo<&'_ str, &'_ str> {}",
+        "impl Callback<fn(&str)> {} impl<'a> Callback<fn(&'a str)> {}",
+        "impl<F: Fn(&str)> Wrapper<F> {} impl<'a, F: Fn(&'a str)> Wrapper<F> {}",
+        "impl Transform<fn(&str) -> &str> {} impl<'a, 'b> Transform<fn(&'a str) -> &'b str> {}",
+        "impl<'a, 'b: 'a> Pair<'a, 'b> {} impl<'a, 'b> Pair<'a, 'b> {}",
+        "impl<'a, 'b> Pair<'a, 'b> where 'b: 'a {} impl<'a, 'b> Pair<'a, 'b> {}",
+    ] {
+        accepts(&layout(source));
+    }
+}
+
+#[test]
+fn export_impls_join_the_declaration_group_separately_from_rust_methods() {
+    for attr in [
+        "pymethods",
+        "pyo3::pymethods",
+        "wasm_bindgen",
+        "wasm_bindgen::wasm_bindgen",
+    ] {
+        let source = format!(
+            r#"
+            #[{attr}] impl Imported {{ fn exported() {{}} }}
+            pub struct Surface;
+            #[{attr}] impl Surface {{ fn exported() {{}} }}
+            impl Debug for Surface {{}}
+            impl Surface {{ pub fn new() {{}} }}
+            pub struct Other;
+            impl Surface {{ fn helper() {{}} }}
+        "#
+        );
+        accepts(&layout(&source));
+    }
+    let source = "pub struct T; #[pymethods] impl T {}\n#[pymethods]\nimpl self::T {}";
+    assert_eq!(
+        layout(source),
+        ["src/lib.rs:3:1: duplicate export inherent impl `T`"]
+    );
+    for source in [
+        "pub struct T; pub struct Other; #[wasm_bindgen] impl T {}",
+        "#[pymethods] impl T {} pub struct T;",
+    ] {
+        assert_one(&layout(source), "place inherent impl `T`");
+    }
 }
 
 #[test]
@@ -549,8 +724,8 @@ fn macros_can_straddle_only_the_visibility_boundary() {
 fn inherent_impls_order_their_own_methods_and_trail_test_items() {
     let source = r#"
         #[cfg(not(test))] pub struct S;
-        #[cfg(not(test))] impl S {}
         pub(in crate) fn run() {}
+        #[cfg(not(test))] impl S {}
         #[cfg(test)] struct S;
         #[cfg(test)] impl S {
             fn helper() {}
@@ -574,19 +749,19 @@ fn inherent_impls_order_their_own_methods_and_trail_test_items() {
     assert!(errors[2].contains("end of the inherent impl"));
 
     let source = r#"
-        struct S;
-        impl S {
-            fn helper() {}
-            #[cfg(test)] pub fn fixture() {}
-        }
+        pub struct S;
         impl S {
             pub fn entry() {}
-            fn helper2() {}
-            #[cfg(test)] more!();
+            #[cfg(test)] pub fn fixture() {}
         }
         impl T for S {
             #[cfg(test)] fn fixture() {}
             fn entry() {}
+        }
+        impl S {
+            fn helper() {}
+            fn helper2() {}
+            #[cfg(test)] more!();
         }
     "#;
     accepts(&layout(source));

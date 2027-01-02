@@ -15,14 +15,19 @@
 //! Single-file checks on syntax and item order.
 
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use syn::Expr;
 use syn::FnArg;
+use syn::GenericParam;
 use syn::ImplItem;
 use syn::Item;
+use syn::ItemImpl;
 use syn::ParenthesizedGenericArguments;
 use syn::Path;
 use syn::Visibility;
+use syn::WherePredicate;
+use syn::fold::Fold;
 use syn::spanned::Spanned;
 use syn::visit;
 use syn::visit::Visit;
@@ -32,6 +37,7 @@ use crate::lint::Diagnostics;
 use crate::lint::ident_name;
 use crate::lint::item_decl;
 use crate::lint::nominal_path;
+use crate::lint::path_segments;
 use crate::lint::tokens::TokenEvent;
 use crate::lint::walk::Context;
 use crate::lint::walk::Rule;
@@ -81,6 +87,7 @@ impl Rule for ItemLayout {
                 }
             })
             .collect();
+        let mut inherent = HashMap::new();
         let mut current = Section::Mod;
         let mut adjacent = None;
         for item in items {
@@ -94,14 +101,22 @@ impl Rule for ItemLayout {
                 Item::Impl(block) => {
                     let name = nominal_path(&block.self_ty)
                         .and_then(|path| local_name(path, &ctx.module_path));
-                    adjacent = previous.filter(|&ty| Some(ty) == name);
                     let target = name.and_then(|name| local.get(name));
-                    let fallback = if let Some((_, path, _)) = &block.trait_ {
-                        local_name(path, &ctx.module_path)
-                            .and_then(|name| local.get(name))
-                            .map_or(Section::Public, |&(section, _)| section)
+                    let decl = target.map(|&(section, _)| section);
+                    let section = if let Some((_, path, _)) = &block.trait_ {
+                        decl.or_else(|| {
+                            let name = local_name(path, &ctx.module_path)?;
+                            local.get(name).map(|&(section, _)| section)
+                        })
+                        .unwrap_or(Section::Public)
                     } else {
-                        let separated = adjacent.is_none()
+                        inherent_section(block, name, decl, &mut inherent, diag)
+                    };
+
+                    if Some(section) == decl {
+                        adjacent = previous.filter(|&ty| Some(ty) == name);
+                        let separated = block.trait_.is_none()
+                            && adjacent.is_none()
                             && matches!(target, Some((_, Item::Struct(_) | Item::Enum(_))));
                         if let Some(name) = name.filter(|_| separated) {
                             diag.report(
@@ -111,9 +126,8 @@ impl Rule for ItemLayout {
                                 ),
                             );
                         }
-                        check_inherent_impl(&block.items, diag)
-                    };
-                    target.map_or(fallback, |&(section, _)| section)
+                    }
+                    section
                 }
                 _ => match item_decl(item) {
                     Some((name, vis, _)) => {
@@ -195,6 +209,103 @@ impl Section {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum InherentKind {
+    Plain,
+    Export,
+}
+
+impl InherentKind {
+    fn of(block: &ItemImpl) -> Self {
+        for attr in &block.attrs {
+            let Some(part) = attr.path().segments.last() else {
+                continue;
+            };
+            if part.ident == "pymethods" || part.ident == "wasm_bindgen" {
+                return Self::Export;
+            }
+        }
+        Self::Plain
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct InherentKey {
+    kind: InherentKind,
+    target: Path,
+    params: Vec<GenericParam>,
+    predicates: Vec<WherePredicate>,
+    cfg: Vec<syn::Attribute>,
+}
+
+impl InherentKey {
+    fn new(block: &ItemImpl, path: &Path, local: bool, kind: InherentKind) -> Self {
+        // Strip self:: or crate::module:: while keeping the type's arguments.
+        let target = if local {
+            Path {
+                leading_colon: None,
+                segments: path.segments.last().cloned().into_iter().collect(),
+            }
+        } else {
+            path.clone()
+        };
+        // Number lifetimes by first use in the target, then reuse those names in bounds.
+        let mut normalize = NormalizeLifetimes::default();
+        let target = normalize.fold_path(target);
+        let params = block
+            .generics
+            .params
+            .iter()
+            .filter(|param| !matches!(param, GenericParam::Lifetime(lt) if lt.bounds.is_empty()))
+            .map(|param| normalize.fold_generic_param(param.clone()))
+            .collect();
+        let predicates = block
+            .generics
+            .where_clause
+            .iter()
+            .flat_map(|clause| &clause.predicates)
+            .map(|pred| normalize.fold_where_predicate(pred.clone()))
+            .collect();
+        let cfg = block
+            .attrs
+            .iter()
+            .filter(|attr| attr.path().is_ident("cfg"))
+            .cloned()
+            .collect();
+        Self {
+            kind,
+            target,
+            params,
+            predicates,
+            cfg,
+        }
+    }
+}
+
+#[derive(Default)]
+struct NormalizeLifetimes {
+    named: HashMap<syn::Ident, syn::Lifetime>,
+    next: usize,
+}
+
+impl Fold for NormalizeLifetimes {
+    fn fold_lifetime(&mut self, lifetime: syn::Lifetime) -> syn::Lifetime {
+        if lifetime.ident == "static" {
+            return lifetime;
+        }
+        if let Some(name) = self.named.get(&lifetime.ident) {
+            return name.clone();
+        }
+        let name = syn::Lifetime::new(&format!("'_{}", self.next), lifetime.span());
+        self.next += 1;
+        // Each anonymous lifetime denotes a fresh parameter.
+        if lifetime.ident != "_" {
+            self.named.insert(lifetime.ident, name.clone());
+        }
+        name
+    }
+}
+
 fn local_name<'a>(path: &'a Path, module: &[String]) -> Option<&'a syn::Ident> {
     if path.leading_colon.is_some() {
         return None;
@@ -211,10 +322,52 @@ fn local_name<'a>(path: &'a Path, module: &[String]) -> Option<&'a syn::Ident> {
     }
 }
 
-fn check_inherent_impl(items: &[ImplItem], diag: &mut Diagnostics) -> Section {
+fn inherent_section(
+    block: &ItemImpl,
+    name: Option<&syn::Ident>,
+    decl: Option<Section>,
+    seen: &mut HashMap<InherentKey, Section>,
+    diag: &mut Diagnostics,
+) -> Section {
+    let (widest, narrowest) = check_inherent_impl(&block.items, diag);
+    let kind = InherentKind::of(block);
+    // Both ends of a split must reflect the visibility of the type itself.
+    let (widest, narrowest) = match (kind, decl) {
+        (InherentKind::Plain, Some(d)) => (widest.max(d), narrowest.max(d)),
+        (InherentKind::Plain, None) => (widest, narrowest),
+        // Exported methods can be syntactically private in Rust.
+        (InherentKind::Export, _) => {
+            let section = decl.unwrap_or(Section::Public);
+            (section, section)
+        }
+    };
+    let Some(path) = nominal_path(&block.self_ty) else {
+        return widest;
+    };
+    let key = InherentKey::new(block, path, name.is_some(), kind);
+    seen.entry(key)
+        .and_modify(|previous| {
+            if kind == InherentKind::Export || widest <= *previous {
+                let name = name.map_or_else(|| path_segments(path).join("::"), ident_name);
+                let message = match kind {
+                    InherentKind::Export => format!("duplicate export inherent impl `{name}`"),
+                    InherentKind::Plain => format!(
+                        "split inherent impl `{name}` only into strictly narrower visibility blocks"
+                    ),
+                };
+                diag.report(block.impl_token.span, message);
+            }
+            *previous = (*previous).max(narrowest);
+        })
+        .or_insert(narrowest);
+    widest
+}
+
+fn check_inherent_impl(items: &[ImplItem], diag: &mut Diagnostics) -> (Section, Section) {
     let mut saw_test = false;
     let mut current = Section::Public;
     let mut widest = Section::Private;
+    let mut narrowest = Section::Public;
     for item in items {
         let attrs = enum_attrs!(item, ImplItem::{Const, Fn, Type, Macro});
         let Some(attrs) = attrs else { continue };
@@ -236,6 +389,7 @@ fn check_inherent_impl(items: &[ImplItem], diag: &mut Diagnostics) -> Section {
         };
         let section = Section::visibility(vis);
         widest = widest.min(section);
+        narrowest = narrowest.max(section);
         if matches!(item, ImplItem::Fn(_)) {
             if section < current {
                 diag.report(
@@ -246,5 +400,6 @@ fn check_inherent_impl(items: &[ImplItem], diag: &mut Diagnostics) -> Section {
             current = current.max(section);
         }
     }
-    widest
+    // With no production members, both ends default to private.
+    (widest, narrowest.max(widest))
 }

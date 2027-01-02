@@ -440,6 +440,146 @@ impl Qp {
             .map_err(SolveOutcome::into_err)
     }
 
+    pub(super) fn probe(self, huber: Vec<(Row, f64)>) -> Result<Vec<f64>> {
+        let n = self.linear.len();
+        let mut base = vec![[0.; BAND]; n];
+        for (i, j, v) in self.hessian.entries() {
+            base[i][j - i] += v;
+        }
+        let count = (self.inequalities.len() + 2 * huber.len()) as f64;
+        let mut dual = self
+            .inequalities
+            .into_iter()
+            .map(|r| Dual::new(r, None))
+            .chain(
+                huber
+                    .into_iter()
+                    .map(|(r, w)| Dual::new(r.canonical(), Some(w))),
+            )
+            .collect::<Vec<_>>();
+        let mut x = vec![0.; n];
+        for _ in 0..128 {
+            let mut matrix = base.clone();
+            let mut rhs = self.linear.iter().map(|v| -v).collect::<Vec<_>>();
+            let mut norm = self.linear.iter().map(|v| 1. + v.abs()).collect::<Vec<_>>();
+            for i in 0..n {
+                rhs[i] -= base[i][0] * x[i];
+                norm[i] += (base[i][0] * x[i]).abs();
+                for j in 1..(n - i).min(BAND) {
+                    rhs[i] -= base[i][j] * x[i + j];
+                    rhs[i + j] -= base[i][j] * x[i];
+                    norm[i] += (base[i][j] * x[i + j]).abs();
+                    norm[i + j] += (base[i][j] * x[i]).abs();
+                }
+            }
+            let mu = dual.iter().map(Dual::gap).sum::<f64>() / count;
+            let mut feasibility = 0f64;
+            let mut hard_feasible = true;
+            for d in &mut dual {
+                d.step = [0.; 3];
+                d.offset = d.row.eval(&x) - d.curvature * d.z;
+                if d.curvature == 0. {
+                    let scale = d.row.const_term.abs()
+                        + d.row
+                            .terms
+                            .iter()
+                            .map(|&(i, a)| (a * x[i]).abs())
+                            .sum::<f64>();
+                    hard_feasible &= d.offset <= 1e-12 + 1e-13 * scale;
+                }
+                feasibility = feasibility.max((d.offset + d.lower - d.upper).abs());
+                d.scale = 1. / (d.curvature + d.lower / d.z + d.upper / d.other);
+                for (m, &(i, a)) in d.row.terms.iter().enumerate() {
+                    rhs[i] -= d.z * a;
+                    norm[i] += (d.z * a).abs();
+                    for &(j, b) in &d.row.terms[m..] {
+                        matrix[i][j - i] += d.scale * a * b;
+                    }
+                }
+            }
+            let stationary = rhs.iter().zip(norm).all(|(v, n)| v.abs() < 1e-6 * n);
+            let feasible = stationary && feasibility < 1e-6;
+            // Endpoint controls are the OTM tail premiums, and every hard
+            // inequality (tail bounds and interior densities) must hold
+            // tightly so no interior spline call or put dips below zero.
+            if mu < 1e-7
+                && feasible
+                && hard_feasible
+                && x[0] >= 0.
+                && x[n - 1] >= 0.
+                && x.iter().all(|v| v.is_finite())
+            {
+                return Ok(x);
+            }
+            factor(&mut matrix)?;
+            // Mehrotra predictor and centering/corrector reuse the factor.
+            // Once feasible use a short centering step. A second-order
+            // predictor at a box corner can overshoot on alternating faces.
+            let mut target = if feasible { 0.1 * mu } else { 0. };
+            for predictor in [true, false].into_iter().skip(usize::from(feasible)) {
+                let mut b = rhs.clone();
+                for d in &mut dual {
+                    let [z, l, u] = d.step;
+                    let lo = (target - z * l) / d.z;
+                    let hi = (target + z * u) / d.other;
+                    let dz = d.scale * (d.offset + lo - hi);
+                    d.step = [dz, lo - d.lower, hi - d.upper];
+                    for &(i, a) in &d.row.terms {
+                        b[i] -= a * dz;
+                    }
+                }
+                let dx = backsolve(&matrix, b);
+                let mut step = 1f64;
+                for d in &mut dual {
+                    let dr = d.row.terms.iter().map(|&(i, v)| dx[i] * v).sum::<f64>();
+                    d.step[0] += d.scale * dr;
+                    let z = d.step[0];
+                    d.step[1] -= d.lower / d.z * z;
+                    d.step[2] += d.upper / d.other * z;
+                    for (value, dir) in [
+                        (d.z, z),
+                        (d.other, -z),
+                        (d.lower, d.step[1]),
+                        (d.upper, d.step[2]),
+                    ] {
+                        if dir < 0. {
+                            step = step.min(-value / dir);
+                        }
+                    }
+                }
+                if predictor {
+                    let gap = dual
+                        .iter()
+                        .map(|d| {
+                            let [z, l, u] = d.step;
+                            let lower = (d.z + step * z) * (d.lower + step * l);
+                            if d.curvature > 0. {
+                                lower + (d.other - step * z) * (d.upper + step * u)
+                            } else {
+                                lower
+                            }
+                        })
+                        .sum::<f64>()
+                        / count;
+                    target = mu * (gap / mu).powi(3);
+                } else {
+                    step *= 0.995;
+                    for (v, h) in x.iter_mut().zip(dx) {
+                        *v += step * h;
+                    }
+                    for d in &mut dual {
+                        let [z, l, u] = d.step;
+                        d.z += step * z;
+                        d.other -= step * z;
+                        d.lower += step * l;
+                        d.upper += step * u;
+                    }
+                }
+            }
+        }
+        bail!(UnfoldError::solver_failure("Huber probe did not converge"))
+    }
+
     // A second coordinate system for ill-conditioned joint problems.
     // With x = S y transform the complete objective and every inequality.
     // Check absolute control bounds after mapping back to x, since the
@@ -706,148 +846,6 @@ impl Qp {
             .map(|(i, j, v)| (if i == j { 0.5 * v } else { v }) * x[i] * x[j])
             .sum();
         linear + quad
-    }
-}
-
-impl Qp {
-    pub(super) fn probe(self, huber: Vec<(Row, f64)>) -> Result<Vec<f64>> {
-        let n = self.linear.len();
-        let mut base = vec![[0.; BAND]; n];
-        for (i, j, v) in self.hessian.entries() {
-            base[i][j - i] += v;
-        }
-        let count = (self.inequalities.len() + 2 * huber.len()) as f64;
-        let mut dual = self
-            .inequalities
-            .into_iter()
-            .map(|r| Dual::new(r, None))
-            .chain(
-                huber
-                    .into_iter()
-                    .map(|(r, w)| Dual::new(r.canonical(), Some(w))),
-            )
-            .collect::<Vec<_>>();
-        let mut x = vec![0.; n];
-        for _ in 0..128 {
-            let mut matrix = base.clone();
-            let mut rhs = self.linear.iter().map(|v| -v).collect::<Vec<_>>();
-            let mut norm = self.linear.iter().map(|v| 1. + v.abs()).collect::<Vec<_>>();
-            for i in 0..n {
-                rhs[i] -= base[i][0] * x[i];
-                norm[i] += (base[i][0] * x[i]).abs();
-                for j in 1..(n - i).min(BAND) {
-                    rhs[i] -= base[i][j] * x[i + j];
-                    rhs[i + j] -= base[i][j] * x[i];
-                    norm[i] += (base[i][j] * x[i + j]).abs();
-                    norm[i + j] += (base[i][j] * x[i]).abs();
-                }
-            }
-            let mu = dual.iter().map(Dual::gap).sum::<f64>() / count;
-            let mut feasibility = 0f64;
-            let mut hard_feasible = true;
-            for d in &mut dual {
-                d.step = [0.; 3];
-                d.offset = d.row.eval(&x) - d.curvature * d.z;
-                if d.curvature == 0. {
-                    let scale = d.row.const_term.abs()
-                        + d.row
-                            .terms
-                            .iter()
-                            .map(|&(i, a)| (a * x[i]).abs())
-                            .sum::<f64>();
-                    hard_feasible &= d.offset <= 1e-12 + 1e-13 * scale;
-                }
-                feasibility = feasibility.max((d.offset + d.lower - d.upper).abs());
-                d.scale = 1. / (d.curvature + d.lower / d.z + d.upper / d.other);
-                for (m, &(i, a)) in d.row.terms.iter().enumerate() {
-                    rhs[i] -= d.z * a;
-                    norm[i] += (d.z * a).abs();
-                    for &(j, b) in &d.row.terms[m..] {
-                        matrix[i][j - i] += d.scale * a * b;
-                    }
-                }
-            }
-            let stationary = rhs.iter().zip(norm).all(|(v, n)| v.abs() < 1e-6 * n);
-            let feasible = stationary && feasibility < 1e-6;
-            // Endpoint controls are the OTM tail premiums, and every hard
-            // inequality (tail bounds and interior densities) must hold
-            // tightly so no interior spline call or put dips below zero.
-            if mu < 1e-7
-                && feasible
-                && hard_feasible
-                && x[0] >= 0.
-                && x[n - 1] >= 0.
-                && x.iter().all(|v| v.is_finite())
-            {
-                return Ok(x);
-            }
-            factor(&mut matrix)?;
-            // Mehrotra predictor and centering/corrector reuse the factor.
-            // Once feasible use a short centering step. A second-order
-            // predictor at a box corner can overshoot on alternating faces.
-            let mut target = if feasible { 0.1 * mu } else { 0. };
-            for predictor in [true, false].into_iter().skip(usize::from(feasible)) {
-                let mut b = rhs.clone();
-                for d in &mut dual {
-                    let [z, l, u] = d.step;
-                    let lo = (target - z * l) / d.z;
-                    let hi = (target + z * u) / d.other;
-                    let dz = d.scale * (d.offset + lo - hi);
-                    d.step = [dz, lo - d.lower, hi - d.upper];
-                    for &(i, a) in &d.row.terms {
-                        b[i] -= a * dz;
-                    }
-                }
-                let dx = backsolve(&matrix, b);
-                let mut step = 1f64;
-                for d in &mut dual {
-                    let dr = d.row.terms.iter().map(|&(i, v)| dx[i] * v).sum::<f64>();
-                    d.step[0] += d.scale * dr;
-                    let z = d.step[0];
-                    d.step[1] -= d.lower / d.z * z;
-                    d.step[2] += d.upper / d.other * z;
-                    for (value, dir) in [
-                        (d.z, z),
-                        (d.other, -z),
-                        (d.lower, d.step[1]),
-                        (d.upper, d.step[2]),
-                    ] {
-                        if dir < 0. {
-                            step = step.min(-value / dir);
-                        }
-                    }
-                }
-                if predictor {
-                    let gap = dual
-                        .iter()
-                        .map(|d| {
-                            let [z, l, u] = d.step;
-                            let lower = (d.z + step * z) * (d.lower + step * l);
-                            if d.curvature > 0. {
-                                lower + (d.other - step * z) * (d.upper + step * u)
-                            } else {
-                                lower
-                            }
-                        })
-                        .sum::<f64>()
-                        / count;
-                    target = mu * (gap / mu).powi(3);
-                } else {
-                    step *= 0.995;
-                    for (v, h) in x.iter_mut().zip(dx) {
-                        *v += step * h;
-                    }
-                    for d in &mut dual {
-                        let [z, l, u] = d.step;
-                        d.z += step * z;
-                        d.other -= step * z;
-                        d.lower += step * l;
-                        d.upper += step * u;
-                    }
-                }
-            }
-        }
-        bail!(UnfoldError::solver_failure("Huber probe did not converge"))
     }
 }
 

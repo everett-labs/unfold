@@ -294,9 +294,7 @@ impl<'a> Expiry<'a> {
     }
 
     smile_queries!();
-}
 
-impl Expiry<'_> {
     /// Annualized [model-free implied variance](ModelFreeVariance) from the
     /// European-equivalent terminal distribution (VIX-style continuous strikes).
     ///
@@ -408,9 +406,7 @@ impl<'a> InterpolatedExpiry<'a> {
     }
 
     smile_queries!();
-}
 
-impl InterpolatedExpiry<'_> {
     /// Annualized [model-free implied variance](ModelFreeVariance) from the
     /// European-equivalent terminal distribution. An exact listed maturity
     /// retains the [fitted breakdown](Expiry::model_free_variance) when available.
@@ -557,9 +553,7 @@ impl<'a> Distribution<'a> {
     pub fn quantile(&self, p: f64) -> Option<f64> {
         self.inner.quantile(p)
     }
-}
 
-impl<'a> Distribution<'a> {
     /// Expected value in the current coordinate.
     pub fn mean(&self) -> Result<f64> {
         self.inner.mean()
@@ -574,9 +568,7 @@ impl<'a> Distribution<'a> {
     pub fn mode(&self) -> Result<Option<f64>> {
         self.inner.mode()
     }
-}
 
-impl<'a> Distribution<'a> {
     /// Undiscounted expectation `E[f(X)]` using [`ExpectationOptions::default`].
     ///
     /// The argument is a price, a [normalized ratio](Self::normalized), or
