@@ -356,8 +356,9 @@ fn black_prices_inversion_and_vega_match_the_direct_call_formula() {
 
 #[test]
 fn vega_uses_the_pricing_cutoff_in_variance_units() {
-    let below = 1e-8_f64.next_down();
-    let above = 1e-8_f64.next_up();
+    let cutoff = 1e-8_f64.to_bits();
+    let below = f64::from_bits(cutoff - 1);
+    let above = f64::from_bits(cutoff + 1);
     assert_eq!(normalized_vega(1., below, 1.), 0.);
     assert_abs_diff_eq!(
         normalized_vega(1., above, 1.),
