@@ -18,6 +18,7 @@
 mod grid;
 mod lattice;
 mod tree;
+
 mod tangent;
 
 pub use crate::american::grid::CashDividend;
