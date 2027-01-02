@@ -14,14 +14,14 @@
 
 //! Spot curve interpolation and cash dividend geometry for fixed-clock sensitivities.
 
-use crate::american::lattice::Lattice;
+use crate::american::grid::CashDividend;
+use crate::american::grid::Grid;
+use crate::american::grid::MIN_ESCROW_RATIO;
+use crate::american::grid::MIN_SCALE;
+use crate::american::grid::TreeSchedule;
+use crate::american::grid::effective_drop;
+use crate::american::grid::group_dividends;
 use crate::american::tangent::jet::Jet;
-use crate::american::tree::CashDividend;
-use crate::american::tree::MIN_ESCROW_RATIO;
-use crate::american::tree::MIN_SCALE;
-use crate::american::tree::TreeSchedule;
-use crate::american::tree::effective_drop;
-use crate::american::tree::group_dividends;
 
 /// A spot curve knot excluding the origin. Floored prepaid knots have no
 /// sensitivity to their prepaid input.
@@ -54,7 +54,7 @@ impl<'a> SpotSchedule<'a> {
         schedule: &'a TreeSchedule<'a>,
         knots: Vec<SpotKnot>,
         spot: f64,
-        grid: &Lattice,
+        grid: &Grid,
         dividends: impl Iterator<Item = DividendSpec>,
     ) -> (Self, Vec<Payment>) {
         let mut curve = Self {
@@ -149,7 +149,7 @@ impl<'a> SpotSchedule<'a> {
 
     fn payments(
         &self,
-        grid: &Lattice,
+        grid: &Grid,
         dividends: impl Iterator<Item = DividendSpec>,
     ) -> (Vec<Payment>, bool) {
         if grid.escrow_pv == 0.0 {

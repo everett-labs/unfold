@@ -17,8 +17,16 @@
 use std::alloc::Layout;
 
 use crate::OptionKind;
-use crate::american::lattice::Lattice;
+use crate::american::grid::Grid;
+use crate::american::grid::JUMP_DRIFT_MARGIN;
+use crate::american::grid::MAX_STEP_DISCOUNT;
+use crate::american::grid::MAX_STEP_GROWTH;
+use crate::american::grid::MIN_SCALE;
+use crate::american::grid::MIN_STEP_DISCOUNT;
+use crate::american::grid::MIN_STEP_GROWTH;
+use crate::american::grid::TreeSchedule;
 use crate::american::lattice::MIN_PROB;
+use crate::american::lattice::last_continuation;
 use crate::american::tangent::jet::Jet;
 use crate::american::tangent::spot::DividendSpec;
 use crate::american::tangent::spot::Payment;
@@ -27,13 +35,6 @@ use crate::american::tangent::spot::SpotKnot;
 use crate::american::tangent::spot::SpotSchedule;
 use crate::american::tangent::spot::knot_weight;
 use crate::american::tree::ExerciseTree;
-use crate::american::tree::JUMP_DRIFT_MARGIN;
-use crate::american::tree::MAX_STEP_DISCOUNT;
-use crate::american::tree::MAX_STEP_GROWTH;
-use crate::american::tree::MIN_SCALE;
-use crate::american::tree::MIN_STEP_DISCOUNT;
-use crate::american::tree::MIN_STEP_GROWTH;
-use crate::american::tree::TreeSchedule;
 use crate::black::delta_and_density;
 
 /// The triangular exercise trace cannot be represented or allocated.
@@ -48,7 +49,7 @@ pub(super) struct TangentLattice {
 }
 
 impl TangentLattice {
-    pub(super) fn futures(grid: &Lattice, tree: &ExerciseTree) -> Self {
+    pub(super) fn futures(grid: &Grid, tree: &ExerciseTree) -> Self {
         let mut steps = Vec::with_capacity(grid.steps.len());
         let growth = Jet::constant(1.0);
         for step in &grid.steps {
@@ -71,7 +72,7 @@ impl TangentLattice {
     }
 
     pub(super) fn futures_scheduled(
-        grid: &Lattice,
+        grid: &Grid,
         tree: &ExerciseTree,
         schedule: &TreeSchedule<'_>,
         expiry_discount: f64,
@@ -147,7 +148,7 @@ impl TangentLattice {
     }
 
     pub(super) fn spot(
-        grid: &Lattice,
+        grid: &Grid,
         spot: f64,
         expiry: usize,
         schedule: &TreeSchedule<'_>,
@@ -236,7 +237,7 @@ impl TangentLattice {
 
     pub(super) fn rollback(
         &self,
-        grid: &Lattice,
+        grid: &Grid,
         kind: OptionKind,
         strike: f64,
         sigma: Jet,
@@ -280,7 +281,7 @@ impl TangentLattice {
                 };
                 return Ok((invalid, Vec::new(), None));
             }
-            let value = grid.last_continuation(kind, strike, spot.value, volatility);
+            let value = last_continuation(grid, kind, strike, spot.value, volatility);
             let forward = spot * terminal.growth;
             let (delta, density) = delta_and_density(
                 kind,

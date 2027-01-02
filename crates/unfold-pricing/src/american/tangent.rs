@@ -20,16 +20,16 @@ mod jet;
 mod spot;
 
 use crate::OptionKind;
+use crate::american::grid::TreeSchedule;
 use crate::american::lattice::MAX_VOL;
 use crate::american::lattice::MIN_VOL;
-use crate::american::lattice::Taper;
 use crate::american::tangent::adjoint::SpotAdjoint;
 use crate::american::tangent::forward::Earlier;
 use crate::american::tangent::forward::TangentLattice;
 use crate::american::tangent::forward::Trace;
 use crate::american::tangent::jet::Jet;
 use crate::american::tree::ExerciseTree;
-use crate::american::tree::TreeSchedule;
+use crate::american::tree::Taper;
 use crate::black::MIN_VARIANCE;
 use crate::black::delta_and_density;
 use crate::black::normalized_price;
@@ -62,7 +62,7 @@ impl Tangent {
         knots: Vec<SpotKnot>,
         dividends: impl Iterator<Item = DividendSpec>,
     ) -> Self {
-        let (lattice, spot_adjoint) = match &tree.lattice {
+        let (lattice, spot_adjoint) = match &tree.grid {
             Some(grid) => {
                 let (lattice, input) = TangentLattice::spot(
                     grid,
@@ -92,7 +92,7 @@ impl Tangent {
         curve: Option<&TreeSchedule<'_>>,
         expiry_discount: f64,
     ) -> Self {
-        let lattice = tree.lattice.as_ref().map(|grid| match curve {
+        let lattice = tree.grid.as_ref().map(|grid| match curve {
             Some(schedule) => {
                 TangentLattice::futures_scheduled(grid, &tree, schedule, expiry_discount)
             }
@@ -154,7 +154,7 @@ impl Tangent {
         let reference = self.black_tangent(kind, strike, sigma, tree.maturity, tree.discount);
         let mut fallback = reference;
         fallback.try_exercise(intrinsic, strike);
-        let lattice = self.lattice.as_ref().zip(tree.lattice.as_ref());
+        let lattice = self.lattice.as_ref().zip(tree.grid.as_ref());
         let mut earlier = Earlier::default();
         let mut american = if let Some((lattice, grid)) = lattice {
             let volatility = Jet::volatility(sigma).clamp(MIN_VOL, MAX_VOL);
@@ -324,10 +324,10 @@ mod tests {
 
     use crate::OptionKind::Call;
     use crate::OptionKind::Put;
-    use crate::american::lattice::TerminalKnot;
+    use crate::american::grid::DriftModel;
+    use crate::american::grid::TerminalKnot;
     use crate::american::tangent::Tangent;
     use crate::american::tangent::jet::Jet;
-    use crate::american::tree::DriftModel;
     use crate::american::tree::TreeInputs;
 
     #[test]
