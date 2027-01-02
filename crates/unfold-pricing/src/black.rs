@@ -27,6 +27,8 @@ use unfold_math::norm_pdf;
 use unfold_math::scaled_product;
 
 use crate::OptionKind;
+use crate::OptionKind::Call;
+use crate::OptionKind::Put;
 
 /// Black-76 price in contract units.
 #[inline]
@@ -55,8 +57,8 @@ pub fn normalized_price(kind: OptionKind, x: f64, variance: f64) -> f64 {
     }
     if variance.is_infinite() {
         return match kind {
-            OptionKind::Call => 1.0,
-            OptionKind::Put => x,
+            Call => 1.0,
+            Put => x,
         };
     }
 
@@ -137,6 +139,7 @@ impl BlackInversion {
 
         let moneyness = Moneyness::from_ratio(x);
         let inflection = (2.0 * moneyness.k.abs()).sqrt();
+
         let mut lo = 0.0_f64;
         let mut hi = (inflection + 4.0).max(8.0);
         let mut best_abs_err = loop {
@@ -150,15 +153,18 @@ impl BlackInversion {
             }
             hi *= 2.0;
         };
+
         let mut best_s = hi;
         let tolerance = 1e-12 * target;
 
         let near_atm = (2.0 * PI).sqrt() * target / x.sqrt();
         let mut s = clamp_to(inflection.max(near_atm), lo, hi * 0.9);
+
         for _ in 0..32 {
             let terms = moneyness.terms(s);
             let price = terms.otm_price();
             let error = price - target;
+
             if error == 0.0 {
                 return s;
             }
@@ -166,6 +172,7 @@ impl BlackInversion {
                 best_s = s;
                 best_abs_err = error.abs();
             }
+
             if error < 0.0 {
                 lo = s;
             } else {
@@ -175,10 +182,10 @@ impl BlackInversion {
             // A rounded local step can be stationary even with a wide bracket.
             let next = terms.propose_width(price, target);
             let midpoint = 0.5 * (lo + hi);
-            if midpoint == lo
-                || midpoint == hi
-                || (error.abs() <= tolerance && (hi - lo <= 1e-11 * s || next == Some(s)))
-            {
+            let exhausted = midpoint == lo || midpoint == hi;
+            let settled = hi - lo <= 1e-11 * s || next == Some(s);
+
+            if exhausted || (settled && error.abs() <= tolerance) {
                 break;
             }
 
@@ -213,20 +220,23 @@ pub struct FixedDelta {
 impl FixedDelta {
     /// Invert a signed delta in units of the supplied positive hedge multiplier.
     pub fn from_signed(kind: OptionKind, delta: f64, multiplier: f64) -> Result<Self, DeltaError> {
-        let call = kind == OptionKind::Call;
+        let call = kind == Call;
         let d = if call { delta } else { -delta };
         if !(multiplier.is_finite() && d > 0. && d < multiplier) {
             return Err(DeltaError::OutOfRange);
         }
+
         // Subtract before division to preserve the smaller tail near the bound.
         let complement = multiplier - d;
         if d == complement {
             return Ok(Self::from_d1(0.));
         }
+
         let tail = d.min(complement) / multiplier;
         if tail == 0. {
             return Err(DeltaError::Underflow);
         }
+
         let sign = if call == (d < complement) { 1. } else { -1. };
         Ok(Self::from_d1(sign * norm_cdf_inv(tail)))
     }
@@ -270,24 +280,19 @@ impl FixedDelta {
             return 0.;
         }
 
-        let z = self.d1;
+        let d1 = self.d1;
         let k = self.log_moneyness(width);
-        let side = if k >= 0. {
-            OptionKind::Call
-        } else {
-            OptionKind::Put
-        };
-        if let Some(price) = tail_price(side, z, width) {
+        let side = if k >= 0. { Call } else { Put };
+
+        if let Some(price) = tail_price(side, d1, width) {
             return price;
         }
 
-        let scaled = 0.5 * (-0.5 * z * z).exp() * erfcx((width - z).abs() * FRAC_1_SQRT_2);
-        if side == OptionKind::Call {
-            norm_cdf(z) - scaled
-        } else if width <= z {
-            scaled - norm_cdf(-z)
-        } else {
-            k.exp() - scaled - norm_cdf(-z)
+        let tail = scaled_strike_tail(d1, d1 - width);
+        match side {
+            Call => norm_cdf(d1) - tail,
+            Put if width <= d1 => tail - norm_cdf(-d1),
+            Put => k.exp() - tail - norm_cdf(-d1),
         }
     }
 }
@@ -363,22 +368,19 @@ impl BlackHedge {
         let x = strike / forward;
         let sqrt_t = t.sqrt();
         let s = iv * sqrt_t;
+
         let terms = BlackTerms::from_ratio(x, s);
         let BlackTerms { d1, d2, .. } = terms;
-        let eta = kind.sign();
         let phi = norm_pdf(d1);
+
         let delta = terms.forward_delta(kind);
-        // x phi(d2) = phi(d1). Scale the small tail before it can underflow.
-        let adjusted = eta
-            * if eta * d2 <= 0. {
-                0.5 * (-0.5 * d1 * d1).exp() * erfcx(d2.abs() * FRAC_1_SQRT_2)
-            } else {
-                x * norm_cdf(eta * d2)
-            };
+        let adjusted = terms.premium_adjusted_delta(kind);
+
         let m = self.multiplier;
         let d = self.discount;
         let r = self.rate;
         let q = self.yield_rate;
+
         let carry = if q != r {
             scaled_product(&[d, forward, q, delta], &[])
                 - scaled_product(&[d, forward, r, adjusted], &[])
@@ -389,6 +391,7 @@ impl BlackHedge {
             let otm = terms.otm_price();
             scaled_product(&[d, forward, r, kind.intrinsic(1., x) + otm], &[])
         };
+
         BlackGreeks {
             delta: m * delta,
             premium_adjusted_delta: m * adjusted,
@@ -434,31 +437,40 @@ impl BlackTerms {
         sign * norm_cdf(sign * self.d1)
     }
 
+    fn premium_adjusted_delta(&self, kind: OptionKind) -> f64 {
+        let sign = kind.sign();
+        let tail = if sign * self.d2 <= 0. {
+            scaled_strike_tail(self.d1, self.d2)
+        } else {
+            self.x * norm_cdf(sign * self.d2)
+        };
+        sign * tail
+    }
+
     /// Time value for the out-of-the-money side, in forward units.
     #[inline]
     fn otm_price(&self) -> f64 {
-        if self.x == 1. {
-            // CDF(d1) - CDF(-d1) loses the entire ATM premium when the
-            // standard deviation is smaller than machine precision.
-            return libm::erf(self.d1 * FRAC_1_SQRT_2);
+        let Self { x, s, d1, d2 } = *self;
+        if x == 1. {
+            // Subtracting two rounded CDFs can erase the entire ATM premium.
+            return libm::erf(d1 * FRAC_1_SQRT_2);
         }
-        let side = if self.x > 1. {
-            OptionKind::Call
-        } else {
-            OptionKind::Put
-        };
-        if let Some(price) = tail_price(side, self.d1, self.s) {
+
+        let side = if x > 1. { Call } else { Put };
+        if let Some(price) = tail_price(side, d1, s) {
             return price;
         }
+
         match side {
-            OptionKind::Call => norm_cdf(self.d1) - self.x * norm_cdf(self.d2),
-            OptionKind::Put => self.x * norm_cdf(-self.d2) - norm_cdf(-self.d1),
+            Call => norm_cdf(d1) - x * norm_cdf(d2),
+            Put => x * norm_cdf(-d2) - norm_cdf(-d1),
         }
     }
 
     fn propose_width(&self, price: f64, target: f64) -> Option<f64> {
         let s = self.s;
         let vega = norm_pdf(self.d1);
+
         if vega > 1e-14 && price > 1e-12 {
             // Halley's correction uses price'' / price' = d₁ d₂ / s.
             let newton = (price - target) / vega;
@@ -494,6 +506,7 @@ impl Moneyness {
     #[inline]
     fn terms(&self, s: f64) -> BlackTerms {
         let d1 = -self.k / s + 0.5 * s;
+
         BlackTerms {
             x: self.x,
             s,
@@ -503,13 +516,20 @@ impl Moneyness {
     }
 }
 
+/// x Φ(−|d₂|). Use x φ(d₂) = φ(d₁) before the tail can underflow.
+#[inline]
+fn scaled_strike_tail(d1: f64, d2: f64) -> f64 {
+    0.5 * (-0.5 * d1 * d1).exp() * erfcx(d2.abs() * FRAC_1_SQRT_2)
+}
+
 /// Factor out the density when subtracting rounded tails would lose precision.
 #[inline]
 fn tail_price(side: OptionKind, d1: f64, s: f64) -> Option<f64> {
     let a = match side {
-        OptionKind::Call => -d1,
-        OptionKind::Put => d1 - s,
+        Call => -d1,
+        Put => d1 - s,
     };
+
     if a >= 4. || s < 0.1 {
         let density = norm_pdf(d1);
         if density == 0. {
@@ -526,6 +546,7 @@ fn mills_ratio_difference(a: f64, s: f64) -> f64 {
         // Difference the two continued fractions before rounding their values.
         // Each level has the form 1 / (a + n * next).
         let (mut left, mut right, mut diff) = (0., 0., 0.);
+
         for n in (1..=48).rev() {
             let n = f64::from(n);
             left = 1. / (a + n * left);
@@ -539,6 +560,7 @@ fn mills_ratio_difference(a: f64, s: f64) -> f64 {
     let mut prev = norm_cdf(-a) / norm_pdf(a);
     let mut term = s * a.mul_add(prev, -1.);
     let mut sum = term;
+
     for n in 2..=14 {
         let next = s * (a * term + s * prev) / f64::from(n);
         (prev, term) = (term, next);
