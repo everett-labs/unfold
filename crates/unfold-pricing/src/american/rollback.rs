@@ -83,43 +83,27 @@ impl TreePrices {
     }
 }
 
-impl ExerciseTree {
-    // Stopping on one listed date is admissible even when grid spacing or a
-    // step discount bound hides the peak. Use the same variance clock as the tree.
-    pub(super) fn earlier_exercises(
-        &self,
-        kind: OptionKind,
-        strike: f64,
-        sigma: f64,
-    ) -> impl Iterator<Item = (f64, f64)> {
-        self.earlier_variance_times
-            .iter()
-            .zip(&self.floor.earlier)
-            .map(move |(&t, &(f, d))| (t, black_price(kind, f, strike, t, sigma, d)))
-    }
-
-    pub fn price(&self, kind: OptionKind, strike: f64, sigma: f64) -> TreePrices {
-        let european = black_price(
-            kind,
-            self.forward,
-            strike,
-            self.maturity,
-            sigma,
-            self.discount,
-        );
-        let intrinsic = payoff(kind, self.floor.underlying, strike);
-        let american = match &self.lattice {
-            Some(lattice) => lattice
-                .rollback(kind, strike, sigma.clamp(MIN_VOL, MAX_VOL))
-                .corrected(european, intrinsic, strike),
-            None => finite_max(european, intrinsic),
-        };
-        let american = self
-            .earlier_exercises(kind, strike, sigma)
-            .fold(american, |value, (_, exercise)| finite_max(value, exercise));
-        let american = finite_max(american, self.exercise_floor(kind, strike));
-        TreePrices { american, european }
-    }
+pub(super) fn price(tree: &ExerciseTree, kind: OptionKind, strike: f64, sigma: f64) -> TreePrices {
+    let european = black_price(
+        kind,
+        tree.forward,
+        strike,
+        tree.maturity,
+        sigma,
+        tree.discount,
+    );
+    let intrinsic = payoff(kind, tree.floor.underlying, strike);
+    let american = match &tree.lattice {
+        Some(lattice) => lattice
+            .rollback(kind, strike, sigma.clamp(MIN_VOL, MAX_VOL))
+            .corrected(european, intrinsic, strike),
+        None => finite_max(european, intrinsic),
+    };
+    let american = tree
+        .earlier_exercises(kind, strike, sigma)
+        .fold(american, |value, (_, exercise)| finite_max(value, exercise));
+    let american = finite_max(american, tree.exercise_floor(kind, strike));
+    TreePrices { american, european }
 }
 
 impl Step {

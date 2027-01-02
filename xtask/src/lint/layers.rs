@@ -175,6 +175,9 @@ impl Rule for LayerBoundaries {
                     "leaf modules cannot declare production submodules",
                 );
             } else if matches!(policy.kind, Branch(_)) && ctx.module_path.len() == 1 {
+                if !matches!(item.vis, Visibility::Inherited) {
+                    diagnostics.report(item.vis.span(), "branch children must be private");
+                }
                 let name = item.ident.to_string();
                 check_registered_submodule(
                     ctx.crate_name,
@@ -232,36 +235,11 @@ impl Rule for LayerBoundaries {
     }
 
     fn check_use(&self, item: &ItemUse, ctx: &FileContext<'_>, diagnostics: &mut Diagnostics<'_>) {
-        if !enforces_layers(ctx.crate_name) {
-            return;
-        }
-        // check_pricing_root validates exports separately from OptionKind's dependencies.
-        if ctx.crate_name == PRICING
-            && ctx.is_crate_root
-            && !ctx.in_block
-            && matches!(item.vis, Visibility::Public(_))
-        {
-            return;
-        }
-        if !matches!(item.vis, Visibility::Inherited) {
-            check_export_location(item.vis.span(), ctx, diagnostics);
-        }
-        let mut leaves = Vec::new();
-        flatten_use_tree(&item.tree, &mut Vec::new(), &mut leaves);
-        for leaf in leaves {
-            check_path_ref(
-                PathRef {
-                    leading_colon: item.leading_colon.is_some(),
-                    segments: &leaf.segments,
-                    span: leaf.span,
-                    kind: PathKind::Use {
-                        is_glob: leaf.is_glob,
-                    },
-                },
-                ctx,
-                diagnostics,
-            );
-        }
+        let children = match active_policy(ctx).map(|policy| policy.kind) {
+            Some(Branch(children)) if ctx.module_path.len() == 1 && !ctx.in_block => Some(children),
+            _ => None,
+        };
+        check_use_item(item, children, ctx, diagnostics);
     }
 
     fn check_path(&self, path: &Path, ctx: &FileContext<'_>, diagnostics: &mut Diagnostics<'_>) {
@@ -327,7 +305,7 @@ impl Rule for LayerBoundaries {
         for_each_macro(tokens, &mut |ident| check_include(ident, diagnostics));
         scan_tokens(tokens, &mut |item| match item {
             ScannedItem::Impl(item) => self.check_impl(item, ctx, diagnostics),
-            ScannedItem::Use(item) => self.check_use(item, ctx, diagnostics),
+            ScannedItem::Use(item) => check_use_item(item, None, ctx, diagnostics),
             ScannedItem::UnparsedExport(span) => check_export_location(span, ctx, diagnostics),
             ScannedItem::Ident(ident) => {
                 // A standalone `crate` can be a visibility token in `pub(crate)`.
@@ -754,17 +732,87 @@ fn check_include(ident: &proc_macro2::Ident, diagnostics: &mut Diagnostics<'_>) 
     }
 }
 
+fn check_use_item(
+    item: &ItemUse,
+    branch_children: Option<&[&str]>,
+    ctx: &FileContext<'_>,
+    diagnostics: &mut Diagnostics<'_>,
+) {
+    if !enforces_layers(ctx.crate_name) {
+        return;
+    }
+    // check_pricing_root validates exports separately from OptionKind's dependencies.
+    if ctx.crate_name == PRICING
+        && ctx.is_crate_root
+        && !ctx.in_block
+        && matches!(item.vis, Visibility::Public(_))
+    {
+        return;
+    }
+    let mut leaves = Vec::new();
+    flatten_use_tree(&item.tree, &mut Vec::new(), &mut leaves);
+    if !matches!(item.vis, Visibility::Inherited) {
+        if let Some(children) = branch_children {
+            if !is_named_branch_export(item, &leaves, children, ctx) {
+                diagnostics.report(
+                    item.vis.span(),
+                    "branches permit only named public re-exports from registered direct children",
+                );
+            }
+        } else {
+            check_export_location(item.vis.span(), ctx, diagnostics);
+        }
+    }
+    for leaf in leaves {
+        check_path_ref(
+            PathRef {
+                leading_colon: item.leading_colon.is_some(),
+                segments: &leaf.segments,
+                span: leaf.span,
+                kind: PathKind::Use {
+                    is_glob: leaf.is_glob,
+                },
+            },
+            ctx,
+            diagnostics,
+        );
+    }
+}
+
 fn check_export_location(span: Span, ctx: &FileContext<'_>, diagnostics: &mut Diagnostics<'_>) {
     if !ctx.is_crate_root && !matches!(ctx.module_path, [top] if is_facade(ctx.crate_name, top)) {
         diagnostics.report(
             span,
-            "re-exports are only allowed in lib.rs and facade entries",
+            "re-exports are only allowed in lib.rs, facade entries and explicit branch entry imports",
         );
     }
 }
 
 fn is_public_use(item: &Item) -> bool {
     matches!(item, Item::Use(u) if matches!(u.vis, Visibility::Public(_)))
+}
+
+fn is_named_branch_export(
+    export: &ItemUse,
+    leaves: &[UseLeaf],
+    children: &[&str],
+    ctx: &FileContext<'_>,
+) -> bool {
+    matches!(export.vis, Visibility::Public(_))
+        && export.leading_colon.is_none()
+        && !leaves.is_empty()
+        && leaves.iter().all(|leaf| {
+            let [root, parent, child, item] = &leaf.segments[..] else {
+                return false;
+            };
+            !leaf.is_glob
+                && !leaf.is_anonymous
+                && root == "crate"
+                && parent == &ctx.module_path[0]
+                && children.contains(&child.as_str())
+                && !children.contains(&leaf.rename.as_deref().unwrap_or(item))
+                && !ctx.crate_modules.contains(&leaf.segments[1..])
+        })
 }
 
 fn is_named_leaf_export(crate_name: &str, export: &ItemUse) -> bool {
@@ -1245,10 +1293,23 @@ fn check_internal_order(
     let target_sub = rel.get(1).map(String::as_str);
     let order = match policy.kind {
         Library(order) => order,
-        // Parent items such as ExerciseTree are shared. Compare immediate
-        // children even for deeper paths such as tangent::adjoint.
-        Branch(children) if target_sub.is_some_and(|name| !children.contains(&name)) => return,
-        Branch(children) => Ordered(children),
+        Branch(children) => {
+            // Shared parent definitions are allowed. Branch imports must not bypass child ordering.
+            if let Some(name) = target_sub.filter(|name| !children.contains(name)) {
+                if ctx
+                    .definitions
+                    .get(parent)
+                    .is_some_and(|defs| defs.imports.contains(name))
+                {
+                    diagnostics.report(
+                        span,
+                        format_args!("import `{name}` from its defining module instead of branch import `crate::{parent}::{name}`"),
+                    );
+                }
+                return;
+            }
+            Ordered(children)
+        }
         Leaf | Facade => return,
     };
     match (order, target_sub) {

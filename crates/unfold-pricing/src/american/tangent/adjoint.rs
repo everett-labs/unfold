@@ -28,15 +28,15 @@ use crate::american::grid::MIN_STEP_DISCOUNT;
 use crate::american::grid::MIN_STEP_GROWTH;
 use crate::american::rollback::MIN_PROB;
 use crate::american::tangent::DividendSpec;
-use crate::american::tangent::Earlier;
-use crate::american::tangent::Jet;
-use crate::american::tangent::Node;
-use crate::american::tangent::Payment;
 use crate::american::tangent::SpotKnot;
-use crate::american::tangent::SpotSchedule;
-use crate::american::tangent::TangentLattice;
-use crate::american::tangent::TangentStep;
 use crate::american::tangent::TraceUnavailable;
+use crate::american::tangent::jet::Jet;
+use crate::american::tangent::lattice::Earlier;
+use crate::american::tangent::lattice::Node;
+use crate::american::tangent::lattice::Payment;
+use crate::american::tangent::lattice::SpotSchedule;
+use crate::american::tangent::lattice::TangentLattice;
+use crate::american::tangent::lattice::TangentStep;
 
 pub(super) struct Trace {
     // Appended in rollback order, starting with the longest row.

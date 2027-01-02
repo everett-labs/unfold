@@ -21,14 +21,14 @@ use crate::OptionKind::Put;
 use crate::american::CashDividend;
 use crate::american::DriftModel;
 use crate::american::ExerciseTree;
+use crate::american::Tangent;
 use crate::american::TreeInputs;
+use crate::american::TreePrices;
 use crate::american::TreeSchedule;
 use crate::american::grid::FINE;
 use crate::american::rollback::Taper;
-use crate::american::rollback::TreePrices;
 use crate::american::rollback::exercise;
 use crate::american::rollback::refine;
-use crate::american::tangent::Tangent;
 use crate::black::black_price;
 
 #[test]

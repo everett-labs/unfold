@@ -68,6 +68,7 @@ jobs:
         shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          RUNNER_VERSION: ${{ steps.runner.outputs.version }}
           GUNGRAUN_HOME: ${{ runner.temp }}/gungraun
           GUNGRAUN_COLOR: never
           GUNGRAUN_CALLGRIND_ARGS: --cache-sim=no
@@ -78,11 +79,26 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
             base="$RUNNER_TEMP/base"
             git worktree add --detach "$base" "$BASE_SHA"
-            # Use identical inputs and runner versions even when the base predates the suite.
+            # Prefer identical inputs from the PR; if the PR changed internal 0.x APIs so the
+            # updated suite cannot compile against base, fall back to base's own suite.
             git -C "$base" restore --source="$GITHUB_SHA" --worktree -- benches
-            cargo bench --manifest-path "$base/benches/Cargo.toml" --locked -- --save-baseline=base
-            args=(-- --baseline=base)
-            title+=" against ${BASE_SHA:0:12}"
+            if ! cargo check --manifest-path "$base/benches/Cargo.toml" --benches --locked; then
+              git -C "$base" clean -fd -- benches
+              if git -C "$base" cat-file -e HEAD:benches/Cargo.toml 2>/dev/null; then
+                git -C "$base" restore --source=HEAD --worktree -- benches
+              else
+                rm -rf "$base/benches"
+              fi
+            fi
+            if [[ -f "$base/benches/Cargo.toml" ]]; then
+              base_version=$(cargo metadata --manifest-path "$base/benches/Cargo.toml" --locked --format-version 1 |
+                jq -er '.packages[] | select(.name == "gungraun-runner") | .version')
+              if [[ "$base_version" == "$RUNNER_VERSION" ]]; then
+                cargo bench --manifest-path "$base/benches/Cargo.toml" --locked -- --save-baseline=base
+                args=(-- --baseline=base)
+                title+=" against ${BASE_SHA:0:12}"
+              fi
+            fi
           fi
 
           cargo bench --manifest-path benches/Cargo.toml --locked "${args[@]}" | tee "$RUNNER_TEMP/counts.txt"

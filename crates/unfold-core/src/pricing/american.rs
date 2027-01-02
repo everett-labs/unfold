@@ -17,17 +17,17 @@
 use exn::bail;
 use unfold_math::log_ratio;
 use unfold_pricing::american::CashDividend;
+use unfold_pricing::american::DividendSpec;
 use unfold_pricing::american::DriftModel;
 use unfold_pricing::american::ExerciseFloor;
 use unfold_pricing::american::ExerciseTree;
+use unfold_pricing::american::SpotKnot;
+use unfold_pricing::american::Tangent as KernelTangent;
+use unfold_pricing::american::TangentPrice;
 use unfold_pricing::american::TreeInputs;
 use unfold_pricing::american::TreeSchedule;
 use unfold_pricing::american::spot_tree_steps;
-use unfold_pricing::american::tangent::DividendSpec;
-use unfold_pricing::american::tangent::SpotKnot;
-use unfold_pricing::american::tangent::Tangent as KernelTangent;
-use unfold_pricing::american::tangent::TangentPrice;
-use unfold_pricing::american::tangent::trace_fits;
+use unfold_pricing::american::trace_fits;
 
 use crate::contract::OptionKind;
 use crate::ir::carry::Carry;
