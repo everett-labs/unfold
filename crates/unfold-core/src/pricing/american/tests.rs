@@ -159,8 +159,8 @@ fn check_flat_calendar(near_rate: f64) {
             for refine in [Uniform, Refined] {
                 let [near, far] = [0, 1].map(|j| {
                     let tree = pricing_tree(&surface, j, steps, refine);
-                    tree.price(kind.pricing(), 100., (VARIANCE / tree.maturity).sqrt())
-                        .american
+                    tree.price(kind.pricing(), 100., (VARIANCE / tree.maturity()).sqrt())
+                        .american()
                 });
                 let context = format!(
                     "{kind:?} rate={near_rate} steps={steps} refined={refine:?} near={near} far={far} reference={reference}"
@@ -193,10 +193,10 @@ fn futures_exercise_survives_both_sides_of_the_final_step() {
         for kind in [Call, Put] {
             let near_price = near.price(kind.pricing(), 100., (VARIANCE / NEAR).sqrt());
             assert!(near_price.premium() > 0., "{kind:?} increment={increment}");
-            let a = near_price.american;
+            let a = near_price.american();
             let b = far
                 .price(kind.pricing(), 100., ((VARIANCE + increment) / FAR).sqrt())
-                .american;
+                .american();
             assert!(b >= a, "{kind:?} increment={increment} near={a} far={b}");
         }
     }
@@ -215,7 +215,9 @@ fn futures_keep_the_value_of_an_intermediate_discount_peak() {
         for refine in [Uniform, Refined] {
             let tree = pricing_tree(&surface, 2, 75, refine);
             for kind in [Call, Put] {
-                let price = tree.price(kind.pricing(), 100., (w / end).sqrt()).american;
+                let price = tree
+                    .price(kind.pricing(), 100., (w / end).sqrt())
+                    .american();
                 let bound = black_price(kind, 100., 100., 1., VARIANCE.sqrt(), (0.04 * peak).exp());
                 // The strictly increasing clock separates equal variances by 1e-9.
                 assert!(
@@ -233,7 +235,7 @@ fn futures_keep_the_value_of_an_intermediate_discount_peak() {
             let [coarse, refined] = [Uniform, Refined].map(|refine| {
                 pricing_tree(&surface, 2, 75, refine)
                     .price(kind.pricing(), 100., (w / 4.).sqrt())
-                    .american
+                    .american()
             });
             let context = format!("{kind:?} rate={rate} coarse={coarse} refined={refined}");
             let tick = 0.01;
@@ -251,7 +253,7 @@ fn negative_rates_guarantee_discounted_intrinsic_on_the_same_delivery() {
     let surface = futures_surface(-0.04, 0.05, 0.08);
     let tree = pricing_tree(&surface, 1, 75, Uniform);
     for (kind, k) in [(Call, 50.0), (Put, 150.0)] {
-        let price = tree.price(kind.pricing(), k, 0.01).american;
+        let price = tree.price(kind.pricing(), k, 0.01).american();
         let bound = (0.04 * NEAR).exp() * 50.0;
         assert!(price >= bound, "{kind:?} K={k} price={price} bound={bound}");
     }
@@ -308,7 +310,7 @@ fn american_calls_keep_their_price_when_a_nearby_bid_disappears() -> crate::Resu
         .prepare();
         let strikes = (0..=40).map(|i| start + step * f64::from(i));
         let mut expiry = paired_expiry(1., strikes, |kind, k| {
-            let bid = (tree.price(kind.pricing(), k, 0.2).american / tick).floor() * tick;
+            let bid = (tree.price(kind.pricing(), k, 0.2).american() / tick).floor() * tick;
             quoted(kind, k, bid, bid + tick)
         });
         expiry.public_forward = spec.is_futures().then_some(100.0);
@@ -345,10 +347,10 @@ fn quoted_pair(
     itm_half_spread: f64,
 ) -> [Quote; 2] {
     [Call, Put].map(|kind| {
-        let price = tree.price(kind.pricing(), strike, sigma).american;
+        let price = tree.price(kind.pricing(), strike, sigma).american();
         let otm = match kind {
-            Call => strike >= tree.forward,
-            Put => strike < tree.forward,
+            Call => strike >= tree.forward(),
+            Put => strike < tree.forward(),
         };
         let half_spread = if otm {
             (0.015 * price).clamp(0.05, otm_cap)
@@ -510,7 +512,7 @@ fn low_volatility_dividend_wings_survive_wide_spreads() -> crate::Result<()> {
         .prepare();
         let strikes = (82..=118).step_by(2).map(f64::from);
         expiries.push(paired_expiry(t, strikes, |kind, k| {
-            let price = tree.price(kind.pricing(), k, 0.09).american;
+            let price = tree.price(kind.pricing(), k, 0.09).american();
             spread(kind, k, price, 0.1, 0.)
         }));
     }

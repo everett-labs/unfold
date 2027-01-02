@@ -22,9 +22,8 @@ use crate::american::lattice::MIN_PROB;
 use crate::american::tangent::jet::Jet;
 use crate::american::tangent::spot::DividendSpec;
 use crate::american::tangent::spot::Payment;
-use crate::american::tangent::spot::Point;
-use crate::american::tangent::spot::Raw;
 use crate::american::tangent::spot::SpotAdjointInput;
+use crate::american::tangent::spot::SpotKnot;
 use crate::american::tangent::spot::SpotSchedule;
 use crate::american::tangent::spot::knot_weight;
 use crate::american::tree::ExerciseTree;
@@ -45,7 +44,7 @@ pub(super) struct TangentLattice {
     pub(super) escrowed_spot: Jet,
     min_log_jump: Jet,
     pub(super) steps: Vec<TangentStep>,
-    pub(super) earlier: Vec<DiscountPath>,
+    earlier: Vec<DiscountPath>,
 }
 
 impl TangentLattice {
@@ -149,20 +148,18 @@ impl TangentLattice {
 
     pub(super) fn spot(
         grid: &Lattice,
-        schedule: SpotSchedule<'_>,
+        spot: f64,
+        expiry: usize,
+        schedule: &TreeSchedule<'_>,
+        knots: Vec<SpotKnot>,
         dividends: impl Iterator<Item = DividendSpec>,
     ) -> (Self, Option<SpotAdjointInput>) {
-        let (payments, has_escrowed_payment) = schedule.payments(grid, dividends);
-        let escrow = if has_escrowed_payment {
-            Jet::payment_pv(grid.escrow_pv)
-        } else {
-            Jet::constant(grid.escrow_pv)
-        };
-        let escrowed_spot = schedule.spot - escrow;
-        let schedule = SpotSchedule { escrow, ..schedule };
+        let (schedule, payments) =
+            SpotSchedule::new(expiry, schedule, knots, spot, grid, dividends);
+        let escrowed_spot = schedule.escrowed_spot();
         // The rounded grid endpoint and the maturity can differ by one ulp.
         let node_ratio = schedule.ratio(grid.end_time);
-        let event_ratio = schedule.ratio(schedule.schedule.times[schedule.expiry + 1]);
+        let event_ratio = schedule.ratio(schedule.maturity());
         let forward_floor = schedule.forward_floor();
         let mut start_discount = schedule.discount(0.0);
         let mut start_forward = escrowed_spot;
@@ -191,9 +188,8 @@ impl TangentLattice {
             node.after.value = step.remaining_pv;
             node.before.value = step.remaining_pv + step.node_dividend;
 
-            if schedule.expiry > 0 {
-                points.push(Point::new(
-                    &schedule,
+            if schedule.has_earlier_knots() {
+                points.push(schedule.point(
                     step.time,
                     start_discount,
                     start_forward,
@@ -207,15 +203,8 @@ impl TangentLattice {
                 let discount = schedule.discount(time);
                 let at = discount.max(Jet::constant(MIN_SCALE));
                 let forward = schedule.forward(time, at, event_ratio);
-                if schedule.expiry > 0 {
-                    points.push(Point::new(
-                        &schedule,
-                        time,
-                        discount,
-                        forward,
-                        event.pv_after,
-                        true,
-                    ));
+                if schedule.has_earlier_knots() {
+                    points.push(schedule.point(time, discount, forward, event.pv_after, true));
                 }
                 let factors =
                     Factors::interval(start_discount, start_forward, at, forward, forward_floor);
@@ -228,27 +217,10 @@ impl TangentLattice {
             start_discount = end_discount;
             start_forward = end_forward;
         }
-        let input = (schedule.expiry > 0).then(|| {
-            points.push(Point::new(
-                &schedule,
-                grid.end_time,
-                start_discount,
-                start_forward,
-                0.,
-                false,
-            ));
-            let maturity = schedule.schedule.times[schedule.expiry + 1];
-            SpotAdjointInput {
-                expiry: schedule.expiry,
-                maturity,
-                forward_floor: forward_floor.value,
-                event_anchor: Raw::new(&schedule, maturity, schedule.schedule.discount(maturity)),
-                knots: schedule.knots,
-                points,
-                payments,
-                max_log_step,
-            }
-        });
+        if schedule.has_earlier_knots() {
+            points.push(schedule.point(grid.end_time, start_discount, start_forward, 0., false));
+        }
+        let input = schedule.into_adjoint_input(points, payments, max_log_step);
         let lattice = Self {
             escrowed_spot,
             steps,
@@ -256,6 +228,10 @@ impl TangentLattice {
             min_log_jump: max_log.map(grid.min_log_jump, JUMP_DRIFT_MARGIN),
         };
         (lattice, input)
+    }
+
+    pub(super) fn earlier_controls(&self) -> impl Iterator<Item = f64> + '_ {
+        self.earlier.iter().map(|path| path.control)
     }
 
     pub(super) fn rollback(
@@ -446,17 +422,9 @@ impl Factors {
     }
 }
 
-/// Log-discount slopes for one independent earlier delivery knot.
-/// Separate from Jet so its size stays fixed for every tree.
-pub(super) struct DiscountPath {
-    steps: Vec<f64>,
-    knots: Vec<f64>,
-    pub(super) control: f64,
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct Node {
-    pub(super) spot: Jet,
+    spot: Jet,
     pub(super) american: Jet,
     pub(super) european: Jet,
 }
@@ -554,6 +522,14 @@ pub(super) enum Decision {
     Continue,
     Exercise,
     Event(usize),
+}
+
+/// Log-discount slopes for one independent earlier delivery knot.
+/// Separate from Jet so its size stays fixed for every tree.
+struct DiscountPath {
+    steps: Vec<f64>,
+    knots: Vec<f64>,
+    control: f64,
 }
 
 #[cfg(test)]

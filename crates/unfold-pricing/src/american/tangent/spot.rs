@@ -40,21 +40,114 @@ pub struct DividendSpec {
 }
 
 pub(super) struct SpotSchedule<'a> {
-    pub(super) knots: Vec<SpotKnot>,
-    pub(super) expiry: usize,
-    pub(super) schedule: &'a TreeSchedule<'a>,
-    pub(super) spot: Jet,
-    pub(super) has_published_payment: bool,
-    pub(super) escrow: Jet,
+    knots: Vec<SpotKnot>,
+    expiry: usize,
+    schedule: &'a TreeSchedule<'a>,
+    spot: Jet,
+    has_published_payment: bool,
+    escrow: Jet,
 }
 
-impl SpotSchedule<'_> {
+impl<'a> SpotSchedule<'a> {
+    pub(super) fn new(
+        expiry: usize,
+        schedule: &'a TreeSchedule<'a>,
+        knots: Vec<SpotKnot>,
+        spot: f64,
+        grid: &Lattice,
+        dividends: impl Iterator<Item = DividendSpec>,
+    ) -> (Self, Vec<Payment>) {
+        let mut curve = Self {
+            has_published_payment: knots.get(expiry).is_some_and(|knot| knot.published),
+            knots,
+            expiry,
+            schedule,
+            spot: Jet::spot(spot),
+            escrow: Jet::default(),
+        };
+        let (payments, has_escrowed_payment) = curve.payments(grid, dividends);
+        curve.escrow = if has_escrowed_payment {
+            Jet::payment_pv(grid.escrow_pv)
+        } else {
+            Jet::constant(grid.escrow_pv)
+        };
+        (curve, payments)
+    }
+
+    pub(super) fn maturity(&self) -> f64 {
+        self.schedule.times[self.expiry + 1]
+    }
+
+    pub(super) fn has_earlier_knots(&self) -> bool {
+        self.expiry > 0
+    }
+
+    pub(super) fn escrowed_spot(&self) -> Jet {
+        self.spot - self.escrow
+    }
+
     pub(super) fn forward_floor(&self) -> Jet {
         // A binding denominator floor still moves with spot.
         self.spot.scale(MIN_SCALE)
     }
 
-    pub(super) fn payments(
+    pub(super) fn discount(&self, time: f64) -> Jet {
+        let discount = self.schedule.discount(time);
+        let expiry_discount = self.knots[self.expiry].discount;
+        let slope =
+            discount * knot_weight(&self.schedule.times[1..], self.expiry, time) / expiry_discount;
+        Jet::with_discount(discount, slope)
+    }
+
+    pub(super) fn ratio(&self, time: f64) -> Jet {
+        Jet::forward(self.knots[self.expiry].forward) / self.raw_forward(time, self.discount(time))
+    }
+
+    pub(super) fn forward(&self, time: f64, discount: Jet, terminal_ratio: Jet) -> Jet {
+        let exponent = time / self.maturity();
+        self.raw_forward(time, discount) * terminal_ratio.powf(exponent)
+    }
+
+    pub(super) fn point(
+        &self,
+        time: f64,
+        discount: Jet,
+        forward: Jet,
+        remaining: f64,
+        event: bool,
+    ) -> Point {
+        Point {
+            time,
+            raw: Raw::new(self, time, discount.value),
+            discount: discount.value,
+            forward: forward.value,
+            remaining,
+            event,
+        }
+    }
+
+    pub(super) fn into_adjoint_input(
+        self,
+        points: Vec<Point>,
+        payments: Vec<Payment>,
+        max_log_step: Option<usize>,
+    ) -> Option<SpotAdjointInput> {
+        self.has_earlier_knots().then(|| {
+            let maturity = self.maturity();
+            SpotAdjointInput {
+                expiry: self.expiry,
+                maturity,
+                forward_floor: self.forward_floor().value,
+                event_anchor: Raw::new(&self, maturity, self.schedule.discount(maturity)),
+                knots: self.knots,
+                points,
+                payments,
+                max_log_step,
+            }
+        })
+    }
+
+    fn payments(
         &self,
         grid: &Lattice,
         dividends: impl Iterator<Item = DividendSpec>,
@@ -62,7 +155,7 @@ impl SpotSchedule<'_> {
         if grid.escrow_pv == 0.0 {
             return (Vec::new(), false);
         }
-        let maturity = self.schedule.times[self.expiry + 1];
+        let maturity = self.maturity();
         let mut has_escrowed_payment = false;
         let mut raw_payments = Vec::new();
         for event in dividends {
@@ -74,7 +167,7 @@ impl SpotSchedule<'_> {
                 has_escrowed_payment = true;
                 amount.grad.payment_pv = 1.0 / original.value;
             }
-            let originals = if self.expiry > 0 {
+            let originals = if self.has_earlier_knots() {
                 vec![Original::new(self, &event, original.value)]
             } else {
                 Vec::new()
@@ -104,15 +197,7 @@ impl SpotSchedule<'_> {
         (payments, has_escrowed_payment)
     }
 
-    pub(super) fn discount(&self, time: f64) -> Jet {
-        let discount = self.schedule.discount(time);
-        let expiry_discount = self.knots[self.expiry].discount;
-        let slope =
-            discount * knot_weight(&self.schedule.times[1..], self.expiry, time) / expiry_discount;
-        Jet::with_discount(discount, slope)
-    }
-
-    pub(super) fn raw_forward(&self, time: f64, discount: Jet) -> Jet {
+    fn raw_forward(&self, time: f64, discount: Jet) -> Jet {
         let mut prepaid = Jet::constant(self.schedule.prepaid_with_dividends(time));
         let expiry_knot = self.expiry + 1;
         for (k, weight) in Span::new(self, time).weights() {
@@ -136,15 +221,6 @@ impl SpotSchedule<'_> {
         }
         ((prepaid - self.escrow) / discount.max(Jet::constant(MIN_SCALE)))
             .max(self.spot * Jet::constant(MIN_ESCROW_RATIO))
-    }
-
-    pub(super) fn ratio(&self, time: f64) -> Jet {
-        Jet::forward(self.knots[self.expiry].forward) / self.raw_forward(time, self.discount(time))
-    }
-
-    pub(super) fn forward(&self, time: f64, discount: Jet, terminal_ratio: Jet) -> Jet {
-        let exponent = time / self.schedule.times[self.expiry + 1];
-        self.raw_forward(time, discount) * terminal_ratio.powf(exponent)
     }
 }
 
@@ -182,26 +258,6 @@ pub(super) struct Point {
     pub(super) event: bool,
 }
 
-impl Point {
-    pub(super) fn new(
-        schedule: &SpotSchedule<'_>,
-        time: f64,
-        discount: Jet,
-        forward: Jet,
-        remaining: f64,
-        event: bool,
-    ) -> Self {
-        Self {
-            time,
-            raw: Raw::new(schedule, time, discount.value),
-            discount: discount.value,
-            forward: forward.value,
-            remaining,
-            event,
-        }
-    }
-}
-
 // The derivatives of log(raw forward) at one interpolation point.
 pub(super) struct Raw {
     pub(super) span: Span,
@@ -211,7 +267,7 @@ pub(super) struct Raw {
 }
 
 impl Raw {
-    pub(super) fn new(schedule: &SpotSchedule<'_>, time: f64, discount: f64) -> Self {
+    fn new(schedule: &SpotSchedule<'_>, time: f64, discount: f64) -> Self {
         let prepaid = schedule.schedule.prepaid_with_dividends(time);
         let net = prepaid - schedule.escrow.value;
         // Jet::max keeps the raw forward on equality with the escrow floor.

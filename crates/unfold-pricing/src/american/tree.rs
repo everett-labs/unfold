@@ -35,11 +35,11 @@ use crate::black::black_price;
 /// Strike-independent data for one expiry and one choice of tree size.
 pub struct ExerciseTree {
     pub(super) floor: ExerciseFloor,
-    pub forward: f64,
-    pub maturity: f64,
-    pub discount: f64,
+    pub(super) forward: f64,
+    pub(super) maturity: f64,
+    pub(super) discount: f64,
     // Time accumulated on the target expiry's variance clock at each earlier futures expiry.
-    pub(super) earlier_variance_times: Vec<f64>,
+    earlier_variance_times: Vec<f64>,
     pub(super) lattice: Option<Lattice>,
 }
 
@@ -68,6 +68,18 @@ impl ExerciseTree {
     /// Include earlier listed exercise dates in addition to immediate exercise.
     pub fn with_floor(self, floor: ExerciseFloor) -> Self {
         Self { floor, ..self }
+    }
+
+    pub fn forward(&self) -> f64 {
+        self.forward
+    }
+
+    pub fn maturity(&self) -> f64 {
+        self.maturity
+    }
+
+    pub fn discount(&self) -> f64 {
+        self.discount
     }
 
     pub fn exercise_floor(&self, kind: OptionKind, strike: f64) -> f64 {

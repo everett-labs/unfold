@@ -54,7 +54,7 @@ fn two_year_trees_raise_the_step_count_only_for_valid_spot_grids() {
         }
         .prepare()
         .price(kind, strike, sigma)
-        .american
+        .american()
     };
 
     let european = black_price(kind, forward, strike, maturity, sigma, discount);
@@ -82,8 +82,8 @@ fn escrow_and_exercise_use_the_same_cash_flows() {
     let escrow = 100.0 - 2.0 * discount(0.25) - 3.0 * discount(0.60);
 
     // The deep call exercises before the first drop, the put after the last.
-    let call = tree.price(OptionKind::Call, 60.0, 0.01).american;
-    let put = tree.price(OptionKind::Put, 130.0, 0.01).american;
+    let call = tree.price(OptionKind::Call, 60.0, 0.01).american();
+    let put = tree.price(OptionKind::Put, 130.0, 0.01).american();
     assert_abs_diff_eq!(call, 100.0 - 60.0 * discount(0.25), epsilon = 1e-8);
     assert_abs_diff_eq!(put, 130.0 * discount(0.60) - escrow, epsilon = 1e-8);
 }
@@ -103,7 +103,7 @@ fn equal_variance_steps_need_not_take_equal_calendar_time() {
     let log_discounts = times.iter().map(|t| -0.05 * t).collect();
     let schedule = TreeSchedule::zero_yield_for_test(&stretched, log_discounts, TREE_SPOT);
     let rescaled = put(spot_tree(&[], &schedule, Some((&stretched, &variances)), 4));
-    assert_abs_diff_eq!(early.american, rescaled.american, epsilon = 1e-10);
+    assert_abs_diff_eq!(early.american(), rescaled.american(), epsilon = 1e-10);
 }
 
 fn dividend_tree(
@@ -156,8 +156,8 @@ fn node_exercise_captures_the_entire_drop_on_both_clocks() {
             // At low volatility both strikes exercise in every state at the
             // jump. The call receives the dividend, the put delivers ex-cash.
             let discount = (-0.1 * time).exp();
-            let call = tree.price(OptionKind::Call, 60.0, 0.01).american;
-            let put = tree.price(OptionKind::Put, 130.0, 0.01).american;
+            let call = tree.price(OptionKind::Call, 60.0, 0.01).american();
+            let put = tree.price(OptionKind::Put, 130.0, 0.01).american();
             assert!(
                 abs_diff_eq!(call, 100.0 - 60.0 * discount, epsilon = 1e-8),
                 "{time}: {call}"
@@ -178,7 +178,7 @@ fn coincident_dividends_price_as_one_payment() {
             let combined = dividend_tree(&[(a, 20.0), (0.6, 2.0)], rate, None);
             for kind in [OptionKind::Call, OptionKind::Put] {
                 for strike in [80.0, 100.0, 110.0] {
-                    let price = |tree: &ExerciseTree| tree.price(kind, strike, 0.3).american;
+                    let price = |tree: &ExerciseTree| tree.price(kind, strike, 0.3).american();
                     assert!(
                         abs_diff_eq!(price(&split), price(&combined), epsilon = 1e-10),
                         "t={a}, r={rate}, {kind:?} K={strike}"
@@ -204,8 +204,8 @@ fn late_dividend_prices_respect_parity_and_converge() {
     let expected_call = TREE_SPOT - 60.0 * discount(0.8);
     let expected_put = 130.0 * discount(0.9) - escrow;
     let [(call, put), fine, finer] = trees.each_ref().map(|tree| {
-        let call = tree.price(OptionKind::Call, 60.0, 0.01).american;
-        let put = tree.price(OptionKind::Put, 130.0, 0.01).american;
+        let call = tree.price(OptionKind::Call, 60.0, 0.01).american();
+        let put = tree.price(OptionKind::Put, 130.0, 0.01).american();
         (call, put)
     });
     for (call, put) in [fine, finer] {
@@ -222,7 +222,7 @@ fn late_dividend_prices_respect_parity_and_converge() {
     // Both deep puts exercise just after the last drop. Their spread gives
     // the exercise discount even if the tree moves that date. At expiry the
     // supplied forward alone would reproduce the correct escrow.
-    let higher_put = trees[0].price(OptionKind::Put, 150.0, 0.01).american;
+    let higher_put = trees[0].price(OptionKind::Put, 150.0, 0.01).american();
     let exercise_discount = (higher_put - put) / (150.0 - 130.0);
     assert!(
         exercise_discount - discount(1.0) > 1e-8,
@@ -236,9 +236,9 @@ fn late_dividend_prices_respect_parity_and_converge() {
             let price = |kind| {
                 let p = tree.price(kind, strike, 0.3);
                 let european = black_price(kind, forward, strike, 1.0, 0.3, discount(1.0));
-                assert!(p.american + 1e-10 >= european);
-                assert!(p.american >= kind.intrinsic(TREE_SPOT, strike));
-                (p.american, p.american - p.premium())
+                assert!(p.american() + 1e-10 >= european);
+                assert!(p.american() >= kind.intrinsic(TREE_SPOT, strike));
+                (p.american(), p.american() - p.premium())
             };
             let (call, european_call) = price(OptionKind::Call);
             let (put, european_put) = price(OptionKind::Put);
@@ -268,7 +268,7 @@ fn distinct_off_grid_dates_remain_separate_around_a_node() {
     // Splitting the payment advances call exercise and delays put exercise
     // by one day. Bound the lost interest by discounting to maturity and today.
     for (kind, strike) in [(OptionKind::Call, 60.0), (OptionKind::Put, 130.0)] {
-        let price = |tree: &ExerciseTree| tree.price(kind, strike, 0.01).american;
+        let price = |tree: &ExerciseTree| tree.price(kind, strike, 0.01).american();
         let loss = price(&combined) - price(&split);
         let interest = strike * 0.05 * day;
         assert!((interest * (-0.05_f64).exp()..interest).contains(&loss));
@@ -278,8 +278,8 @@ fn distinct_off_grid_dates_remain_separate_around_a_node() {
 #[test]
 fn ordinary_off_grid_exercise_uses_partial_step_carry() {
     let tree = dividend_tree(&[(0.4, 20.0)], 0.1, None);
-    let call = tree.price(OptionKind::Call, 60.0, 0.01).american;
-    let put = tree.price(OptionKind::Put, 130.0, 0.01).american;
+    let call = tree.price(OptionKind::Call, 60.0, 0.01).american();
+    let put = tree.price(OptionKind::Put, 130.0, 0.01).american();
     let discount = (-0.04_f64).exp();
     assert_abs_diff_eq!(call, 100.0 - 60.0 * discount, epsilon = 1e-8);
     assert_abs_diff_eq!(put, 150.0 * discount - 100.0, epsilon = 1e-8);
