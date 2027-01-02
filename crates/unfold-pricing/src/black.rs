@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Black-76 in forward units. Use x = K/F, k = ln(x), s = σ√T, w = s².
+//! Black-76 in forward units. Use x = K/F, k = ln(x), width = σ√T, variance = width².
 //! Pricing and inversion both work on the out-of-the-money side of parity
 //! to preserve small time values in the wings.
 
@@ -28,113 +28,62 @@ use unfold_math::scaled_product;
 
 use crate::OptionKind;
 
-/// Analytic Black sensitivities in the selected hedge units.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BlackGreeks {
-    pub delta: f64,
-    pub gamma: f64,
-    pub vega: f64,
-    pub theta: f64,
-    pub vanna: f64,
-    pub volga: f64,
-    pub premium_adjusted_delta: f64,
-}
-
-/// Market inputs held fixed across strikes at one maturity.
-#[derive(Clone, Copy)]
-pub struct BlackHedge {
+/// Black-76 price in contract units.
+#[inline]
+pub fn black_price(
+    kind: OptionKind,
     forward: f64,
-    underlying: f64,
-    multiplier: f64,
+    strike: f64,
+    t: f64,
+    sigma: f64,
     discount: f64,
-    rate: f64,
-    yield_rate: f64,
+) -> f64 {
+    let normalized = normalized_price(kind, strike / forward, total_variance(sigma, t));
+    discount * forward * normalized
 }
 
-impl BlackHedge {
-    /// Hold the forward fixed. Use unit discount and zero rate for undiscounted Greeks.
-    pub const fn forward(forward: f64, discount: f64, rate: f64) -> Self {
-        Self {
-            forward,
-            underlying: forward,
-            multiplier: discount,
-            discount,
-            rate,
-            // Equal rates leave the forward unchanged as time passes.
-            yield_rate: rate,
-        }
+/// Call or put premium divided by the discounted forward, for x = K/F and total variance σ²T.
+#[inline]
+pub fn normalized_price(kind: OptionKind, x: f64, variance: f64) -> f64 {
+    if !x.is_finite() || variance.is_nan() {
+        return f64::NAN;
     }
 
-    /// Hold spot, the zero rate and the implied yield fixed.
-    /// The delta multiplier is the prepaid forward divided by spot.
-    pub fn spot(
-        forward: f64,
-        spot: f64,
-        multiplier: f64,
-        discount: f64,
-        rate: f64,
-        yield_rate: f64,
-    ) -> Self {
-        Self {
-            forward,
-            underlying: spot,
-            multiplier,
-            discount,
-            rate,
-            yield_rate,
-        }
+    let intrinsic = kind.intrinsic(1.0, x);
+    if variance <= MIN_VARIANCE || x <= 0.0 {
+        return intrinsic;
     }
-
-    pub fn underlying(self) -> f64 {
-        self.underlying
-    }
-
-    pub fn delta_multiplier(self) -> f64 {
-        self.multiplier
-    }
-
-    /// Differentiate at a positive strike, maturity in years and annualized volatility.
-    pub fn greeks(self, kind: OptionKind, strike: f64, t: f64, iv: f64) -> BlackGreeks {
-        let forward = self.forward;
-        let x = strike / forward;
-        let sqrt_t = t.sqrt();
-        let s = iv * sqrt_t;
-        let terms = BlackTerms::from_ratio(x, s);
-        let BlackTerms { d1, d2, .. } = terms;
-        let eta = kind.sign();
-        let phi = norm_pdf(d1);
-        let delta = terms.forward_delta(kind);
-        // x phi(d2) = phi(d1). Scale the small tail before it can underflow.
-        let adjusted = eta
-            * if eta * d2 <= 0. {
-                0.5 * (-0.5 * d1 * d1).exp() * erfcx(d2.abs() * FRAC_1_SQRT_2)
-            } else {
-                x * norm_cdf(eta * d2)
-            };
-        let m = self.multiplier;
-        let d = self.discount;
-        let r = self.rate;
-        let q = self.yield_rate;
-        let carry = if q != r {
-            scaled_product(&[d, forward, q, delta], &[])
-                - scaled_product(&[d, forward, r, adjusted], &[])
-        } else if r == 0. {
-            0.
-        } else {
-            // Strict IV can resolve widths below the pricing cutoff.
-            let otm = terms.otm_price();
-            scaled_product(&[d, forward, r, kind.intrinsic(1., x) + otm], &[])
+    if variance.is_infinite() {
+        return match kind {
+            OptionKind::Call => 1.0,
+            OptionKind::Put => x,
         };
-        BlackGreeks {
-            delta: m * delta,
-            premium_adjusted_delta: m * adjusted,
-            gamma: scaled_product(&[m, phi], &[self.underlying, s]),
-            vega: scaled_product(&[d, forward, sqrt_t, phi], &[]),
-            theta: scaled_product(&[d, forward, -0.5, phi, iv], &[sqrt_t]) + carry,
-            vanna: scaled_product(&[-phi, d2, m], &[iv]),
-            volga: scaled_product(&[phi, d1, d2, d, forward, sqrt_t], &[iv]),
-        }
     }
+
+    let time_value = BlackTerms::from_ratio(x, variance.sqrt()).otm_price();
+    (intrinsic + time_value).max(intrinsic)
+}
+
+/// Compute σ²T even when σ² alone overflows or underflows.
+#[inline]
+pub fn total_variance(sigma: f64, t: f64) -> f64 {
+    scaled_product(&[sigma, sigma, t], &[])
+}
+
+/// Signed forward delta before discounting, given width = σ√T.
+pub fn black_forward_delta(kind: OptionKind, x: f64, width: f64) -> f64 {
+    BlackTerms::from_ratio(x, width).forward_delta(kind)
+}
+
+/// ∂c/∂σ = √T φ(d₁) for c = C / (D F), given width = σ√T.
+#[inline]
+pub fn normalized_vega(x: f64, width: f64, t: f64) -> f64 {
+    if width * width <= MIN_VARIANCE || x <= 0.0 || t <= 0.0 {
+        return 0.0;
+    }
+
+    let terms = BlackTerms::from_ratio(x, width);
+    t.sqrt() * norm_pdf(terms.d1)
 }
 
 /// A normalized quote for Black inversion. Keep tiny OTM premiums in their native form.
@@ -314,27 +263,28 @@ impl FixedDelta {
         }
     }
 
-    /// OTM premium in forward units. The scaled tail remains usable even if K/F overflows.
-    pub fn otm_price(self, s: f64) -> f64 {
-        if s == 0. {
+    /// OTM premium in forward units. Keep the calculation in log moneyness because
+    /// reconstructing K/F from a fixed delta can overflow.
+    pub fn otm_price(self, width: f64) -> f64 {
+        if width == 0. {
             return 0.;
         }
 
         let z = self.d1;
-        let k = self.log_moneyness(s);
+        let k = self.log_moneyness(width);
         let side = if k >= 0. {
             OptionKind::Call
         } else {
             OptionKind::Put
         };
-        if let Some(price) = tail_price(side, z, s) {
+        if let Some(price) = tail_price(side, z, width) {
             return price;
         }
 
-        let scaled = 0.5 * (-0.5 * z * z).exp() * erfcx((s - z).abs() * FRAC_1_SQRT_2);
+        let scaled = 0.5 * (-0.5 * z * z).exp() * erfcx((width - z).abs() * FRAC_1_SQRT_2);
         if side == OptionKind::Call {
             norm_cdf(z) - scaled
-        } else if s <= z {
+        } else if width <= z {
             scaled - norm_cdf(-z)
         } else {
             k.exp() - scaled - norm_cdf(-z)
@@ -342,70 +292,121 @@ impl FixedDelta {
     }
 }
 
-/// Black-76 price in contract units.
-#[inline]
-pub fn black_price(
-    kind: OptionKind,
+/// Analytic Black sensitivities in the selected hedge units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlackGreeks {
+    pub delta: f64,
+    pub gamma: f64,
+    pub vega: f64,
+    pub theta: f64,
+    pub vanna: f64,
+    pub volga: f64,
+    pub premium_adjusted_delta: f64,
+}
+
+/// Market inputs held fixed across strikes at one maturity.
+#[derive(Clone, Copy)]
+pub struct BlackHedge {
     forward: f64,
-    strike: f64,
-    t: f64,
-    sigma: f64,
+    underlying: f64,
+    multiplier: f64,
     discount: f64,
-) -> f64 {
-    let normalized = normalized_price(kind, strike / forward, total_variance(sigma, t));
-    discount * forward * normalized
+    rate: f64,
+    yield_rate: f64,
 }
 
-/// Call or put premium divided by the discounted forward, for x = K/F and total variance w.
-#[inline]
-pub fn normalized_price(kind: OptionKind, x: f64, w: f64) -> f64 {
-    if !x.is_finite() || w.is_nan() {
-        return f64::NAN;
+impl BlackHedge {
+    /// Hold the forward fixed. Use unit discount and zero rate for undiscounted Greeks.
+    pub const fn forward(forward: f64, discount: f64, rate: f64) -> Self {
+        Self {
+            forward,
+            underlying: forward,
+            multiplier: discount,
+            discount,
+            rate,
+            // Equal rates leave the forward unchanged as time passes.
+            yield_rate: rate,
+        }
     }
 
-    let intrinsic = kind.intrinsic(1.0, x);
-    if w <= MIN_VARIANCE || x <= 0.0 {
-        return intrinsic;
+    /// Hold spot, the zero rate and the implied yield fixed.
+    /// The delta multiplier is the prepaid forward divided by spot.
+    pub fn spot(
+        forward: f64,
+        spot: f64,
+        multiplier: f64,
+        discount: f64,
+        rate: f64,
+        yield_rate: f64,
+    ) -> Self {
+        Self {
+            forward,
+            underlying: spot,
+            multiplier,
+            discount,
+            rate,
+            yield_rate,
+        }
     }
-    if w.is_infinite() {
-        return match kind {
-            OptionKind::Call => 1.0,
-            OptionKind::Put => x,
+
+    pub fn underlying(self) -> f64 {
+        self.underlying
+    }
+
+    pub fn delta_multiplier(self) -> f64 {
+        self.multiplier
+    }
+
+    /// Differentiate at a positive strike, maturity in years and annualized volatility.
+    pub fn greeks(self, kind: OptionKind, strike: f64, t: f64, iv: f64) -> BlackGreeks {
+        let forward = self.forward;
+        let x = strike / forward;
+        let sqrt_t = t.sqrt();
+        let s = iv * sqrt_t;
+        let terms = BlackTerms::from_ratio(x, s);
+        let BlackTerms { d1, d2, .. } = terms;
+        let eta = kind.sign();
+        let phi = norm_pdf(d1);
+        let delta = terms.forward_delta(kind);
+        // x phi(d2) = phi(d1). Scale the small tail before it can underflow.
+        let adjusted = eta
+            * if eta * d2 <= 0. {
+                0.5 * (-0.5 * d1 * d1).exp() * erfcx(d2.abs() * FRAC_1_SQRT_2)
+            } else {
+                x * norm_cdf(eta * d2)
+            };
+        let m = self.multiplier;
+        let d = self.discount;
+        let r = self.rate;
+        let q = self.yield_rate;
+        let carry = if q != r {
+            scaled_product(&[d, forward, q, delta], &[])
+                - scaled_product(&[d, forward, r, adjusted], &[])
+        } else if r == 0. {
+            0.
+        } else {
+            // Strict IV can resolve widths below the pricing cutoff.
+            let otm = terms.otm_price();
+            scaled_product(&[d, forward, r, kind.intrinsic(1., x) + otm], &[])
         };
+        BlackGreeks {
+            delta: m * delta,
+            premium_adjusted_delta: m * adjusted,
+            gamma: scaled_product(&[m, phi], &[self.underlying, s]),
+            vega: scaled_product(&[d, forward, sqrt_t, phi], &[]),
+            theta: scaled_product(&[d, forward, -0.5, phi, iv], &[sqrt_t]) + carry,
+            vanna: scaled_product(&[-phi, d2, m], &[iv]),
+            volga: scaled_product(&[phi, d1, d2, d, forward, sqrt_t], &[iv]),
+        }
     }
-
-    let time_value = BlackTerms::from_ratio(x, w.sqrt()).otm_price();
-    (intrinsic + time_value).max(intrinsic)
-}
-
-/// Compute σ²T even when σ² alone overflows or underflows.
-#[inline]
-pub fn total_variance(sigma: f64, t: f64) -> f64 {
-    scaled_product(&[sigma, sigma, t], &[])
-}
-
-/// Signed forward delta before discounting.
-pub fn black_forward_delta(kind: OptionKind, x: f64, s: f64) -> f64 {
-    BlackTerms::from_ratio(x, s).forward_delta(kind)
-}
-
-/// ∂c/∂σ = √T φ(d₁) for c = C / (D F), given width = σ√T.
-#[inline]
-pub fn normalized_vega(x: f64, width: f64, t: f64) -> f64 {
-    if width * width <= MIN_VARIANCE || x <= 0.0 || t <= 0.0 {
-        return 0.0;
-    }
-
-    let terms = BlackTerms::from_ratio(x, width);
-    t.sqrt() * norm_pdf(terms.d1)
 }
 
 /// At or below this total variance the normalized price is intrinsic.
 pub(crate) const MIN_VARIANCE: f64 = 1e-16;
 
 /// Undiscounted forward delta and standard deviation sensitivity per unit forward.
-pub(crate) fn delta_and_density(kind: OptionKind, x: f64, s: f64) -> (f64, f64) {
-    let terms = BlackTerms::from_ratio(x, s);
+pub(crate) fn delta_and_density(kind: OptionKind, x: f64, width: f64) -> (f64, f64) {
+    let terms = BlackTerms::from_ratio(x, width);
     (terms.forward_delta(kind), norm_pdf(terms.d1))
 }
 
