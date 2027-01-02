@@ -192,10 +192,7 @@ fn futures_exercise_survives_both_sides_of_the_final_step() {
         let far = pricing_tree(&surface, 1, 200, Refined);
         for kind in [Call, Put] {
             let near_price = near.price(kind.pricing(), 100., (VARIANCE / NEAR).sqrt());
-            assert!(
-                near_price.premium().value() > 0.,
-                "{kind:?} increment={increment}"
-            );
+            assert!(near_price.premium() > 0., "{kind:?} increment={increment}");
             let a = near_price.american;
             let b = far
                 .price(kind.pricing(), 100., ((VARIANCE + increment) / FAR).sqrt())
@@ -306,7 +303,7 @@ fn american_calls_keep_their_price_when_a_nearby_bid_disappears() -> crate::Resu
                 DriftModel::ContinuousSpot
             },
             variance_clock: None,
-            steps: 600,
+            min_steps: 600,
         }
         .prepare();
         let strikes = (0..=40).map(|i| start + step * f64::from(i));
@@ -386,7 +383,7 @@ fn skew_book(
             dividends: vec![],
             drift: DriftModel::ContinuousSpot,
             variance_clock: None,
-            steps,
+            min_steps: steps,
         }
         .prepare();
         let quotes = strikes
@@ -508,7 +505,7 @@ fn low_volatility_dividend_wings_survive_wide_spreads() -> crate::Result<()> {
             },
             drift: DriftModel::ContinuousSpot,
             variance_clock: None,
-            steps: 400,
+            min_steps: 400,
         }
         .prepare();
         let strikes = (82..=118).step_by(2).map(f64::from);

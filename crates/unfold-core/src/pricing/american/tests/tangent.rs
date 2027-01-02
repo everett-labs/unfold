@@ -147,7 +147,6 @@ impl Case {
                 .tree()
                 .price(kind.pricing(), strike, case.sigma)
                 .premium()
-                .value()
         };
         let verify = |field: &str, actual: f64, h: f64, shift: fn(&mut Case, f64)| {
             let bump = |delta| {
@@ -212,7 +211,7 @@ fn delivery_gradients_match_fixed_clock_repricing() {
             let reprice = |f, discounts, vol| {
                 let bumped = delivery_carry(f, [NEAR, FAR], discounts);
                 let tree = TreeMarket::new(&bumped, *surface.view()).for_expiry(1, 75);
-                let premium = tree.price(kind.pricing(), k, vol).premium().value();
+                let premium = tree.price(kind.pricing(), k, vol).premium();
                 (european + premium).max(tree.exercise_floor(kind.pricing(), k))
             };
             let price = |f, d, vol| reprice(f, [carry.d[0], d], vol);
@@ -302,11 +301,7 @@ fn exercise_floor_replaces_the_premium_gradient() {
         }
 
         let sigma = FUTURES.sigma;
-        let premium = tangent
-            .tree()
-            .price(kind.pricing(), k, sigma)
-            .premium()
-            .value();
+        let premium = tangent.tree().price(kind.pricing(), k, sigma).premium();
         let tie = tangent.price(kind, k, sigma, 10.0 - premium).unwrap();
         assert_eq!((tie.floor_active, tie.price), (false, 10.0));
         assert_eq!(tie.gradient, FUTURES.check(kind, k));
@@ -699,11 +694,7 @@ fn spot_exercise_floors_replace_the_premium_gradient() {
         assert_eq!(g.spot, spot);
         assert_eq!(g.payment_pv, 0.0);
         assert_eq!((g.forward, g.discount, g.volatility), (0.0, 0.0, 0.0));
-        let premium = tangent
-            .tree()
-            .price(kind.pricing(), k, sigma)
-            .premium()
-            .value();
+        let premium = tangent.tree().price(kind.pricing(), k, sigma).premium();
         let tie = tangent.price(kind, k, sigma, floor - premium).unwrap();
         assert_eq!((tie.floor_active, tie.price), (false, floor));
         assert_eq!(tie.gradient, case.check(kind, k));

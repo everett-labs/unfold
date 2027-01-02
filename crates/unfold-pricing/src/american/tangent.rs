@@ -35,75 +35,17 @@ use crate::black::black_price;
 use crate::black::black_slopes;
 use crate::black::total_variance;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct ExerciseGradient {
-    pub spot: f64,
-    pub forward: f64,
-    pub discount: f64,
-    /// Present value of the published payment in this expiry window.
-    pub payment_pv: f64,
-    pub volatility: f64,
-}
-
-#[derive(Debug, PartialEq)]
-pub struct TangentPrice {
-    pub price: f64,
-    /// Derivative of the premium, or of the binding exercise floor.
-    pub gradient: ExerciseGradient,
-    /// Earlier knots in delivery order. Empty columns are identically zero.
-    pub earlier_discounts: Vec<f64>,
-    pub earlier_forwards: Vec<f64>,
-    pub earlier_payments: Vec<f64>,
-    pub floor_active: bool,
-}
-
-impl ExerciseGradient {
-    fn map(self, f: impl Fn(f64) -> f64) -> Self {
-        self.zip(self, |x, _| f(x))
-    }
-
-    fn zip(self, rhs: Self, f: impl Fn(f64, f64) -> f64) -> Self {
-        Self {
-            spot: f(self.spot, rhs.spot),
-            forward: f(self.forward, rhs.forward),
-            discount: f(self.discount, rhs.discount),
-            payment_pv: f(self.payment_pv, rhs.payment_pv),
-            volatility: f(self.volatility, rhs.volatility),
-        }
-    }
-}
-
 pub struct Tangent {
     pub tree: ExerciseTree,
     underlying: Underlying,
     lattice: Option<TangentLattice>,
 }
 
-/// The triangular exercise trace cannot be represented or allocated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TraceUnavailable;
-
-/// A spot curve knot excluding the origin. Floored prepaid knots have no
-/// sensitivity to their prepaid input.
-pub struct SpotKnot {
-    pub discount: f64,
-    pub forward: f64,
-    pub unfloored_prepaid: Option<f64>,
-    pub published: bool,
-}
-
-/// Original ex-date and cash amount, with the expiry ending the payment window.
-pub struct DividendSpec {
-    pub time: f64,
-    pub cash: f64,
-    pub latest: f64,
-}
-
-pub fn trace_fits(steps: usize) -> bool {
-    Trace::capacity(steps).is_some()
-}
-
 impl Tangent {
+    pub fn trace_fits(steps: usize) -> bool {
+        Trace::capacity(steps).is_some()
+    }
+
     /// Differentiate a uniform spot tree on its fixed variance clock. Supply
     /// knots through the next expiry if present, and the tree's original
     /// pre-expiry dividends in chronological order.
@@ -194,7 +136,7 @@ impl Tangent {
         } else {
             intrinsic
         };
-        let reference = reference(tree, kind, strike, sigma, sign);
+        let reference = self.reference(kind, strike, sigma, sign);
         let mut fallback = reference;
         fallback.try_exercise(intrinsic, strike);
         let lattice = self.lattice.as_ref().zip(tree.lattice.as_ref());
@@ -276,7 +218,7 @@ impl Tangent {
         for (i, (time, exercise)) in tree.earlier_exercises(kind, strike, sigma).enumerate() {
             if american.try_exercise(Jet::constant(exercise), strike) {
                 let discount = tree.floor.earlier[i].1;
-                american = black_tangent(tree, kind, strike, sigma, sign, time, discount);
+                american = self.black_tangent(kind, strike, sigma, sign, time, discount);
                 earlier.discounts.clear();
                 earlier.discounts.resize(tree.floor.earlier.len(), 0.);
                 earlier.discounts[i] = american.grad.discount;
@@ -308,7 +250,106 @@ impl Tangent {
             floor_active,
         })
     }
+
+    fn reference(&self, kind: OptionKind, strike: f64, sigma: f64, sign: f64) -> Jet {
+        self.black_tangent(
+            kind,
+            strike,
+            sigma,
+            sign,
+            self.tree.maturity,
+            self.tree.discount,
+        )
+    }
+
+    fn black_tangent(
+        &self,
+        kind: OptionKind,
+        strike: f64,
+        sigma: f64,
+        sign: f64,
+        maturity: f64,
+        discount: f64,
+    ) -> Jet {
+        let forward = self.tree.forward;
+        let variance = total_variance(sigma, maturity);
+        let moneyness = strike / forward;
+        let mut price = Jet::constant(black_price(
+            kind, forward, strike, maturity, sigma, discount,
+        ));
+        price.grad.discount = black_price(kind, forward, strike, maturity, sigma, 1.0);
+        if variance <= MIN_VARIANCE || moneyness <= 0.0 {
+            if forward == strike {
+                price.grad.forward = discount * 0.5 * sign;
+            } else if sign * (forward - strike) > 0.0 {
+                price.grad.forward = discount * sign;
+            }
+        } else {
+            let (delta, density) = black_slopes(sign, moneyness, variance.sqrt());
+            price.grad.forward = discount * delta;
+            price.grad.volatility = discount * forward * maturity.sqrt() * density * sigma.signum();
+        }
+        price
+    }
 }
+
+#[derive(Debug, PartialEq)]
+pub struct TangentPrice {
+    pub price: f64,
+    /// Derivative of the premium, or of the binding exercise floor.
+    pub gradient: ExerciseGradient,
+    /// Earlier knots in delivery order. Empty columns are identically zero.
+    pub earlier_discounts: Vec<f64>,
+    pub earlier_forwards: Vec<f64>,
+    pub earlier_payments: Vec<f64>,
+    pub floor_active: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ExerciseGradient {
+    pub spot: f64,
+    pub forward: f64,
+    pub discount: f64,
+    /// Present value of the published payment in this expiry window.
+    pub payment_pv: f64,
+    pub volatility: f64,
+}
+
+impl ExerciseGradient {
+    fn map(self, f: impl Fn(f64) -> f64) -> Self {
+        self.zip(self, |x, _| f(x))
+    }
+
+    fn zip(self, rhs: Self, f: impl Fn(f64, f64) -> f64) -> Self {
+        Self {
+            spot: f(self.spot, rhs.spot),
+            forward: f(self.forward, rhs.forward),
+            discount: f(self.discount, rhs.discount),
+            payment_pv: f(self.payment_pv, rhs.payment_pv),
+            volatility: f(self.volatility, rhs.volatility),
+        }
+    }
+}
+
+/// A spot curve knot excluding the origin. Floored prepaid knots have no
+/// sensitivity to their prepaid input.
+pub struct SpotKnot {
+    pub discount: f64,
+    pub forward: f64,
+    pub unfloored_prepaid: Option<f64>,
+    pub published: bool,
+}
+
+/// Original ex-date and cash amount, with the expiry ending the payment window.
+pub struct DividendSpec {
+    pub time: f64,
+    pub cash: f64,
+    pub latest: f64,
+}
+
+/// The triangular exercise trace cannot be represented or allocated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TraceUnavailable;
 
 impl Jet {
     // Match the scalar price exactly, but keep the continuation gradient
@@ -334,48 +375,6 @@ impl Jet {
     }
 }
 
-fn reference(tree: &ExerciseTree, kind: OptionKind, strike: f64, sigma: f64, sign: f64) -> Jet {
-    black_tangent(
-        tree,
-        kind,
-        strike,
-        sigma,
-        sign,
-        tree.maturity,
-        tree.discount,
-    )
-}
-
-fn black_tangent(
-    tree: &ExerciseTree,
-    kind: OptionKind,
-    strike: f64,
-    sigma: f64,
-    sign: f64,
-    maturity: f64,
-    discount: f64,
-) -> Jet {
-    let forward = tree.forward;
-    let variance = total_variance(sigma, maturity);
-    let moneyness = strike / forward;
-    let mut price = Jet::constant(black_price(
-        kind, forward, strike, maturity, sigma, discount,
-    ));
-    price.grad.discount = black_price(kind, forward, strike, maturity, sigma, 1.0);
-    if variance <= MIN_VARIANCE || moneyness <= 0.0 {
-        if forward == strike {
-            price.grad.forward = discount * 0.5 * sign;
-        } else if sign * (forward - strike) > 0.0 {
-            price.grad.forward = discount * sign;
-        }
-    } else {
-        let (delta, density) = black_slopes(sign, moneyness, variance.sqrt());
-        price.grad.forward = discount * delta;
-        price.grad.volatility = discount * forward * maturity.sqrt() * density * sigma.signum();
-    }
-    price
-}
-
 #[cfg(test)]
 mod tests {
     use approx::abs_diff_eq;
@@ -383,9 +382,9 @@ mod tests {
 
     use crate::OptionKind::Call;
     use crate::OptionKind::Put;
-    use crate::american::DriftModel;
-    use crate::american::TreeInputs;
+    use crate::american::grid::DriftModel;
     use crate::american::grid::TerminalKnot;
+    use crate::american::grid::TreeInputs;
     use crate::american::tangent::Tangent;
 
     #[test]
@@ -401,7 +400,7 @@ mod tests {
                 discount_schedule: None,
             },
             variance_clock: None,
-            steps: 4096,
+            min_steps: 4096,
         }
         .prepare();
         let tangent = Tangent::futures(tree, None, 1.0);

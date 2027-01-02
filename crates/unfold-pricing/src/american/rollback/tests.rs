@@ -19,13 +19,13 @@ use approx::assert_abs_diff_eq;
 use crate::OptionKind::Call;
 use crate::OptionKind::Put;
 use crate::american::CashDividend;
-use crate::american::DriftModel;
 use crate::american::ExerciseTree;
 use crate::american::Tangent;
-use crate::american::TreeInputs;
 use crate::american::TreePrices;
 use crate::american::TreeSchedule;
+use crate::american::grid::DriftModel;
 use crate::american::grid::FINE;
+use crate::american::grid::TreeInputs;
 use crate::american::rollback::Taper;
 use crate::american::rollback::exercise;
 use crate::american::rollback::refine;
@@ -66,7 +66,7 @@ fn nonfinite_roots_invalidate_premium_and_correction() {
     for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
         for (american, european) in [(bad, bad), (bad, 1.0), (1.0, bad)] {
             let prices = TreePrices { american, european };
-            assert!(prices.premium().value().is_nan());
+            assert!(prices.premium().is_nan());
             assert!(prices.corrected(1.0, 0.5, 100.0).is_nan());
         }
     }
@@ -84,7 +84,7 @@ fn futures_inputs(forward: f64, maturity: f64, rate: f64, steps: usize) -> TreeI
             discount_schedule: None,
         },
         variance_clock: None,
-        steps,
+        min_steps: steps,
     }
 }
 
@@ -193,11 +193,7 @@ fn refined_root_keeps_both_american_children_and_the_european_control() {
     let margin = inputs(0.0, 75).prepare_refined();
     for k in [70.0, 95.0, 100.0, 105.0, 130.0] {
         for kind in [Call, Put] {
-            assert_abs_diff_eq!(
-                margin.price(kind, k, 0.2).premium().value(),
-                0.0,
-                epsilon = 1e-10
-            );
+            assert_abs_diff_eq!(margin.price(kind, k, 0.2).premium(), 0.0, epsilon = 1e-10);
         }
     }
     let reference = inputs(0.05, 1000).prepare();
@@ -207,7 +203,7 @@ fn refined_root_keeps_both_american_children_and_the_european_control() {
         let tree = inputs(0.05, steps).prepare_refined();
         for (kind, k) in [(Call, 90.0), (Put, 110.0)] {
             let price = tree.price(kind, k, 0.2);
-            assert!(price.premium().value() > 0.0);
+            assert!(price.premium() > 0.0);
             assert_abs_diff_eq!(
                 price.american,
                 reference.price(kind, k, 0.2).american,
@@ -236,7 +232,7 @@ fn cash_at_a_front_substep_or_join_is_paid_exactly_once() {
                 dividends: vec![CashDividend { time, amount: 10.0 }],
                 drift: DriftModel::ContinuousSpot,
                 variance_clock: None,
-                steps: 75,
+                min_steps: 75,
             }
             .prepare_refined(),
         )
@@ -291,7 +287,7 @@ fn off_grid_carry_schedule_knot_preserves_exercise_value() {
             dividends: vec![],
             drift: DriftModel::Spot(&schedule),
             variance_clock: variances.as_ref().map(|vars| (&times[..], &vars[..])),
-            steps: 75,
+            min_steps: 75,
         };
         let refined = inputs().prepare_refined().price(Put, strike, 0.01).american;
         let coarse = inputs().prepare().price(Put, strike, 0.01).american;
@@ -322,7 +318,7 @@ fn negative_rates_reverse_early_exercise_and_stay_smooth() {
             dividends: vec![],
             drift: DriftModel::ContinuousSpot,
             variance_clock: None,
-            steps,
+            min_steps: steps,
         };
         if refine {
             inputs.prepare_refined()
@@ -339,7 +335,7 @@ fn negative_rates_reverse_early_exercise_and_stay_smooth() {
     // With r < 0 and q = 0 (discount > 1), puts never exercise early while calls do.
     for k in [70.0, 90.0, 100.0, 110.0, 130.0] {
         assert_abs_diff_eq!(
-            refined_odd.price(Put, k, 0.25).premium().value(),
+            refined_odd.price(Put, k, 0.25).premium(),
             0.0,
             epsilon = 1e-10
         );
@@ -350,11 +346,7 @@ fn negative_rates_reverse_early_exercise_and_stay_smooth() {
     let dk = (k_hi - k_lo) / n as f64;
     let eep = |tree: &ExerciseTree| -> Vec<f64> {
         (0..=n)
-            .map(|i| {
-                tree.price(Call, k_lo + i as f64 * dk, 0.25)
-                    .premium()
-                    .value()
-            })
+            .map(|i| tree.price(Call, k_lo + i as f64 * dk, 0.25).premium())
             .collect()
     };
     let ref_eep = eep(&reference);
@@ -425,7 +417,7 @@ fn refined_tree_smooths_strike_slopes_and_step_parity_across_regimes() {
                 dividends,
                 drift: DriftModel::ContinuousSpot,
                 variance_clock: None,
-                steps,
+                min_steps: steps,
             };
             if refine {
                 inputs.prepare_refined()
@@ -437,11 +429,7 @@ fn refined_tree_smooths_strike_slopes_and_step_parity_across_regimes() {
         let dk = (k_hi - k_lo) / n as f64;
         let eep = |tree: &ExerciseTree| -> Vec<f64> {
             (0..=n)
-                .map(|i| {
-                    tree.price(kind, k_lo + i as f64 * dk, sigma)
-                        .premium()
-                        .value()
-                })
+                .map(|i| tree.price(kind, k_lo + i as f64 * dk, sigma).premium())
                 .collect()
         };
         let ref_eep = eep(&make(1000, false));

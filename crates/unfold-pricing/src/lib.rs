@@ -32,11 +32,9 @@ mod black;
 pub mod american;
 
 pub use crate::black::BlackTerms;
-pub use crate::black::MIN_VARIANCE;
 pub use crate::black::black_forward_delta;
 pub use crate::black::black_otm_price_at_fixed_d1;
 pub use crate::black::black_price;
-pub use crate::black::black_slopes;
 pub use crate::black::filter_iv;
 pub use crate::black::implied_s_from_normalized_call;
 pub use crate::black::implied_s_from_time_value;
