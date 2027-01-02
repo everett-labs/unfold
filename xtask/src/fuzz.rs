@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::env;
 use std::env::consts::EXE_SUFFIX;
 use std::ffi::c_int;
 use std::fs;
@@ -165,6 +166,9 @@ impl Run {
         if self.workers > 1 {
             cmd.arg(format!("-workers={}", self.workers))
                 .arg(format!("-jobs={}", self.workers));
+            if env::var_os("RAYON_NUM_THREADS").is_none() {
+                cmd.env("RAYON_NUM_THREADS", "1");
+            }
         }
         println!("{cmd:?}");
         if !cmd.status().expect("start libFuzzer").success() {
@@ -526,8 +530,6 @@ fn merge(name: &str) {
 
 #[cfg(test)]
 mod tests {
-    use std::env;
-
     use super::*;
 
     #[test]
