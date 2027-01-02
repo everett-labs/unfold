@@ -27,6 +27,7 @@ use std::ops::Bound::Unbounded;
 use std::ops::RangeBounds;
 
 use exn::bail;
+use unfold_math::log_ratio;
 use unfold_math::scaled_product;
 
 use crate::contract::OptionKind;
@@ -220,7 +221,7 @@ impl<'a> Contraction<'a> {
         let log_x = if p <= w {
             self.wing.log_end + (p / w).ln() / self.wing.k
         } else {
-            self.log_ratio(self.expiry.quantile_at(p, None)?.ratio())
+            self.log_x(self.expiry.quantile_at(p, None)?.ratio())
         };
         Some(Root::Log(log_x))
     }
@@ -240,7 +241,7 @@ impl<'a> Contraction<'a> {
         (log_x + self.log_mean) / self.s
     }
 
-    fn log_ratio(self, Ratio(z): Ratio) -> f64 {
+    fn log_x(self, Ratio(z): Ratio) -> f64 {
         self.s * z.ln() - self.log_mean
     }
 
@@ -348,7 +349,7 @@ impl<'a> Contraction<'a> {
         }
         let lambda = curve.tails().1;
         let tail = bounded_exponential_moment(z.0 - right, lambda, call, m, self.total, |t| {
-            self.log_ratio(Ratio(right + t)).exp()
+            self.log_x(Ratio(right + t)).exp()
         })?;
         Ok(power + body + tail)
     }
@@ -1246,9 +1247,9 @@ impl Cumulative {
 impl Ratio {
     fn log_relative_to(self, end: Ratio, log_b: f64) -> f64 {
         let (a, b) = (self.0, end.0);
-        // Use the local difference only when b retains the full log boundary.
-        if a >= 0.5 * b && log_b == b.ln() {
-            ((a - b) / b).ln_1p()
+        // Use the ratio directly when `b` retains the full log boundary.
+        if log_b == b.ln() {
+            log_ratio(a, b)
         } else {
             a.ln() - log_b
         }
@@ -1657,7 +1658,7 @@ impl Domain<'_> {
     fn root(self, x: Ratio) -> Root {
         match self {
             Self::Displayed => Root::Ratio(x),
-            Self::Spline(t) => Root::Log(t.log_ratio(x)),
+            Self::Spline(t) => Root::Log(t.log_x(x)),
         }
     }
 }
@@ -1792,6 +1793,23 @@ pub(crate) mod tests {
             let expected = 1. + (-(1. - p) * mass).ln_1p();
             assert!((y * wing.k - expected).abs() < 1e-15);
         }
+    }
+
+    #[test]
+    fn relative_log_preserves_extreme_power_bounds() {
+        let tiny = f64::from_bits(1);
+        let relative = |a: f64, b: f64| Ratio(a).log_relative_to(Ratio(b), b.ln());
+        // Separate logs lose precision even when the ratio is exactly one quarter.
+        for b in [4. * tiny, 1., f64::MAX] {
+            approx::assert_relative_eq!(relative(b / 4., b), 0.25_f64.ln());
+        }
+        approx::assert_relative_eq!(
+            relative(tiny, f64::MAX),
+            tiny.ln() - f64::MAX.ln(),
+            max_relative = 1e-15
+        );
+        assert_eq!(relative(0., tiny), f64::NEG_INFINITY);
+        assert_eq!(relative(tiny, f64::INFINITY), f64::NEG_INFINITY);
     }
 
     #[test]

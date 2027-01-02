@@ -235,7 +235,7 @@ impl ForwardCurve {
         let yields: Vec<_> = forwards
             .iter()
             .zip(&times)
-            .map(|(&forward, &t)| (s0.ln() - forward.ln()) / t.max(1e-8))
+            .map(|(&forward, &t)| log_ratio(s0, forward) / t.max(1e-8))
             .collect();
         let carry = Carry {
             deliveries: vec![None; n],
@@ -693,8 +693,8 @@ mod tests {
                 let after = (smooth + (a - 1.0) * z).exp();
                 assert_abs_diff_eq!(before - after, pv, epsilon = 1e-11 * (left + pv));
                 if a > 1e-3 && a < 1.0 - 1e-3 {
-                    let slope_before = (before.ln() - left.ln()) / a;
-                    let slope_after = (right.ln() - after.ln()) / (1.0 - a);
+                    let slope_before = log_ratio(before, left) / a;
+                    let slope_after = log_ratio(right, after) / (1.0 - a);
                     assert_abs_diff_eq!(slope_before, slope_after, epsilon = 1e-11);
                 }
             }

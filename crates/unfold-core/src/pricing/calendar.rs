@@ -19,6 +19,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 use exn::bail;
+use unfold_math::log_ratio;
 use unfold_pricing::usable_iv;
 
 use crate::contract::OptionKind;
@@ -397,7 +398,7 @@ pub(crate) fn violations(
         if a >= 0. || b >= 0. || fast == slow {
             continue;
         }
-        let log = tail_log_ratio(-a, -b) + tail_log_ratio(fast, slow);
+        let log = log_ratio(-a, -b) + log_ratio(fast, slow);
         if log <= 0. {
             continue;
         }
@@ -507,16 +508,6 @@ fn roots(a: f64, b: f64, c: f64) -> Option<[f64; 2]> {
     roots.iter().all(|r| !r.is_nan()).then_some(roots)
 }
 
-// Preserve relative differences between adjacent values, including when
-// their individual logarithms round to the same number.
-fn tail_log_ratio(a: f64, b: f64) -> f64 {
-    if (a - b).abs() <= 0.5 * b {
-        ((a - b) / b).ln_1p()
-    } else {
-        a.ln() - b.ln()
-    }
-}
-
 // The exponent is nonpositive. A product overflowing to -infinity is
 // complete decay, but a subnormal factor may still scale a large amount.
 fn decayed(amount: f64, exponent: f64) -> f64 {
@@ -543,7 +534,7 @@ impl Tail {
             Self::Power { join, .. } => {
                 let x = if u == 1. { end } else { start + h * u };
                 if u == 0. || x < 0.5 * join {
-                    tail_log_ratio(x, join)
+                    log_ratio(x, join)
                 } else {
                     (((end - join) - h * (1. - u)) / join).ln_1p()
                 }
@@ -721,7 +712,7 @@ fn mixed_gaps(
         Tail::Power { put, join, alpha } => {
             a -= 1. - x;
             b += h;
-            (put, alpha.ln() + (h / join).ln(), alpha - 1.)
+            (put, alpha.ln() + log_ratio(h, join), alpha - 1.)
         }
         Tail::Exponential { call, rate, .. } => (-call, rate.ln() + h.ln(), rate),
     };
@@ -735,8 +726,7 @@ fn mixed_gaps(
         if amplitude == 0. || p == 0. || amplitude.is_sign_positive() != p.is_sign_positive() {
             return amplitude.partial_cmp(&p);
         }
-        let ratio =
-            tail_log_ratio(amplitude.abs(), p.abs()) + scale + power * tail.log_base(x, end, u);
+        let ratio = log_ratio(amplitude.abs(), p.abs()) + scale + power * tail.log_base(x, end, u);
         (amplitude.signum() * ratio).partial_cmp(&0.)
     };
     let split = tail.partitions(x, h, [b, c, d])?;

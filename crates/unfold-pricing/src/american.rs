@@ -22,6 +22,7 @@ pub mod tangent;
 
 use unfold_math::interp_clamped;
 use unfold_math::interp_clamped_by;
+use unfold_math::log_ratio;
 use unfold_math::monotone_lerp;
 
 use crate::OptionKind;
@@ -51,7 +52,7 @@ impl ExerciseTree {
             forward,
             maturity,
             rate,
-            yield_rate: rate - (forward / spot).ln() / maturity,
+            yield_rate: rate - log_ratio(forward, spot) / maturity,
             dividends: Vec::new(),
             drift: DriftModel::ContinuousSpot,
             variance_clock: None,

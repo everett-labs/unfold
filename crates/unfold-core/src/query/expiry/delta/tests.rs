@@ -32,7 +32,7 @@ use crate::query::expiry::delta::Candidate;
 use crate::query::expiry::delta::Query;
 use crate::query::expiry::delta::fixed_d1;
 use crate::query::expiry::delta::intervals;
-use crate::query::expiry::delta::log_ratio;
+use crate::query::expiry::delta::log_moneyness;
 use crate::query::expiry::delta::probe_strikes;
 use crate::query::expiry::delta::representable;
 use crate::query::expiry::delta::spline_cuts;
@@ -102,7 +102,7 @@ fn candidate_search_finds_all_three_crossings_including_the_decreasing_one() -> 
     assert_eq!(roots.len(), 3);
     let expected = [1.495124056872, 1.667784013444, 1.818866054416];
     for (Candidate(s, _, _, _), expected) in roots.into_iter().zip(expected) {
-        let x = log_ratio(z, s).exp();
+        let x = log_moneyness(z, s).exp();
         assert!((x - expected).abs() < 1e-10);
         let iv = e.iv(x * e.forward())?.unwrap();
         let delta = black_forward_delta(Call.pricing(), x, iv * e.maturity().sqrt());
@@ -130,7 +130,7 @@ fn decreasing_crossing_at_a_continuous_right_join_is_kept() -> Result<()> {
     let roots = query.candidates(e.atm_iv().unwrap_or_default() * e.maturity().sqrt())?;
     let Candidate(lo, hi, _, jump) = roots.iter().find(|c| c.2 == Some(5.)).unwrap();
     let residual =
-        |s| black_otm_price_at_fixed_d1(z, s) - query.price(log_ratio(z, s).exp()).unwrap();
+        |s| black_otm_price_at_fixed_d1(z, s) - query.price(log_moneyness(z, s).exp()).unwrap();
     assert!(!jump && residual(*lo) > 0. && residual(*hi) < 0.);
     Ok(())
 }
@@ -163,7 +163,7 @@ fn stationary_cuts_isolate_three_turns_in_one_span() {
 #[test]
 fn tiny_span_preserves_the_zero_of_the_scaled_second_derivative() {
     let z = 27.;
-    let a = log_ratio(z, z).exp();
+    let a = log_moneyness(z, z).exp();
     // With width a, c''' = 0.6 / a² overflows while a * c''' is finite.
     let piece = [0., 0., 0., 0.1 * a];
     let mut cuts = Vec::new();
@@ -208,7 +208,7 @@ fn feasible_intervals_exclude_unrepresentable_strikes_on_both_branches() {
         let ranges = intervals(f, z);
         assert_eq!(ranges.len(), count);
         for (a, b) in ranges {
-            let valid = |s| representable(f, f * log_ratio(z, s).exp());
+            let valid = |s| representable(f, f * log_moneyness(z, s).exp());
             assert!(a < b && valid(a) && valid(b));
             assert!(a == 0. || !valid(f64::from_bits(a.to_bits() - 1)));
             assert!(!valid(f64::from_bits(b.to_bits() + 1)));
@@ -267,7 +267,7 @@ fn mixed_spans_find_three_crossings_on_each_side_of_the_short_spline() -> Result
         let mut roots = query
             .candidates(0.)?
             .into_iter()
-            .map(|c| log_ratio(z, c.0).exp())
+            .map(|c| log_moneyness(z, c.0).exp())
             .filter(|&x| a < x && x < b)
             .collect::<Vec<_>>();
         roots.sort_unstable_by(f64::total_cmp);
@@ -339,7 +339,7 @@ fn inner_wings_create_crossings_even_with_bounded_outer_slopes() -> Result<()> {
             assert!(residual(a) * residual(b) < 0., "{z}: {pair:?}");
             let x = roots
                 .iter()
-                .map(|c| log_ratio(z, c.0).exp())
+                .map(|c| log_moneyness(z, c.0).exp())
                 .find(|&x| a < x && x < b)
                 .unwrap_or_else(|| panic!("missing crossing for {kind:?} in {pair:?}"));
             let s = implied_s_from_time_value(x, query.price(x)?);

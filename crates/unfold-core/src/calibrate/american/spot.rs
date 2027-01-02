@@ -15,6 +15,7 @@
 use std::f64::consts::SQRT_2;
 
 use exn::bail;
+use unfold_math::log_ratio;
 use unfold_math::median;
 
 use crate::book::Contrast;
@@ -356,7 +357,7 @@ impl<'a> Driver<'a> {
                     .zip(&support[1..])
                     .filter_map(|(s, v)| v.is_none().then_some(s))
                     .collect::<Vec<_>>();
-                slopes.push((at.f[0] / at.s0).ln() / at.times[0]);
+                slopes.push(log_ratio(at.f[0], at.s0) / at.times[0]);
                 let drift = median(&mut slopes).max(0.);
                 let mut d = at
                     .times
