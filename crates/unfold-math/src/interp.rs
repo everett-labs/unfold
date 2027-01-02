@@ -206,7 +206,20 @@ impl Pchip {
             left + self.segment_offset(i, xq)
         };
         if (self.x[i]..=self.x[i + 1]).contains(&xq) {
-            value.clamp(left.min(right), left.max(right))
+            let (lo, hi) = if left <= right {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            if value.is_nan() {
+                f64::NAN
+            } else if value < lo {
+                lo
+            } else if value > hi {
+                hi
+            } else {
+                value
+            }
         } else {
             value
         }

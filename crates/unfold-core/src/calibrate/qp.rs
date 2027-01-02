@@ -32,6 +32,7 @@ use clarabel::solver::NonnegativeConeT;
 use clarabel::solver::SolverStatus as ClarabelStatus;
 use exn::ResultExt;
 use exn::bail;
+use unfold_math::clamp_to;
 
 use crate::support::error::Result;
 use crate::support::error::SolverStatus;
@@ -379,7 +380,7 @@ impl Qp {
         let index = self.linear.len();
         let (t, v) = self.loss_vars(r);
         let accepted = r.const_term + r.reference_delta;
-        let excess = accepted - accepted.clamp(-clip, clip);
+        let excess = accepted - clamp_to(accepted, -clip, clip);
         self.reference_cost -= 0.5 * w * excess.powi(2);
         self.add_slope(r, -w * excess);
         self.add_linear_terms(&t, -w * r.const_term);

@@ -18,6 +18,7 @@ mod step;
 mod weights;
 
 use exn::bail;
+use unfold_math::clamp_to;
 use unfold_math::median;
 
 use crate::book::Contrast;
@@ -268,7 +269,11 @@ fn shifted_curve_rate(
     (min_r, max_r): (f64, f64),
     shift: f64,
 ) -> f64 {
-    (curve.zero_rate(t).clamp(min_r, max_r) + shift).clamp(min_r, max_r)
+    clamp_to(
+        clamp_to(curve.zero_rate(t), min_r, max_r) + shift,
+        min_r,
+        max_r,
+    )
 }
 
 fn trial_carry(

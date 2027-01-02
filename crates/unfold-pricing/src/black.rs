@@ -19,6 +19,7 @@
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::f64::consts::PI;
 
+use unfold_math::clamp_to;
 use unfold_math::erfcx;
 use unfold_math::norm_cdf;
 use unfold_math::norm_pdf;
@@ -200,7 +201,7 @@ pub fn implied_s_from_time_value(x: f64, target: f64) -> f64 {
     let tolerance = 1e-12 * target;
 
     let near_atm = (2.0 * PI).sqrt() * target / x.sqrt();
-    let mut s = inflection.max(near_atm).clamp(lo, hi * 0.9);
+    let mut s = clamp_to(inflection.max(near_atm), lo, hi * 0.9);
     for _ in 0..32 {
         let terms = BlackTerms::new(k, s);
         let price = terms.otm_price_with_s(x, side, s);

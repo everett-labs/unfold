@@ -19,6 +19,8 @@ use std::ops::Div;
 use std::ops::Mul;
 use std::ops::Sub;
 
+use unfold_math::clamp_to;
+
 use crate::american::tangent::ExerciseGradient;
 
 #[derive(Clone, Copy, Default)]
@@ -104,7 +106,7 @@ impl Jet {
         if (low..=high).contains(&self.value) {
             self
         } else {
-            Self::constant(self.value.clamp(low, high))
+            Self::constant(clamp_to(self.value, low, high))
         }
     }
 

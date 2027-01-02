@@ -15,6 +15,7 @@
 use std::f64::consts::SQRT_2;
 
 use exn::bail;
+use unfold_math::clamp_to;
 use unfold_math::log_ratio;
 use unfold_math::median;
 
@@ -1041,8 +1042,8 @@ fn forward_drift<'a>(
     // the trend past either end can erase a genuine cash drop.
     Some(move |j: usize| {
         let dt = at.times[j] - at.times[j - 1];
-        let u = (at.times[j] + at.times[j - 1]).clamp(start, end);
-        let drift = (level + trend * u).clamp(low, high);
+        let u = clamp_to(at.times[j] + at.times[j - 1], start, end);
+        let drift = clamp_to(level + trend * u, low, high);
         at.d[j] * (at.f[j - 1] * (dt * drift).exp() - at.f[j])
     })
 }

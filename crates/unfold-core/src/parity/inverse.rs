@@ -17,6 +17,7 @@
 //! stay dimensionless and scale-invariant across arbitrary price magnitudes.
 
 use unfold_math::BinaryScale;
+use unfold_math::clamp_to;
 use unfold_math::median;
 
 use crate::ir::carry::Carry;
@@ -203,7 +204,7 @@ fn fit_reciprocal(mut bounds: Vec<Bound>) -> f64 {
             } else {
                 initial
             };
-        return estimate.clamp(lower, upper);
+        return clamp_to(estimate, lower, upper);
     }
 
     least_conflict(&bounds, initial)

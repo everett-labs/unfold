@@ -991,3 +991,77 @@ fn trait_impls_follow_locality_and_type_parameter_coverage_rules() {
         rejects(&core("api/surface", source), "orphan impl");
     }
 }
+
+#[test]
+fn external_solvers_are_confined_to_approved_submodules() {
+    let clarabel_use = "use clarabel::solver::DefaultSolver;";
+    for allowed in ["parity/qp", "parity/sparse", "calibrate/qp"] {
+        accepts(&core(allowed, clarabel_use));
+    }
+    for denied in [
+        "parity/joint",
+        "parity/pairs",
+        "calibrate/american",
+        "calibrate/spline",
+    ] {
+        rejects(
+            &core(denied, clarabel_use),
+            "external dependency `clarabel` is confined to",
+        );
+    }
+
+    let quad_use = "use ricemath_quad::quad;";
+    for allowed in [
+        "query/expiry/distribution",
+        "query/expiry/distribution/expectation",
+        "query/expiry/distribution/integration",
+    ] {
+        accepts(&core(allowed, quad_use));
+    }
+    for denied in ["query/expiry/delta", "calibrate/spline", "pricing/black"] {
+        rejects(
+            &core(denied, quad_use),
+            "external dependency `ricemath_quad` is confined to",
+        );
+    }
+
+    let tree_use = "use unfold_pricing::american::ExerciseTree;";
+    for allowed in [
+        "pricing/american",
+        "pricing/pricer",
+        "calibrate/american/seed",
+    ] {
+        accepts(&core(allowed, tree_use));
+    }
+    for denied in [
+        "calibrate/american/step",
+        "calibrate/spline",
+        "parity/pairs",
+        "query/expiry",
+    ] {
+        rejects(
+            &core(denied, tree_use),
+            "external dependency `unfold_pricing::american` is confined to",
+        );
+    }
+    for bypass in [
+        "use unfold_pricing::*;",
+        "extern crate unfold_pricing as up;",
+        "use unfold_pricing as up;",
+    ] {
+        rejects(
+            &core("calibrate/american/step", bypass),
+            "external dependency `unfold_pricing::american` is confined to",
+        );
+    }
+    // Non-american helpers from unfold_pricing remain allowed across layers.
+    accepts(&core(
+        "calibrate/american/step",
+        "use unfold_pricing::total_variance;",
+    ));
+    // Test-only imports remain exempt.
+    accepts(&core(
+        "parity/pairs",
+        "#[cfg(test)] mod tests { use clarabel::solver::DefaultSolver; }",
+    ));
+}

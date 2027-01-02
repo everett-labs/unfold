@@ -48,6 +48,7 @@ use crate::lint::layers::enforces_layers;
 use crate::lint::layers::is_facade;
 use crate::lint::syntax::ForbiddenMacros;
 use crate::lint::syntax::ItemLayout;
+use crate::lint::syntax::SafeFloatClamp;
 use crate::lint::syntax::WideTupleParameters;
 use crate::lint::visibility::Production;
 use crate::lint::visibility::VisibilityHygiene;
@@ -114,6 +115,7 @@ const RULES: &[&dyn Rule] = &[
     &ImportPaths,
     &LayerBoundaries,
     &ItemLayout,
+    &SafeFloatClamp,
     &VisibilityHygiene,
     &WideTupleParameters,
 ];

@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
+use syn::BinOp;
 use syn::Expr;
 use syn::FnArg;
 use syn::GenericParam;
@@ -26,6 +27,7 @@ use syn::Item;
 use syn::ItemImpl;
 use syn::ParenthesizedGenericArguments;
 use syn::Path;
+use syn::UnOp;
 use syn::Visibility;
 use syn::WherePredicate;
 use syn::fold::Fold;
@@ -59,6 +61,43 @@ impl Rule for ForbiddenMacros {
         ) {
             diag.report(ident.span(), format_args!("forbidden macro {name}!"));
         }
+    }
+}
+
+pub(super) struct SafeFloatClamp;
+
+impl Rule for SafeFloatClamp {
+    fn check_expr(&self, expr: &Expr, _ctx: &Context, diag: &mut Diagnostics) {
+        let (span, lo, hi) = match expr {
+            Expr::MethodCall(call) if call.method == "clamp" && call.args.len() == 2 => {
+                (call.method.span(), &call.args[0], &call.args[1])
+            }
+            Expr::Call(call) if call.args.len() == 3 => {
+                let Expr::Path(path) = call.func.as_ref() else {
+                    return;
+                };
+                let is_qualified = path.qself.is_some() || path.path.segments.len() >= 2;
+                let Some(last) = path
+                    .path
+                    .segments
+                    .last()
+                    .filter(|seg| is_qualified && seg.ident == "clamp")
+                else {
+                    return;
+                };
+                (last.ident.span(), &call.args[1], &call.args[2])
+            }
+            _ => return,
+        };
+        if is_static_bound(lo) && is_static_bound(hi) {
+            return;
+        }
+        diag.report(
+            span,
+            "avoid dynamic two-argument `.clamp(lo, hi)` in production code \
+             (panics if `lo > hi` or either bound is `NaN`); use `unfold_math::clamp_to` \
+             or a validated bounds type",
+        );
     }
 }
 
@@ -420,4 +459,65 @@ fn check_inherent_impl(items: &[ImplItem], diag: &mut Diagnostics) -> (Section, 
     }
     // With no production members, both ends default to private.
     (widest, narrowest.max(widest))
+}
+
+fn is_static_bound(expr: &Expr) -> bool {
+    match expr {
+        Expr::Lit(_) => true,
+        Expr::Paren(inner) => is_static_bound(&inner.expr),
+        Expr::Group(inner) => is_static_bound(&inner.expr),
+        Expr::Cast(inner) => is_static_bound(&inner.expr),
+        Expr::Unary(inner) if matches!(inner.op, UnOp::Neg(_) | UnOp::Not(_)) => {
+            is_static_bound(&inner.expr)
+        }
+        Expr::Binary(inner)
+            if matches!(
+                inner.op,
+                BinOp::Add(_) | BinOp::Sub(_) | BinOp::Mul(_) | BinOp::Div(_)
+            ) =>
+        {
+            is_static_bound(&inner.left) && is_static_bound(&inner.right)
+        }
+        Expr::Path(path) => path.path.segments.last().is_some_and(|last| {
+            let name = ident_name(&last.ident);
+            if name == "NAN" {
+                return false;
+            }
+            let is_const = name.chars().any(|c| c.is_ascii_uppercase())
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+            let is_variant =
+                path.path.segments.len() >= 2 && name.starts_with(|c: char| c.is_ascii_uppercase());
+            is_const || is_variant
+        }),
+        Expr::Call(call) if call.args.len() == 1 => {
+            let is_primitive_from = match call.func.as_ref() {
+                Expr::Path(path) if path.qself.is_none() && path.path.segments.len() == 2 => {
+                    let ty = ident_name(&path.path.segments[0].ident);
+                    let method = ident_name(&path.path.segments[1].ident);
+                    method == "from"
+                        && matches!(
+                            ty.as_str(),
+                            "i8" | "i16"
+                                | "i32"
+                                | "i64"
+                                | "i128"
+                                | "isize"
+                                | "u8"
+                                | "u16"
+                                | "u32"
+                                | "u64"
+                                | "u128"
+                                | "usize"
+                                | "f32"
+                                | "f64"
+                        )
+                }
+                _ => false,
+            };
+            is_primitive_from && is_static_bound(&call.args[0])
+        }
+        _ => false,
+    }
 }

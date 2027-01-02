@@ -17,6 +17,7 @@
 //! Discounts are unitless.
 //! A = D F is the prepaid forward and H is cumulative dividend PV.
 
+use unfold_math::clamp_to;
 use unfold_math::log_ratio;
 use unfold_math::smoothstep;
 
@@ -404,7 +405,7 @@ impl RatePrior {
             let bounds = data.slices[j].discount_bounds;
             let (min_r, max_r) =
                 cfg.rate_bounds(chain.spec, chain.expiries[j].public_forward.is_some());
-            let z = curve.zero_rate(t).clamp(min_r, max_r);
+            let z = clamp_to(curve.zero_rate(t), min_r, max_r);
             let target = bounds.clamp((-z * t).exp());
             let basis_coeff = RATE_DEADBAND * t * target;
             let deadband = basis_coeff.max(1e-6);

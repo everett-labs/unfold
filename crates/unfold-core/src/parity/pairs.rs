@@ -21,6 +21,7 @@ use std::collections::HashMap;
 
 use exn::bail;
 use unfold_math::BinaryScale;
+use unfold_math::clamp_to;
 use unfold_math::log_ratio;
 use unfold_math::median;
 use unfold_math::percentile_sorted;
@@ -983,7 +984,7 @@ fn exercise_wing(
             bid: RawPrice(bid),
             ask: RawPrice(ask),
         };
-        (overlap, RawPrice(midpoint.0.clamp(bid, ask)))
+        (overlap, RawPrice(clamp_to(midpoint.0, bid, ask)))
     } else {
         (spread, midpoint)
     };

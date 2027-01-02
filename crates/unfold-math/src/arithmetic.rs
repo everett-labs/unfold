@@ -81,6 +81,22 @@ impl BinaryScale {
     }
 }
 
+/// Clamp `value` into `[low, high]` without panicking on inverted or `NaN` bounds.
+/// Returns `NaN` when any operand is `NaN` or `low > high`.
+#[inline]
+pub fn clamp_to(value: f64, low: f64, high: f64) -> f64 {
+    if value.is_nan() || low.is_nan() || high.is_nan() || low > high {
+        return f64::NAN;
+    }
+    if value < low {
+        low
+    } else if value > high {
+        high
+    } else {
+        value
+    }
+}
+
 /// Keep the ordinary arithmetic path for typical scales. If an intermediate
 /// leaves the normal range, combine binary exponents before rounding to f64.
 pub fn scaled_product(numerators: &[f64], denominators: &[f64]) -> f64 {
@@ -151,6 +167,17 @@ mod tests {
     fn scaled_product_normalizes_long_products_and_quotients() {
         assert_eq!(scaled_product(&[0.5; 1075], &[0.5; 1075]), 1.0);
         assert_eq!(scaled_product(&[], &[2.0; 1024]), f64::MIN_POSITIVE / 4.0);
+    }
+
+    #[test]
+    fn clamp_to_propagates_nan_and_inverted_bounds_without_panicking() {
+        assert_eq!(clamp_to(0.5, 0.0, 1.0), 0.5);
+        assert_eq!(clamp_to(-1.0, 0.0, 1.0), 0.0);
+        assert_eq!(clamp_to(2.0, 0.0, 1.0), 1.0);
+        assert!(clamp_to(0.5, 2.0, 1.0).is_nan());
+        assert!(clamp_to(f64::NAN, 0.0, 1.0).is_nan());
+        assert!(clamp_to(0.5, f64::NAN, 1.0).is_nan());
+        assert!(clamp_to(0.5, 0.0, f64::NAN).is_nan());
     }
 
     #[test]
