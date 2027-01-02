@@ -647,17 +647,23 @@ impl TangentLattice {
         let times = &schedule.times[1..];
         let local = times.partition_point(|&t| t < tree.maturity);
         let n = grid.steps.len();
+        let discounted = |time| (time, schedule.discount(time));
         let dates: Vec<_> = grid
             .steps
             .iter()
             .map(|step| step.time)
             .chain([grid.end_time])
+            .map(discounted)
+            .collect();
+        let last_knots: Vec<_> = grid
+            .last_knots
+            .iter()
+            .map(|knot| discounted(knot.time))
             .collect();
         let interval = |start: Jet, end: Jet| {
             (end / start.max(Jet::constant(MIN_SCALE))).clamp(MIN_STEP_DISCOUNT, MAX_STEP_DISCOUNT)
         };
-        let at = |time, i, d| {
-            let value = schedule.discount(time);
+        let at = |(time, value), i, d| {
             Jet::with_discount(value, value * (knot_weight(times, i, time) / d))
         };
         let steps = dates
@@ -684,15 +690,14 @@ impl TangentLattice {
             .iter()
             .enumerate()
             .map(|(i, &(_, d))| {
-                let nodes: Vec<_> = dates.iter().map(|&t| at(t, i, d)).collect();
+                let nodes: Vec<_> = dates.iter().map(|&date| at(date, i, d)).collect();
                 let steps: Vec<_> = nodes
                     .windows(2)
                     .map(|pair| slope(pair[0], pair[1]))
                     .collect();
-                let knots = grid
-                    .last_knots
+                let knots = last_knots
                     .iter()
-                    .map(|k| slope(nodes[n - 1], at(k.time, i, d)))
+                    .map(|&date| slope(nodes[n - 1], at(date, i, d)))
                     .collect();
                 DiscountPath {
                     control: steps.iter().sum(),
