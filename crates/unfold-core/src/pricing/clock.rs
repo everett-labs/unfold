@@ -22,12 +22,12 @@ use std::sync::OnceLock;
 use unfold_math::Pchip;
 use unfold_math::clamp_to;
 use unfold_math::median;
-use unfold_pricing::implied_s_from_normalized_call;
-use unfold_pricing::usable_iv;
+use unfold_pricing::BlackInversion;
 
 use crate::ir::chain::DeliveryGroup;
 use crate::ir::chain::DeliveryGroupId;
 use crate::ir::surface::SurfaceRef;
+use crate::pricing::black::usable_iv;
 
 /// Calendar time and cumulative ATM variance from the valuation date.
 #[derive(Debug, Clone, Default)]
@@ -195,7 +195,10 @@ impl<'a> Anchor<'a> {
 
 #[inline]
 pub(crate) fn iv_at_ratio(surface: SurfaceRef<'_>, j: usize, x: f64) -> Option<f64> {
-    usable_iv(x, surface.curve(j).call(x), surface.maturities()[j])
+    usable_iv(
+        BlackInversion::from_normalized_call(x, surface.curve(j).call(x)),
+        surface.maturities()[j],
+    )
 }
 
 /// Only an inverted IV responds to changes in the fitted call.
@@ -243,7 +246,7 @@ fn increasing_variances(
             Some((i, shifted)) if j == i => shifted,
             _ => surface.curve(j).call(1.0),
         };
-        let s = implied_s_from_normalized_call(1.0, call);
+        let s = BlackInversion::from_normalized_call(1.0, call).width();
         let value = if s.is_finite() {
             s * s
         } else {

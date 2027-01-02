@@ -18,7 +18,8 @@ use std::array;
 
 use approx::assert_abs_diff_eq;
 use approx::assert_abs_diff_ne;
-use unfold_pricing::normalized_call_from_w;
+use unfold_pricing::OptionKind::Call as BlackCall;
+use unfold_pricing::normalized_price;
 
 use crate::ContractSpec;
 use crate::Engine;
@@ -721,7 +722,7 @@ fn shifting_tree_variance_preserves_spline_prices() {
     let (data, steps) = surface.into_test_fit();
     let surface = Candidate::from_fit(data, steps);
     let expected = surface.pricing().expected_spot_shift(2, 1, 0.005);
-    let call = normalized_call_from_w(1., expected[2]);
+    let call = normalized_price(BlackCall, 1., expected[2]);
     let shifted = surface.shift_clock(1, call);
     shifted.pricing().assert_spot_schedule(2, &expected);
     let solution = shifted.into_solution();

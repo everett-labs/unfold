@@ -24,8 +24,7 @@ use unfold_math::clamp_to;
 use unfold_math::log_ratio;
 use unfold_math::median;
 use unfold_math::norm_cdf;
-use unfold_pricing::normalized_vega_sigma;
-use unfold_pricing::total_variance;
+use unfold_pricing::normalized_vega;
 
 use crate::calibrate::american::DIVIDEND_FLOOR_TOL;
 use crate::calibrate::american::DividendMode;
@@ -1226,7 +1225,7 @@ impl<'a> Step<'a> {
             let k = chain.rows[group[0]].strike;
             let x = k / f;
             let (sigma, inverted) = exercise_iv_status(self.current.data.as_ref(), j, k);
-            let vega = normalized_vega_sigma(x, total_variance(sigma, t), t) * at.a[j];
+            let vega = normalized_vega(x, sigma * t.sqrt(), t) * at.a[j];
             let call = curve.call(x);
             let delta = call - x * curve.slope(x);
             let v = (sigma * t.sqrt()).max(1e-12);

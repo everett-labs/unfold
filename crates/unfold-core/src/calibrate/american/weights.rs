@@ -15,8 +15,7 @@
 use std::ops::Range;
 
 use unfold_math::median;
-use unfold_pricing::normalized_vega_sigma;
-use unfold_pricing::total_variance;
+use unfold_pricing::normalized_vega;
 
 use crate::book::Contrast;
 use crate::calibrate::SplineConfig;
@@ -207,7 +206,7 @@ pub(super) fn reliability(
         for group in indices.chunk_by(|&a, &b| chain.rows[a].strike == chain.rows[b].strike) {
             let k = chain.rows[group[0]].strike;
             let sigma = exercise_iv_status(*surface, j, k).0;
-            let vega = normalized_vega_sigma(k / f, total_variance(sigma, t), t) * carry.a[j];
+            let vega = normalized_vega(k / f, sigma * t.sqrt(), t) * carry.a[j];
             let floor = cfg.noise_floor_vp * 0.01 * vega;
             let start = errors.len();
             let mut legs = [None; 2];
@@ -335,7 +334,7 @@ pub(super) fn standalone_smoothing(
             continue;
         }
         let sigma = exercise_iv_status(*surface, 0, k).0;
-        let vega = normalized_vega_sigma(x, total_variance(sigma, t), t) * scale;
+        let vega = normalized_vega(x, sigma * t.sqrt(), t) * scale;
         let floor = cfg.noise_floor_vp * 0.01 * vega;
         let half = spread.map_or(0., |s| s.width() / 2.);
         let base_noise = r.tick.hypot(half).hypot(floor);

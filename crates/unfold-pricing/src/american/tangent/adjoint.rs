@@ -123,7 +123,7 @@ impl SpotAdjoint {
         american: f64,
         european: f64,
     ) -> Earlier {
-        let sign = if kind == OptionKind::Call { 1. } else { -1. };
+        let sign = kind.sign();
         let last = lattice.steps.len() - 1;
         let mut states = vec![State::default(); last + 1];
         states[0] = State { american, european };

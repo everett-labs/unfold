@@ -22,11 +22,8 @@ pub(crate) mod pricer;
 use std::fmt;
 
 use unfold_math::smoothstep;
-use unfold_pricing::filter_iv;
-use unfold_pricing::implied_s_from_time_value;
-use unfold_pricing::implied_vol_from_normalized_call;
+use unfold_pricing::BlackInversion;
 use unfold_pricing::total_variance;
-use unfold_pricing::usable_iv;
 
 use crate::contract::DeltaBasis;
 use crate::contract::OptionKind;
@@ -34,7 +31,9 @@ use crate::ir::carry::CarrySource;
 use crate::ir::chain::PreparedExpiry;
 use crate::pricing::black::BlackGreeks;
 use crate::pricing::black::GreekScale;
+use crate::pricing::black::IV_FLOOR;
 use crate::pricing::black::delta_multiplier;
+use crate::pricing::black::usable_iv;
 use crate::pricing::clock::iv_at_ratio;
 use crate::query::cache::QuerySurface;
 use crate::query::carry::CarryPoint;
@@ -165,7 +164,7 @@ macro_rules! smile_queries {
         ) -> Result<Option<BlackGreeks>> {
             let scale = $this.greek_scale(basis)?;
             let Some(iv) = $this.iv(strike)? else { return Ok(None) };
-            black(scale, kind, strike, $this.forward(), $this.maturity(), iv).map(Some)
+            black(scale, kind, strike, $this.maturity(), iv).map(Some)
         }
 
         pub(crate) fn smile_at_delta(&self, kind: OptionKind, delta: f64) -> Result<Option<DeltaPoint>> {
@@ -412,16 +411,11 @@ impl<'a> InterpolatedExpiryView<'a> {
     }
 
     fn iv_at_ratio(&self, x: Ratio) -> Result<Option<f64>> {
-        Ok(match self.source {
-            Source::Mixture(mix) => {
-                let call = mix.blend(|e| e.surface.curve(e.index).call(x.0));
-                usable_iv(x.0, call, self.maturity())
-            }
-            Source::Contracted(c) => {
-                let iv = implied_s_from_time_value(x.0, c.time_value(x)?) / self.maturity().sqrt();
-                filter_iv(iv)
-            }
-        })
+        let quote = match self.source {
+            Source::Mixture(mix) => mix.black_quote(x.0),
+            Source::Contracted(c) => BlackInversion::from_time_value(x.0, c.time_value(x)?),
+        };
+        Ok(usable_iv(quote, self.maturity()))
     }
 
     smile_queries!(self, self.source, self.representative().surface);
@@ -481,17 +475,16 @@ impl Coordinate {
 /// the implied volatility of [`Expiry::european_price`].
 #[inline]
 fn smoothed_iv_at_ratio(view: QuerySurface<'_>, j: usize, x: f64) -> f64 {
-    let call = view.curve(j).call(x);
-    let time_value = if x >= 1.0 { call } else { call - (1.0 - x) };
-    let strict_iv = implied_vol_from_normalized_call(x, call, view.maturities()[j]);
+    let quote = BlackInversion::from_normalized_call(x, view.curve(j).call(x));
+    let strict_iv = quote.implied_vol(view.maturities()[j]);
     let reference_iv = view.reference_iv(j);
     let (tail_delta_l, tail_delta_r) = tail_deltas(view, j);
     let delta = if x >= 1.0 { tail_delta_r } else { tail_delta_l };
-    let iv_tail = (reference_iv + delta).max(1e-4);
+    let iv_tail = (reference_iv + delta).max(IV_FLOOR);
 
     let log_lo = 1.8e-5_f64.ln();
     let log_hi = 6.0e-5_f64.ln();
-    let blend = smoothstep(time_value.max(1e-16).ln(), log_lo, log_hi);
+    let blend = smoothstep(quote.time_value().max(1e-16).ln(), log_lo, log_hi);
     let spline_iv = if strict_iv.is_finite() {
         strict_iv
     } else {
@@ -564,7 +557,7 @@ fn tail_offset(view: QuerySurface<'_>, j: usize, wing: OptionKind, density_floor
         x = 0.5 * (inside + outside);
     }
     let call = curve.call(x);
-    let iv = implied_vol_from_normalized_call(x, call, view.maturities()[j]);
+    let iv = BlackInversion::from_normalized_call(x, call).implied_vol(view.maturities()[j]);
     let reference = view.reference_iv(j);
     if iv.is_finite() && reference.is_finite() {
         (iv - reference).clamp(-0.50, 0.50)
@@ -595,6 +588,11 @@ enum Mixture<'a> {
 }
 
 impl<'a> Mixture<'a> {
+    fn black_quote(self, x: f64) -> BlackInversion {
+        let call = self.blend(|e| e.surface.curve(e.index).call(x));
+        BlackInversion::from_normalized_call(x, call)
+    }
+
     fn components(self) -> impl Iterator<Item = (f64, ExpiryView<'a>)> {
         match self {
             Self::Fitted(e) => [Some((1., e)), None],

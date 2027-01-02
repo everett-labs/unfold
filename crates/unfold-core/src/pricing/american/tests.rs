@@ -22,11 +22,12 @@ use std::ops::RangeInclusive;
 
 use approx::abs_diff_eq;
 use approx::assert_abs_diff_eq;
+use unfold_pricing::OptionKind::Call as BlackCall;
 use unfold_pricing::american::CashDividend;
 use unfold_pricing::american::DriftModel;
 use unfold_pricing::american::ExerciseTree;
 use unfold_pricing::american::TreeInputs;
-use unfold_pricing::normalized_call_from_w;
+use unfold_pricing::normalized_price;
 
 use crate::CarryQuery;
 use crate::ContractSpec;
@@ -107,7 +108,7 @@ fn futures_surface(near_rate: f64, far_rate: f64, increment: f64) -> Surface {
 
 fn uniform_curve(w: f64) -> CallSpline {
     // Uniform density on [1-h, 1+h] gives an ATM call of h/4.
-    let h = 4.0 * normalized_call_from_w(1.0, w);
+    let h = 4.0 * normalized_price(BlackCall, 1.0, w);
     CallSpline::from_pieces(
         vec![1.0 - h, 1.0 + h],
         vec![[h, -2.0 * h, h, 0.0]],

@@ -23,14 +23,13 @@ use exn::bail;
 use unfold_math::clamp_to;
 use unfold_math::erfcx;
 use unfold_math::log_ratio;
-use unfold_math::norm_cdf_inv;
 use unfold_math::norm_pdf;
+use unfold_pricing::DeltaError;
+use unfold_pricing::FixedDelta;
 use unfold_pricing::black_forward_delta;
-use unfold_pricing::black_otm_price_at_fixed_d1;
 
 use crate::contract::DeltaBasis;
 use crate::contract::OptionKind;
-use crate::contract::OptionKind::Call;
 use crate::ir::spline::CallSpline;
 use crate::pricing::shape::interior_piece;
 use crate::query::expiry::Mixture;
@@ -62,12 +61,14 @@ pub(super) fn resolve(
     m: f64,
     iv: impl Fn(f64) -> Result<Option<f64>>,
 ) -> Result<Option<DeltaPoint>> {
-    let Some(z) = fixed_d1(kind, target, m)? else {
-        return Ok(None);
+    let fixed = match FixedDelta::from_signed(kind.pricing(), target, m) {
+        Ok(fixed) => fixed,
+        Err(DeltaError::Underflow) => return Ok(None),
+        Err(DeltaError::OutOfRange) => bail!(UnfoldError::invalid_input("invalid signed delta")),
     };
     let (f, sqrt_t) = (source.forward(), maturity.sqrt());
     let hint = iv(f)?.unwrap_or_default() * sqrt_t;
-    let candidates = Query { source, z }.candidates(hint)?;
+    let candidates = Query { source, fixed }.candidates(hint)?;
     let d = target.abs();
     let tolerance = 1e-9_f64.min(1e-5 * d.min(m - d));
     let joins = match source {
@@ -90,7 +91,7 @@ pub(super) fn resolve(
     let delta_at = |k: f64, iv: f64| m * black_forward_delta(kind.pricing(), k / f, iv * sqrt_t);
     let mut failed = false;
     let mut verify = |Candidate(s_lo, s_hi, join, upward_jump)| -> Result<Option<DeltaPoint>> {
-        let [a, b] = [s_lo, s_hi].map(|s| log_moneyness(z, s).exp());
+        let [a, b] = [s_lo, s_hi].map(|s| fixed.log_moneyness(s).exp());
         let mut centers = [a, b, join.unwrap_or(a)].map(|x| (f * x).to_bits());
         centers.sort_unstable();
         let mut probes = Vec::new();
@@ -214,26 +215,6 @@ impl<'a> Mixture<'a> {
     }
 }
 
-fn fixed_d1(kind: OptionKind, delta: f64, m: f64) -> Result<Option<f64>> {
-    let d = if kind == Call { delta } else { -delta };
-    if !(d > 0. && d < m) {
-        bail!(UnfoldError::invalid_input("invalid signed delta"));
-    }
-    if d == m - d {
-        return Ok(Some(0.));
-    }
-    // Subtract before division to preserve the smaller tail near the bound.
-    let tail = d.min(m - d) / m;
-    let lower = (kind == Call) == (d <= m - d);
-    let sign = if lower { 1. } else { -1. };
-    Ok((tail > 0.).then(|| sign * norm_cdf_inv(tail)))
-}
-
-// ln(K / F) where Black d1 equals z at total standard deviation s.
-fn log_moneyness(z: f64, s: f64) -> f64 {
-    s * (0.5 * s - z)
-}
-
 fn representable(f: f64, strike: f64) -> bool {
     let x = strike / f;
     strike > 0. && strike.is_finite() && x > 0. && x.is_finite()
@@ -307,15 +288,6 @@ fn split_at_zeros(points: &mut Vec<f64>, f: impl Fn(f64) -> f64) {
     points.extend(roots);
     points.sort_by(f64::total_cmp);
     points.dedup();
-}
-
-fn abs_d2(z: f64, turn: f64, x: f64) -> f64 {
-    if z > 0. && x - turn < turn {
-        // Avoid cancellation of z² and 2 ln x near the minimum.
-        (2. * ((x - turn) / turn).ln_1p()).sqrt()
-    } else {
-        z.mul_add(z, 2. * x.ln()).sqrt()
-    }
 }
 
 // On each branch q = |d2| = sqrt(z² + 2 ln x). For the price residual H,
@@ -394,11 +366,11 @@ impl Exponential {
     }
 }
 
-fn left_tail_cuts(mix: Mixture<'_>, end: f64, z: f64, mut split: impl FnMut(f64, bool)) {
-    if z <= 0. {
+fn left_tail_cuts(mix: Mixture<'_>, end: f64, fixed: FixedDelta, mut split: impl FnMut(f64, bool)) {
+    if fixed.turn_width() == 0. {
         return;
     }
-    let turn = log_moneyness(z, z).exp();
+    let turn = fixed.minimum_ratio();
     if turn >= end {
         return;
     }
@@ -408,7 +380,7 @@ fn left_tail_cuts(mix: Mixture<'_>, end: f64, z: f64, mut split: impl FnMut(f64,
     };
     let (v, b) = powers.next().unwrap_or((0., a));
     let (p, r) = (a.alpha - 1., b.alpha - 1.);
-    let q = |x| abs_d2(z, turn, x);
+    let q = |x| fixed.abs_d2(x);
     for sign in [-1., 1.] {
         if sign > 0. && a.put >= 0. && b.put >= 0. {
             continue;
@@ -453,7 +425,12 @@ fn left_tail_cuts(mix: Mixture<'_>, end: f64, z: f64, mut split: impl FnMut(f64,
     }
 }
 
-fn right_tail_cuts(mix: Mixture<'_>, start: f64, z: f64, mut split: impl FnMut(f64, bool)) {
+fn right_tail_cuts(
+    mix: Mixture<'_>,
+    start: f64,
+    fixed: FixedDelta,
+    mut split: impl FnMut(f64, bool),
+) {
     // Only d2 < 0 is reachable here, so even c' < -1 is harmless.
     // At a positive blended call, c' can be positive only if the faster
     // exponential is negative. Nonpositive calls have no strict IV.
@@ -470,7 +447,7 @@ fn right_tail_cuts(mix: Mixture<'_>, start: f64, z: f64, mut split: impl FnMut(f
     // G times exp(fast.rate * x) is strictly convex: the negative term
     // becomes constant, the other exponential grows, and N is log-convex
     // (the integral from x to infinity of log-convex phi(q)/(x q³)).
-    let q = |x| abs_d2(z, 0., x);
+    let q = |x| fixed.abs_d2(x);
     let mut points = vec![start, f64::MAX];
     split_at_zeros(&mut points, |x| {
         scaled_sum([
@@ -537,17 +514,13 @@ fn stationary_cuts(
     wing: Option<(f64, Wing)>,
     a: f64,
     b: f64,
-    z: f64,
+    fixed: FixedDelta,
     mut split: impl FnMut(f64, bool),
 ) {
     let width = b - a;
     let u = |x: f64| (x - a) / width;
-    let turn = if z > 0. {
-        log_moneyness(z, z).exp()
-    } else {
-        1.
-    };
-    let q = |x| abs_d2(z, turn, x);
+    let turn = fixed.minimum_ratio();
+    let q = |x| fixed.abs_d2(x);
     let derivative = |x, n| {
         wing.map_or((0., 0.), |(w, tail)| {
             let (sign, log) = tail.derivative(x, n);
@@ -625,7 +598,7 @@ fn stationary_cuts(
     }
 }
 
-fn spline_cuts(mix: Mixture<'_>, z: f64, mut split: impl FnMut(f64, bool)) {
+fn spline_cuts(mix: Mixture<'_>, fixed: FixedDelta, mut split: impl FnMut(f64, bool)) {
     let mut knots = mix
         .active()
         .flat_map(|(_, c)| c.breaks().iter().copied())
@@ -635,8 +608,8 @@ fn spline_cuts(mix: Mixture<'_>, z: f64, mut split: impl FnMut(f64, bool)) {
     let (Some(&first), Some(&last)) = (knots.first(), knots.last()) else {
         return;
     };
-    left_tail_cuts(mix, first, z, &mut split);
-    right_tail_cuts(mix, last, z, &mut split);
+    left_tail_cuts(mix, first, fixed, &mut split);
+    right_tail_cuts(mix, last, fixed, &mut split);
 
     // Nested joins leave at least one spline and at most one analytic
     // wing on every elementary interval of the union.
@@ -662,18 +635,19 @@ fn spline_cuts(mix: Mixture<'_>, z: f64, mut split: impl FnMut(f64, bool)) {
             }
         }
         if check {
-            stationary_cuts(piece, wing, a, b, z, &mut split);
+            stationary_cuts(piece, wing, a, b, fixed, &mut split);
         }
     }
 }
 
-fn intervals(f: f64, z: f64) -> Vec<(f64, f64)> {
+fn intervals(f: f64, fixed: FixedDelta) -> Vec<(f64, f64)> {
     // |z| < 39 even for subnormal tails, so k(128) > 1024.
     let max = bisect(0., 1024., |k| representable(f, f * k.exp()));
-    let end = bisect(0., 128., |s| log_moneyness(z, s) <= max);
+    let end = bisect(0., 128., |s| fixed.log_moneyness(s) <= max);
+    let z = fixed.turn_width();
     if z > 0. {
         let min = -bisect(0., 1024., |k| representable(f, f * (-k).exp()));
-        let valid = |s| log_moneyness(z, s) >= min;
+        let valid = |s| fixed.log_moneyness(s) >= min;
         if !valid(z) {
             return vec![(0., bisect(0., z, valid)), (bisect(end, z, valid), end)];
         }
@@ -691,22 +665,23 @@ struct Candidate(f64, f64, Option<f64>, bool);
 
 struct Query<'a> {
     source: Source<'a>,
-    z: f64,
+    fixed: FixedDelta,
 }
 
 impl Query<'_> {
     // A join ratio marks the first float after a join, even if another cut coincides.
     fn cuts(&self, a: f64, b: f64, hint: f64) -> Vec<(f64, Option<f64>)> {
-        let z = self.z;
+        let fixed = self.fixed;
+        let z = fixed.turn_width();
         let turn = clamp_to(z, a, b);
         let mut cuts = Vec::from([a, turn, 2. * z, hint, b].map(|s| (s, None)));
         // Bracket each ratio on the actual s grid, including near s = z where
         // inverting the quadratic via ln(x) can lose the discriminant.
         let mut split = |lo, hi, boundary, join| {
             let below = |s| match self.source {
-                Source::Mixture(_) => below_join(log_moneyness(z, s).exp(), boundary),
+                Source::Mixture(_) => below_join(fixed.log_moneyness(s).exp(), boundary),
                 // The continuous wing end can round to one in ratio space.
-                Source::Contracted(_) => log_moneyness(z, s) <= boundary,
+                Source::Contracted(_) => fixed.log_moneyness(s) <= boundary,
             };
             let side = below(lo);
             if below(hi) != side {
@@ -720,7 +695,7 @@ impl Query<'_> {
                     split(a, turn, j, Some(j));
                     split(turn, b, j, Some(j));
                 }
-                spline_cuts(mix, z, |x, positive_d2| {
+                spline_cuts(mix, fixed, |x, positive_d2| {
                     let (lo, hi) = if positive_d2 { (a, turn) } else { (turn, b) };
                     split(lo, hi, x, None);
                 });
@@ -739,26 +714,22 @@ impl Query<'_> {
     fn price(&self, x: f64) -> Result<f64> {
         // Match strict IV, including loss of put time value in the rounded full call.
         match self.source {
-            Source::Mixture(mix) => {
-                let c = mix.blend(|e| e.surface.curve(e.index).call(x));
-                let tv = if x < 1. { c - (1. - x) } else { c };
-                Ok(tv.max(0.))
-            }
+            Source::Mixture(mix) => Ok(mix.black_quote(x).time_value().max(0.)),
             Source::Contracted(c) => c.time_value(Ratio(x)),
         }
     }
 
     fn candidates(&self, hint: f64) -> Result<Vec<Candidate>> {
-        let black = |s| black_otm_price_at_fixed_d1(self.z, s);
+        let black = |s| self.fixed.otm_price(s);
         let residual = |s| {
-            let h = black(s) - self.price(log_moneyness(self.z, s).exp())?;
+            let h = black(s) - self.price(self.fixed.log_moneyness(s).exp())?;
             if !h.is_finite() {
                 bail!(UnfoldError::solver_failure("nonfinite delta residual"));
             }
             Ok(h)
         };
         let mut roots = Vec::new();
-        for (a, b) in intervals(self.source.forward(), self.z) {
+        for (a, b) in intervals(self.source.forward(), self.fixed) {
             let (mut lo, mut left) = (a, 0.);
             for (hi, join) in self.cuts(a, b, hint) {
                 let right = residual(hi)?;
@@ -767,7 +738,7 @@ impl Query<'_> {
                 let near = if let (Some(j), Source::Mixture(mix)) = (join, self.source) {
                     let intrinsic = (1. - j).max(0.);
                     let mut limits = [self.price(j)?, mix.wing_limit(j)];
-                    if (hi <= self.z) != (j < 1.) {
+                    if (hi <= self.fixed.turn_width()) != (j < 1.) {
                         limits.reverse();
                     }
                     // Bound Black rounding and cancellation of the intrinsic value on either side.

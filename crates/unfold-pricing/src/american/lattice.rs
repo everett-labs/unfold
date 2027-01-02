@@ -19,8 +19,8 @@ use unfold_math::norm_cdf;
 
 use crate::OptionKind;
 use crate::black::MIN_VARIANCE;
-use crate::black::black_price;
-use crate::black::black_slopes;
+use crate::black::delta_and_density;
+use crate::black::normalized_price;
 
 pub struct TreePrices {
     american: f64,
@@ -334,14 +334,15 @@ impl TerminalKnot {
         let payoff = if s * s <= MIN_VARIANCE {
             payoff(kind, spot, strike)
         } else {
-            black_price(kind, spot, strike, 1.0, s, 1.0)
+            spot * normalized_price(kind, strike / spot, s * s)
         };
         self.discount * payoff
     }
 
     /// Discounted sensitivities to the forward and standard deviation.
-    pub(super) fn slopes(&self, sign: f64, strike: f64, spot: f64, s: f64) -> (f64, f64) {
+    pub(super) fn slopes(&self, kind: OptionKind, strike: f64, spot: f64, s: f64) -> (f64, f64) {
         if s * s <= MIN_VARIANCE {
+            let sign = kind.sign();
             let signed = sign * (spot - strike);
             let delta = if !signed.is_finite() {
                 f64::NAN
@@ -352,7 +353,7 @@ impl TerminalKnot {
             };
             return (self.discount * delta, 0.0);
         }
-        let (delta, density) = black_slopes(sign, strike / spot, s);
+        let (delta, density) = delta_and_density(kind, strike / spot, s);
         (self.discount * delta, spot * self.discount * density)
     }
 }

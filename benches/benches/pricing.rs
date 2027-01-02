@@ -17,6 +17,7 @@ use std::hint::black_box;
 use gungraun::library_benchmark;
 use gungraun::library_benchmark_group;
 use gungraun::main;
+use unfold_pricing::BlackInversion;
 use unfold_pricing::OptionKind;
 use unfold_pricing::american::CashDividend;
 use unfold_pricing::american::DividendSpec;
@@ -73,7 +74,7 @@ fn implied_s_from_time_value(quotes: [(f64, f64); 2]) -> [f64; 2] {
     let mut out = [0.0; 2];
     for i in 0..quotes.len() {
         let (x, premium) = quotes[i];
-        out[i] = unfold_pricing::implied_s_from_time_value(x, premium);
+        out[i] = BlackInversion::from_time_value(x, premium).width();
     }
     out
 }

@@ -15,7 +15,7 @@
 use approx::assert_abs_diff_eq;
 use approx::assert_relative_eq;
 use unfold_math::norm_cdf;
-use unfold_pricing::normalized_call_from_w;
+use unfold_pricing::OptionKind::Call as BlackCall;
 
 use super::*;
 use crate::ContractSpec;
@@ -282,7 +282,7 @@ fn make_expiry(vol: f64, maturity: f64, half: f64, strikes: &[f64]) -> ExpiryQuo
     let mut quotes = Vec::with_capacity(2 * strikes.len());
     for &k in strikes {
         let x = k / f;
-        let call = f * normalized_call_from_w(x, var);
+        let call = f * normalized_price(BlackCall, x, var);
         let put = call - (f - k);
         if call > half + 0.01 {
             quotes.push(Quote::call(k, call - half, call + half));

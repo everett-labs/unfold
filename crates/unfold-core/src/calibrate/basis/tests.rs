@@ -14,7 +14,8 @@
 
 use approx::assert_abs_diff_eq;
 use approx::assert_relative_eq;
-use unfold_pricing::normalized_call_from_w;
+use unfold_pricing::OptionKind::Call as BlackCall;
+use unfold_pricing::normalized_price;
 
 use super::*;
 use crate::support::error::SolverStatus;
@@ -45,7 +46,7 @@ fn wing_guide_enforces_outer_floor_only_when_wing_is_quoted() -> crate::Result<(
         // Push outer right-wing call price down to test whether the
         // advisory outer lower-bound deficit prevents a density cliff to zero.
         let x_mid = (1.5 * w).exp();
-        let c_mid = normalized_call_from_w(x_mid, w * w);
+        let c_mid = normalized_price(BlackCall, x_mid, w * w);
         qp.penalty((basis.call(x_mid) - Row::constant(c_mid)) * 1e3, 1.0);
         qp.penalty(basis.call(*knots.last().unwrap()) * 1e4, 1.0);
         let (sol, _) = qp.solve(1e-10)?;
@@ -105,7 +106,7 @@ fn wing_guide_yields_to_hard_calendar_cut_without_infeasibility() -> crate::Resu
     // floor (`outer >= inner * r_min`) conflicts with this bound and goes
     // PrimalInfeasible, whereas the advisory inequality yields cleanly.
     let x_edge = (2.4 * w).exp();
-    let c_edge = normalized_call_from_w(x_edge, w * w);
+    let c_edge = normalized_price(BlackCall, x_edge, w * w);
     qp.le(Row::constant(c_edge), basis.call(x_edge));
     let x_far = (3.6 * w).exp();
     qp.le(basis.call(x_far), Row::constant(1e-12));

@@ -15,7 +15,8 @@
 //! Quote selection, smile core, and adaptive observation-uncertainty tests.
 
 use approx::assert_abs_diff_eq;
-use unfold_pricing::normalized_call_from_w;
+use unfold_pricing::OptionKind::Call as BlackCall;
+use unfold_pricing::normalized_price;
 
 use super::*;
 use crate::ContractSpec;
@@ -67,8 +68,7 @@ fn otm(quotes: Vec<Quote>) -> Result<(Carry, ExpiryObservations)> {
 }
 
 fn base_noise(carry: &Carry, obs: &ExpiryObservations, row: &Observation, half: f64) -> f64 {
-    let vega =
-        carry.premium_scale(0) * normalized_vega_sigma(row.x, obs.width.powi(2), carry.times[0]);
+    let vega = carry.premium_scale(0) * normalized_vega(row.x, obs.width, carry.times[0]);
     row.tick
         .hypot(half)
         .hypot(SplineConfig::default().noise_floor_vp / 100. * vega)
@@ -94,7 +94,7 @@ fn smile_quotes(
     let mut quotes = Vec::with_capacity(2 * z_grid.len());
     for (idx, &z) in z_grid.iter().enumerate() {
         let k = spot * (z * w).exp();
-        let c = spot * normalized_call_from_w(k / spot, w * w);
+        let c = spot * normalized_price(BlackCall, k / spot, w * w);
         let p = c - (spot - k);
         let (dc, dp) = shifts(idx);
         quotes.extend(pair(k, c + dc, p + dp, half));
@@ -214,7 +214,7 @@ fn smile_core_stops_at_wide_gaps_and_deserts_without_chopping_half_strikes() -> 
     let w = 0.08;
     // Contiguous core around F = 100 from 90 to 112 in steps of 2 (w = 0.08, 1.5*w = 0.12).
     for k in (90..=112).step_by(2).map(f64::from) {
-        let c = 100.0 * normalized_call_from_w(k / 100.0, w * w);
+        let c = 100.0 * normalized_price(BlackCall, k / 100.0, w * w);
         let p = c - (100.0 - k);
         quotes.push(Quote::call(k, (c - 0.05).max(0.05), c + 0.05));
         quotes.push(Quote::put(k, (p - 0.05).max(0.05), p + 0.05));
@@ -559,7 +559,7 @@ fn atm_width_ignores_intrinsic_straddling_wide_itm_quotes() -> Result<()> {
     let t: f64 = 1.0 / 8760.0;
     let sigma = 0.30;
     let true_w = sigma * t.sqrt();
-    let c100 = 100.0 * normalized_call_from_w(1.0, true_w * true_w);
+    let c100 = 100.0 * normalized_price(BlackCall, 1.0, true_w * true_w);
     let mut quotes = vec![
         Quote::call(100.0, c100 - 0.01, c100 + 0.01),
         Quote::put(100.0, c100 - 0.01, c100 + 0.01),
