@@ -133,14 +133,10 @@ pub(crate) fn exercise_floor_for_expiry(
     move |kind, strike| floor.value(kind.pricing(), strike)
 }
 
-/// Map failures to reserve the adjoint trace to the solver's error category.
+/// Map kernel pricing failures to the solver's error category.
 pub(crate) struct Tangent(KernelTangent);
 
 impl Tangent {
-    pub(crate) fn tree(&self) -> &ExerciseTree {
-        &self.0.tree
-    }
-
     pub(crate) fn price(
         &self,
         kind: OptionKind,
@@ -148,9 +144,38 @@ impl Tangent {
         sigma: f64,
         european: f64,
     ) -> Result<TangentPrice> {
-        self.0
-            .price(kind.pricing(), strike, sigma, european)
-            .map_err(|_| UnfoldError::solver_failure("American adjoint trace too large").into())
+        let Ok(price) = self.0.price(kind.pricing(), strike, sigma, european) else {
+            bail!(UnfoldError::solver_failure(
+                "American adjoint trace too large"
+            ));
+        };
+        if !tangent_price_is_finite(&price) {
+            bail!(UnfoldError::solver_failure(
+                "American tangent pricing produced a non-finite value"
+            ));
+        }
+        Ok(price)
+    }
+
+    /// Early exercise premium on this tangent's tree, preserving the exercise floor
+    /// without masking a failed tree rollback.
+    pub(crate) fn early_exercise_premium(
+        &self,
+        kind: OptionKind,
+        strike: f64,
+        sigma: f64,
+        european: f64,
+    ) -> Result<f64> {
+        let right = kind.pricing();
+        let american = european + self.0.tree.exercise_premium(right, strike, sigma);
+        let floor = self.0.tree.exercise_floor(right, strike);
+        let premium = american.max(floor) - european;
+        if !american.is_finite() || !floor.is_finite() || !premium.is_finite() {
+            bail!(UnfoldError::solver_failure(
+                "American exercise premium produced a non-finite value"
+            ));
+        }
+        Ok(premium)
     }
 
     fn from_carry(
@@ -394,6 +419,27 @@ impl<'a> DeliverySchedule<'a> {
         } else {
             Self::Spot(tree_schedule(carry, times))
         }
+    }
+}
+
+fn tangent_price_is_finite(price: &TangentPrice) -> bool {
+    let g = price.gradient;
+    price.price.is_finite()
+        && g.spot.is_finite()
+        && g.forward.is_finite()
+        && g.discount.is_finite()
+        && g.payment_pv.is_finite()
+        && g.volatility.is_finite()
+        && price.earlier_discounts.iter().all(|x| x.is_finite())
+        && price.earlier_forwards.iter().all(|x| x.is_finite())
+        && price.earlier_payments.iter().all(|x| x.is_finite())
+}
+
+#[cfg(test)]
+impl Tangent {
+    // Expose the underlying tree only to tests that compare tangent and scalar rollbacks.
+    pub(crate) fn tree(&self) -> &ExerciseTree {
+        &self.0.tree
     }
 }
 

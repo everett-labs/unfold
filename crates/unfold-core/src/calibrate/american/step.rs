@@ -1955,11 +1955,8 @@ impl<'a> Step<'a> {
                     .is_none_or(|i| self.spot.is_none() && !self.selected[i])
                 {
                     let kind = other_right(r.kind);
-                    let tree = tangent.tree();
                     let eu = pricer.european_price(kind, k)?;
-                    let right = kind.pricing();
-                    let american = eu + tree.exercise_premium(right, k, sigma);
-                    Some((kind, american.max(tree.exercise_floor(right, k)) - eu))
+                    Some((kind, tangent.early_exercise_premium(kind, k, sigma, eu)?))
                 } else {
                     None
                 };
