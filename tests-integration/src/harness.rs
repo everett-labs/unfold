@@ -15,9 +15,7 @@
 //! Reproducible sampling, synthetic option chains and invariant checks for integration tests.
 
 use std::collections::BTreeSet;
-use std::f64::consts::FRAC_1_SQRT_2;
 use std::fmt::Debug;
-use std::panic::catch_unwind;
 
 use unfold_core::AuditReport;
 use unfold_core::CarryCurve;
@@ -40,6 +38,8 @@ use unfold_core::Surface;
 use unfold_core::audit_surface;
 use unfold_core::score_quotes;
 use unfold_core::unfold_with;
+
+use crate::spot::rollback;
 
 // Stable discriminants keep replay independent of the number of cases in other tests.
 pub enum Stream {
@@ -200,7 +200,7 @@ impl SynthParams {
         }
     }
 
-    fn quote(
+    pub fn quote(
         &self,
         kind: OptionKind,
         strike: f64,
@@ -212,14 +212,7 @@ impl SynthParams {
         let half = (self.half_spread_ticks * tick).max(self.rel_half_spread * mid);
         let ask = ((mid + half) / tick).ceil() * tick;
         let bid = (mid >= 0.5 * tick).then(|| ((mid - half) / tick).floor().max(1.0) * tick);
-        let mut quote = Quote {
-            strike,
-            kind,
-            bid,
-            ask: Some(ask),
-            tick: None,
-            label: None,
-        };
+        let mut quote = crate::quote_side(kind, strike, bid, Some(ask));
         if !near_atm && self.drop_side_prob > 0.0 {
             let rng = rng.expect("random quote thinning requires an RNG");
             if rng.bool_p(self.drop_side_prob) {
@@ -232,6 +225,26 @@ impl SynthParams {
         }
         quote
     }
+
+    /// CRR reference with cash escrowed until the ex-date.
+    pub fn crr_price(&self, kind: OptionKind, strike: f64, forward: f64, vol: f64, t: f64) -> f64 {
+        let dt = t / self.crr_steps as f64;
+        let up = (vol * dt.sqrt()).exp();
+        let down = up.recip();
+        let (initial, growth) = if self.spec.is_futures() {
+            (forward, 1.)
+        } else {
+            (
+                self.spot - self.dividend_pv(0., t),
+                ((self.r - self.q) * dt).exp(),
+            )
+        };
+        let p = ((growth - down) / (up - down)).clamp(1e-9, 1. - 1e-9);
+        let df = (-self.r * dt).exp();
+        rollback(kind, strike, initial, up, self.crr_steps, |i| {
+            (df, p, self.dividend_pv(i as f64 * dt, t))
+        })
+    }
 }
 
 pub struct SynthGroundTruth {
@@ -239,62 +252,8 @@ pub struct SynthGroundTruth {
     pub true_forwards: Vec<f64>,
 }
 
-/// Roll back exercise values on a recombining CRR tree. Discrete cash is
-/// escrowed, so the stochastic component excludes outstanding dividends.
-struct Tree {
-    discount: f64,
-    probability: f64,
-    levels: Vec<Vec<f64>>,
-}
-
-impl Tree {
-    fn new(params: &SynthParams, forward: f64, vol: f64, t: f64) -> Self {
-        let steps = params.crr_steps;
-        let dt = t / steps as f64;
-        let up = (vol * dt.sqrt()).exp();
-        let down = 1.0 / up;
-        let (initial, growth) = if params.spec.is_futures() {
-            (forward, 1.0)
-        } else {
-            (
-                params.spot - params.dividend_pv(0.0, t),
-                ((params.r - params.q) * dt).exp(),
-            )
-        };
-        let probability = ((growth - down) / (up - down)).clamp(1e-9, 1.0 - 1e-9);
-        let levels = (0..=steps)
-            .map(|i| {
-                let remaining = params.dividend_pv(i as f64 * dt, t);
-                (0..=i)
-                    .map(|j| initial * up.powi(j as i32) * down.powi((i - j) as i32) + remaining)
-                    .collect()
-            })
-            .collect();
-        Self {
-            discount: (-params.r * dt).exp(),
-            probability,
-            levels,
-        }
-    }
-
-    fn price(&self, kind: OptionKind, strike: f64) -> f64 {
-        let sign = if kind == Call { 1.0 } else { -1.0 };
-        let p = self.probability;
-        let mut values = vec![0.0; self.levels.len() + 1];
-        for row in self.levels.iter().rev() {
-            for (j, underlying) in row.iter().enumerate() {
-                let hold = self.discount * (p * values[j + 1] + (1.0 - p) * values[j]);
-                values[j] = hold.max(sign * (underlying - strike));
-            }
-        }
-        values[0]
-    }
-}
-
 pub fn black76(kind: OptionKind, forward: f64, strike: f64, discount: f64, std_dev: f64) -> f64 {
-    let cdf = |z: f64| 0.5 * libm::erfc(-z * FRAC_1_SQRT_2);
-    let d1 = (forward / strike).ln() / std_dev + 0.5 * std_dev;
-    let call = discount * (forward * cdf(d1) - strike * cdf(d1 - std_dev));
+    let call = discount * forward * crate::reference_call(strike / forward, std_dev * std_dev);
     match kind {
         Call => call,
         Put => call - discount * (forward - strike),
@@ -325,8 +284,7 @@ fn build_chain(params: &SynthParams, mut rng: Option<&mut Rng>) -> SynthGroundTr
         let forward = params.forward(j, t, discount);
         true_forwards.push(forward);
         // Daily margining makes early exercise unnecessary on a driftless delivery.
-        let tree = (spec.is_american() && !spec.is_futures_style_margin())
-            .then(|| Tree::new(params, forward, vol, t));
+        let early = spec.is_american() && !spec.is_futures_style_margin();
         let std_dev = vol * t.sqrt();
         let width = std_dev.clamp(0.03, 0.85);
         let lo = (-2.2 * width).exp().clamp(0.25, 0.92).ln();
@@ -344,8 +302,8 @@ fn build_chain(params: &SynthParams, mut rng: Option<&mut Rng>) -> SynthGroundTr
             previous = strike;
             let near_atm = (strike / forward - 1.0).abs() < 0.15 * width.max(0.15);
             for kind in [Call, Put] {
-                let mid = if let Some(tree) = &tree {
-                    tree.price(kind, strike)
+                let mid = if early {
+                    params.crr_price(kind, strike, forward, vol, t)
                 } else if spec.is_inverse() {
                     black76(kind, 1.0, strike / forward, 1.0, std_dev)
                 } else {
@@ -399,11 +357,10 @@ pub fn anchor_book(spec: ContractSpec, spot: f64, r: f64) -> SynthParams {
 
 #[track_caller]
 pub fn assert_invalid<T>(result: unfold_core::Result<T>, ctx: &str) {
-    assert_eq!(
-        result.err().map(|e| e.kind()),
-        Some(ErrorKind::InvalidInput),
-        "{ctx}"
-    );
+    match result {
+        Err(e) => assert_eq!(e.kind(), ErrorKind::InvalidInput, "{ctx} {e}"),
+        Ok(_) => panic!("{ctx} expected invalid input"),
+    }
 }
 
 /// A sparse or inconsistent book may be unsolvable. Check every published fit.
@@ -428,22 +385,7 @@ pub fn check_adversarial_fit(chain: &OptionChain, config: &FitConfig, ctx: &str)
 }
 
 pub fn assert_confidence(fit: &Fit, ctx: &str) {
-    let confidence = &fit.diagnostics.confidence;
-    catch_unwind(|| crate::assert_confidence_invariants(confidence))
-        .unwrap_or_else(|_| panic!("{ctx} invalid confidence {confidence:?}"));
-    let n = fit.surface.n_expiries();
-    for indices in [
-        &confidence.weak_forwards,
-        &confidence.weak_discounts,
-        &confidence.rate_disagreement,
-        &confidence.dividend_disagreement,
-    ] {
-        assert!(indices.iter().all(|&i| i < n), "{ctx} {confidence:?}");
-    }
-    assert!(
-        confidence.suspect_strike.is_none_or(|s| s.expiry_index < n),
-        "{ctx} {confidence:?}"
-    );
+    crate::check_confidence(&fit.diagnostics.confidence, fit.surface.n_expiries(), ctx);
 }
 
 // Mirror the engine's shape and fixed-strike calendar defaults. The audit
@@ -528,35 +470,28 @@ pub fn assert_fit_invariants(
 
     assert_carry(chain, config, surface, ctx);
     let metrics = fit.diagnostics.quote_fit;
-    assert!(
-        metrics.n_evaluated_quotes > 0
-            && [
-                metrics.inside_spread_pct,
-                metrics.within_one_tick_pct,
-                metrics.mean_outside_ticks,
-                metrics.max_outside_ticks,
-                metrics.max_outside_price,
-            ]
-            .into_iter()
-            .all(f64::is_finite),
-        "{ctx} {metrics:?}"
-    );
+    assert!(metrics.n_evaluated_quotes > 0, "{ctx}");
+    for value in [
+        metrics.inside_spread_pct,
+        metrics.within_one_tick_pct,
+        metrics.mean_outside_ticks,
+        metrics.max_outside_ticks,
+        metrics.max_outside_price,
+    ] {
+        assert!(value.is_finite(), "{ctx} {metrics:?}");
+    }
 
     if check_interp_and_dist {
         let n = surface.n_expiries();
-        for (i, expiry) in surface.expiries().enumerate() {
-            if i == 0 || i == n / 2 || i == n - 1 {
-                assert_expiry(expiry, &format!("{ctx} expiry={i}"));
+        for (i, e) in surface.expiries().enumerate() {
+            if [0, n / 2, n - 1].contains(&i) {
+                assert_expiry(e, &format!("{ctx} expiry={i}"));
             }
         }
         assert_interpolation(surface, ctx);
-        assert_eq!(
-            checked(score_quotes(surface, chain, 1e-4), ctx),
-            metrics,
-            "{ctx}"
-        );
+        let score = checked(score_quotes(surface, chain, 1e-4), ctx);
+        assert_eq!(score, metrics, "{ctx}");
     }
-
     checked(serde_json::to_vec(&(&fit.diagnostics, &fit.audit)), ctx);
     let snapshot = surface.to_snapshot();
     let bytes = checked(serde_json::to_vec(&snapshot), ctx);
@@ -576,7 +511,7 @@ fn assert_upfront_carry_columns(carry: &CarryCurve, times: &[f64], config: &FitC
     let min_rate = if config.carry.allow_negative_rates {
         -0.05
     } else {
-        0.0
+        0.
     };
     let max_rate = config.carry.max_rate;
     for (j, &t) in times.iter().enumerate() {
@@ -628,27 +563,17 @@ fn assert_carry_dividends(chain: &OptionChain, carry: &CarryCurve, ctx: &str) {
 fn assert_carry(chain: &OptionChain, config: &FitConfig, surface: &Surface, ctx: &str) {
     let carry = surface.carry();
     let times = carry.maturities();
-    assert_eq!(times.len(), chain.expiries.len(), "{ctx}");
-    assert!(
-        !times.is_empty() && times.iter().copied().all(positive),
-        "{ctx} {times:?}"
-    );
-    assert!(times.windows(2).all(|w| w[0] < w[1]), "{ctx} {times:?}");
-    assert_eq!(
-        carry.spot().is_some(),
-        !chain.spec.is_futures() && (!chain.spec.is_inverse() || chain.spot_ref.is_some()),
-        "{ctx}"
-    );
-    if let Some(spot) = carry.spot() {
-        assert!(positive(spot), "{ctx} spot={spot}");
+    let n = chain.expiries.len();
+    assert_ne!(n, 0, "{ctx}");
+    for column in [times, carry.forwards()] {
+        assert_eq!(column.len(), n, "{ctx}");
+        assert!(column.iter().copied().all(positive), "{ctx} {column:?}");
     }
-    assert_eq!(carry.forwards().len(), times.len(), "{ctx}");
-    assert!(
-        carry.forwards().iter().copied().all(positive),
-        "{ctx} {:?}",
-        carry.forwards()
-    );
-
+    assert!(times.windows(2).all(|w| w[0] < w[1]), "{ctx} {times:?}");
+    let expected =
+        !chain.spec.is_futures() && (!chain.spec.is_inverse() || chain.spot_ref.is_some());
+    assert_eq!(carry.spot().is_some(), expected, "{ctx}");
+    assert!(carry.spot().is_none_or(positive), "{ctx}");
     let upfront = !chain.spec.is_inverse() && !chain.spec.is_futures_style_margin();
     for column in [
         carry.discount_factors(),
@@ -707,20 +632,16 @@ fn assert_expiry(expiry: Expiry<'_>, ctx: &str) {
         );
         previous = cdf;
     }
-    let median = dist.quantile(0.5);
-    assert!(
-        median.is_some_and(|v| v.is_finite() && v >= 0.0),
-        "{ctx} median={median:?}"
-    );
+    let median = dist.quantile(0.5).expect(ctx);
+    assert!(median.is_finite() && median >= 0., "{ctx} median={median}");
     let m = checked(dist.moments(), ctx);
     assert!(
-        m.mean.is_finite()
-            && m.variance.is_finite()
-            && m.variance >= 0.0
-            && m.skewness.is_none_or(f64::is_finite)
-            && m.excess_kurtosis.is_none_or(f64::is_finite),
+        m.mean.is_finite() && m.variance.is_finite() && m.variance >= 0.,
         "{ctx} {m:?}"
     );
+    for moment in [m.skewness, m.excess_kurtosis] {
+        assert!(moment.is_none_or(f64::is_finite), "{ctx} {m:?}");
+    }
 }
 
 fn assert_interpolation(surface: &Surface, ctx: &str) {

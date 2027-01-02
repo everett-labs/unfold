@@ -14,22 +14,26 @@
 
 //! American spot chains distinguish recurring cash payments from continuous carry and funding.
 
-use approx::assert_abs_diff_eq;
 use tests_integration::assert_audit_passed;
+use tests_integration::assert_close;
+use tests_integration::quote_mid;
 use tests_integration::spot::DT;
 use tests_integration::spot::RATE;
 use tests_integration::spot::spot_book;
 use tests_integration::spot::spot_book_at_rate;
 use tests_integration::spot::spot_book_with_rates;
 use tests_integration::spot::spot_book_with_strikes;
-use unfold_core::ConfidenceLevel;
-use unfold_core::ConfidenceReason;
+use unfold_core::ConfidenceLevel::Investigate;
+use unfold_core::ConfidenceLevel::Unresolved;
+use unfold_core::ConfidenceReason::RateDisagreement;
 use unfold_core::DeclaredDividend;
 use unfold_core::Fit;
 use unfold_core::FitConfig;
+use unfold_core::ImpliedDividend;
 use unfold_core::OptionChain;
 use unfold_core::OptionKind::Put;
 use unfold_core::RatePoint;
+use unfold_core::Result;
 use unfold_core::unfold;
 use unfold_core::unfold_with;
 
@@ -39,32 +43,49 @@ const TWO_YEARS: [usize; 9] = [40, 80, 160, 240, 400, 600, 800, 1200, 1600];
 
 fn check_confidence(fit: &Fit) {
     assert_audit_passed(fit);
-    let confidence = &fit.diagnostics.confidence;
-    assert_ne!(
-        confidence.level,
-        ConfidenceLevel::Unresolved,
-        "{confidence:?}"
-    );
+    let c = &fit.diagnostics.confidence;
+    assert_ne!(c.level, Unresolved, "{c:?}");
 }
 
-fn check_payments(chain: &OptionChain, payments: &[(usize, f64)]) -> unfold_core::Result<()> {
+fn checked_fit(chain: &OptionChain, max_ticks: f64) -> Result<Fit> {
+    let fit = unfold(chain)?;
+    check_confidence(&fit);
+    let quotes = fit.diagnostics.quote_fit;
+    assert!(quotes.max_outside_ticks <= max_ticks, "{quotes:?}");
+    Ok(fit)
+}
+
+fn events(fit: &Fit) -> &[ImpliedDividend] {
+    fit.surface.carry().dividends().unwrap()
+}
+
+#[track_caller]
+fn assert_dividend_events(
+    events: &[ImpliedDividend],
+    payments: &[(usize, f64)],
+    integral: impl Fn(f64) -> f64,
+    tol: f64,
+) {
+    assert_eq!(events.len(), payments.len(), "{payments:?} {events:?}");
+    for (event, &(step, cash)) in events.iter().zip(payments) {
+        let ex = step as f64 * DT;
+        assert!(event.earliest < ex && ex < event.latest, "{event:?}");
+        assert_close(event.present_value, cash * (-integral(ex)).exp(), tol);
+    }
+}
+
+fn rates(fit: &Fit) -> impl Iterator<Item = (f64, f64)> + '_ {
+    let carry = fit.surface.carry();
+    let zero = carry.zero_rates().unwrap();
+    carry.maturities().iter().copied().zip(zero.iter().copied())
+}
+
+fn check_payments(chain: &OptionChain, payments: &[(usize, f64)]) -> Result<()> {
     let fit = unfold(chain)?;
     check_confidence(&fit);
     let carry = fit.surface.carry();
     let events = carry.dividends().unwrap();
-    assert_eq!(events.len(), payments.len(), "{events:?}");
-    for (event, &(step, cash)) in events.iter().zip(payments) {
-        let ex = step as f64 * DT;
-        assert!(
-            event.earliest < ex && ex < event.latest,
-            "{event:?} at {ex}"
-        );
-        assert_abs_diff_eq!(
-            event.present_value,
-            cash * (-RATE * ex).exp(),
-            epsilon = 3. * chain.tick
-        );
-    }
+    assert_dividend_events(events, payments, |t| RATE * t, 3. * chain.tick);
 
     // With no continuous yield, adding back the fitted cash should leave spot
     // flat, including the first expiry after each payment.
@@ -76,15 +97,15 @@ fn check_payments(chain: &OptionChain, payments: &[(usize, f64)]) -> unfold_core
             .map(|e| e.present_value)
             .sum();
         let adjusted = carry.prepaid_forwards().unwrap()[j] + paid;
-        assert_abs_diff_eq!(adjusted, 100., epsilon = 6. * chain.tick);
-        assert_abs_diff_eq!(adjusted, previous, epsilon = 2. * chain.tick);
+        assert_close(adjusted, 100., 6. * chain.tick);
+        assert_close(adjusted, previous, 2. * chain.tick);
         previous = adjusted;
     }
     Ok(())
 }
 
 #[test]
-fn anchored_weeklies_recover_monthly_cash_without_a_rate_curve() -> unfold_core::Result<()> {
+fn anchored_weeklies_recover_monthly_cash_without_a_rate_curve() -> Result<()> {
     let payments = [(56, 0.35), (120, 0.35), (184, 0.35)];
     let mut chain = spot_book(&WEEKS, &payments, 0.);
     chain.spot_ref = Some(100.);
@@ -92,82 +113,37 @@ fn anchored_weeklies_recover_monthly_cash_without_a_rate_curve() -> unfold_core:
 }
 
 #[test]
-fn anchored_front_window_recovers_modest_dividend_with_call_exercise_evidence()
--> unfold_core::Result<()> {
-    // A 0.25% front-expiry dividend sits below 0.30% of spot (common on
-    // monthly bond ETFs and quarterly equity ETFs) yet leaves clear deep-ITM
-    // call exercise evidence above the prepaid forward.
+fn anchored_front_window_recovers_modest_dividend_with_call_exercise_evidence() -> Result<()> {
+    // Even a 0.25% dividend leaves clear deep-ITM call exercise evidence.
     let steps = [16, 32, 48, 64, 80, 128, 192, 256, 320, 384];
     let payments = [(4, 0.25), (96, 0.30), (224, 0.30)];
-    let mut chain = spot_book_with_strikes(
-        &steps,
-        &payments,
-        0.,
-        |_, _| RATE,
-        |_| [86., 90., 94., 95., 96., 98., 100., 102., 104., 108., 112.],
-    );
+    let strikes = [86., 90., 94., 95., 96., 98., 100., 102., 104., 108., 112.];
+    let mut chain = spot_book_with_strikes(&steps, &payments, 0., |_, _| RATE, |_| strikes);
     chain.spot_ref = Some(100.);
     chain.rate_curve = vec![RatePoint::new(1., RATE)];
     let fit = unfold(&chain)?;
     check_confidence(&fit);
-    let events = fit.surface.carry().dividends().unwrap();
-    assert_eq!(events.len(), payments.len(), "{events:?}");
-    for (event, (step, cash)) in events.iter().zip(payments) {
-        let ex = step as f64 * DT;
-        assert!(
-            event.earliest < ex && ex < event.latest,
-            "{event:?} at {ex}"
-        );
-        assert_abs_diff_eq!(
-            event.present_value,
-            cash * (-RATE * ex).exp(),
-            epsilon = 4. * chain.tick
-        );
-    }
+    assert_dividend_events(events(&fit), &payments, |t| RATE * t, 4. * chain.tick);
 
-    // Negative controls:
-    // 1. A slightly stale spot reference on a zero-dividend multi-expiry book with two-sided
-    //    deep-ITM pairs whose call mids match spot_ref purely from discounting (r*K*t) must be
-    //    rejected by the parity-excess check.
-    let mut stale = spot_book_with_strikes(
-        &[40, 160, 320, 480],
-        &[],
-        0.,
-        |_, _| 0.05,
-        |_| [90., 91., 95., 100., 105., 110., 115.],
-    );
+    // Stale spot can match call mids through discounting alone.
+    let strikes = [90., 91., 95., 100., 105., 110., 115.];
+    let steps = [40, 160, 320, 480];
+    let mut stale = spot_book_with_strikes(&steps, &[], 0., |_, _| 0.05, |_| strikes);
     stale.spot_ref = Some(100.24);
-    let stale_fit = unfold(&stale)?;
-    check_confidence(&stale_fit);
-    assert!(
-        stale_fit.surface.carry().dividends().unwrap().is_empty(),
-        "{:?}",
-        stale_fit.surface.carry().dividends()
-    );
-
-    // 2. A single-expiry continuous-yield book with q > r produces genuine call early exercise
-    //    inside (0.10%, 0.30%] of spot; the stricter single-expiry front floor must keep it
-    //    cash-free.
-    let mut single = spot_book_with_strikes(
-        &[40],
-        &[],
-        0.05,
-        |_, _| 0.01,
-        |_| [89., 90., 91., 92., 96., 100., 104., 108., 112.],
-    );
+    // With q > r even genuine exercise below 0.30% can be continuous yield.
+    let strikes = [89., 90., 91., 92., 96., 100., 104., 108., 112.];
+    let mut single = spot_book_with_strikes(&[40], &[], 0.05, |_, _| 0.01, |_| strikes);
     single.spot_ref = Some(100.);
-    let single_fit = unfold(&single)?;
-    check_confidence(&single_fit);
-    assert!(
-        single_fit.surface.carry().dividends().unwrap().is_empty(),
-        "{:?}",
-        single_fit.surface.carry().dividends()
-    );
+    for control in [stale, single] {
+        let fit = unfold(&control)?;
+        check_confidence(&fit);
+        assert!(events(&fit).is_empty(), "{:?}", events(&fit));
+    }
     Ok(())
 }
 
 #[test]
-fn anchored_term_recovers_quarterly_cash_with_and_without_ex_dates() -> unfold_core::Result<()> {
+fn anchored_term_recovers_quarterly_cash_with_and_without_ex_dates() -> Result<()> {
     // Two-sided wings throughout, with weekly expiries giving way to monthly ones.
     let steps = [48, 64, 80, 96, 160, 224, 288, 352, 416, 480];
     let payments = [(56, 0.65), (256, 0.65), (448, 0.65)];
@@ -182,10 +158,6 @@ fn anchored_term_recovers_quarterly_cash_with_and_without_ex_dates() -> unfold_c
     check_payments(&chain, &payments)
 }
 
-fn check_continuous(chain: &OptionChain, fit: &Fit, rate: impl Fn(f64) -> f64, yield_rate: f64) {
-    check_carry(chain, fit, rate, yield_rate, 0.001);
-}
-
 fn check_carry(
     chain: &OptionChain,
     fit: &Fit,
@@ -194,84 +166,105 @@ fn check_carry(
     yield_tol: f64,
 ) {
     check_confidence(fit);
-    let confidence = &fit.diagnostics.confidence;
-    assert!(
-        !confidence
-            .reasons
-            .contains(&ConfidenceReason::RateDisagreement),
-        "{confidence:?}"
-    );
+    let c = &fit.diagnostics.confidence;
+    assert!(!c.reasons.contains(&RateDisagreement), "{c:?}");
     let carry = fit.surface.carry();
     let events = carry.dividends().unwrap();
     assert!(events.is_empty(), "{events:?}");
     for (j, e) in chain.expiries.iter().enumerate() {
         let t = e.maturity;
-        assert_abs_diff_eq!(carry.zero_rates().unwrap()[j], rate(t), epsilon = 0.0025);
+        assert_close(carry.zero_rates().unwrap()[j], rate(t), 0.0025);
         // Allow two ticks of price noise plus the annual yield error.
-        assert_abs_diff_eq!(
+        assert_close(
             carry.prepaid_forwards().unwrap()[j],
             100. * (-yield_rate * t).exp(),
-            epsilon = 2. * chain.tick + 100. * yield_tol * t
+            2. * chain.tick + 100. * yield_tol * t,
         );
     }
 }
 
 #[test]
-fn anchored_weeklies_preserve_continuous_yield_and_rising_rates() -> unfold_core::Result<()> {
+fn anchored_weeklies_preserve_continuous_yield_and_rising_rates() -> Result<()> {
     let yield_rate = 0.025;
     // For a linear zero rate r(t) = b + m*t, the interval rate is b + m*(s+t).
     let rate = |t: f64| 0.03 + 0.05 * t;
     let mut chain = spot_book_with_rates(&WEEKS, &[], yield_rate, |s, t| rate(s + t), |_| 100.);
     chain.spot_ref = Some(100.);
-    chain.rate_curve = chain
+    chain.rate_curve = curve(&chain, rate);
+    check_carry(&chain, &unfold(&chain)?, rate, yield_rate, 0.001);
+    Ok(())
+}
+
+fn reference(points: &[(f64, f64)]) -> Vec<RatePoint> {
+    points.iter().map(|&(t, r)| RatePoint::new(t, r)).collect()
+}
+
+fn curve(chain: &OptionChain, rate: impl Fn(f64) -> f64) -> Vec<RatePoint> {
+    chain
         .expiries
         .iter()
         .map(|e| RatePoint::new(e.maturity, rate(e.maturity)))
-        .collect();
-    check_continuous(&chain, &unfold(&chain)?, rate, yield_rate);
-    Ok(())
+        .collect()
 }
 
 fn funding_book(
     steps: &[usize],
     payments: &[(usize, f64)],
+    yield_rate: f64,
     integral: impl Fn(f64) -> f64,
 ) -> OptionChain {
     let forward = |s, t| (integral(t) - integral(s)) / (t - s);
-    let mut chain = spot_book_with_rates(steps, payments, 0., forward, |_| 100.);
+    let mut chain = spot_book_with_rates(steps, payments, yield_rate, forward, |_| 100.);
     chain.spot_ref = Some(100.);
-    chain.rate_curve = chain
-        .expiries
-        .iter()
-        .map(|e| RatePoint::new(e.maturity, integral(e.maturity) / e.maturity))
-        .collect();
+    chain.rate_curve = curve(&chain, |t| integral(t) / t);
     chain
 }
 
-fn widen(chain: &mut OptionChain, spread: f64) {
-    // Widen the one-tick quotes symmetrically around the original tree prices.
-    for expiry in &mut chain.expiries {
-        for quote in &mut expiry.quotes {
-            let price = quote.ask.unwrap() - chain.tick / 2.;
-            quote.bid = (price > spread / 2.).then_some(price - spread / 2.);
-            quote.ask = Some(price + spread / 2.);
-        }
+fn two_tick_book(
+    steps: &[usize],
+    payments: &[(usize, f64)],
+    integral: impl Fn(f64) -> f64,
+) -> OptionChain {
+    let mut chain = funding_book(steps, payments, 0., integral);
+    set_tree_spread(&mut chain, 0.02);
+    chain
+}
+
+fn with_and_without_curve(chain: OptionChain) -> [OptionChain; 2] {
+    let mut bare = chain.clone();
+    bare.rate_curve.clear();
+    [chain, bare]
+}
+
+// Tree asks include exactly half a tick, even where the bid is missing.
+// Recover that mid before applying the new spread, including bids just above zero.
+fn set_tree_spread(chain: &mut OptionChain, spread: f64) {
+    for q in chain.expiries.iter_mut().flat_map(|e| &mut e.quotes) {
+        let mid = q.ask.unwrap() - chain.tick / 2.;
+        *q = quote_mid(q.kind, q.strike, mid, spread / 2., 0.);
     }
 }
 
-fn check_funding_mismatch(mut chain: OptionChain, spread: f64) -> unfold_core::Result<Fit> {
-    widen(&mut chain, spread);
-    let fit = unfold(&chain)?;
-    check_confidence(&fit);
-    let events = fit.surface.carry().dividends().unwrap();
-    assert!(events.is_empty(), "{events:?}");
-    let quotes = fit.diagnostics.quote_fit;
-    assert!(quotes.max_outside_ticks <= 1., "{quotes:?}");
+fn check_funding_mismatch(mut chain: OptionChain, spread: f64) -> Result<Fit> {
+    set_tree_spread(&mut chain, spread);
+    let fit = checked_fit(&chain, 1.)?;
+    assert!(events(&fit).is_empty(), "{:?}", events(&fit));
     Ok(fit)
 }
 
+fn check_terminal_rate(chain: OptionChain, spread: f64, expected: f64) -> Result<Fit> {
+    let fit = check_funding_mismatch(chain, spread)?;
+    let rates = fit.surface.carry().zero_rates().unwrap();
+    assert_close(*rates.last().unwrap(), expected, 0.0025);
+    Ok(fit)
+}
+
+fn inverted(t: f64) -> f64 {
+    0.02 * t + 0.06 * t.min(0.25)
+}
+
 #[test]
-fn intraday_front_preserves_a_flat_basis_and_continuous_yield() -> unfold_core::Result<()> {
+fn intraday_front_preserves_a_flat_basis_and_continuous_yield() -> Result<()> {
     let mut chain = spot_book_at_rate(&[1, 16, 32, 48, 64, 80, 96, 112], &[], 0.02, 0.05);
     chain.spot_ref = Some(100.);
     chain.rate_curve = vec![RatePoint::new(1., 0.01)];
@@ -283,13 +276,13 @@ fn intraday_front_preserves_a_flat_basis_and_continuous_yield() -> unfold_core::
     // A parallel shift can change the level, but a sub-day first interval
     // must not introduce a kink relative to the following weekly expiry.
     for curve in [carry.zero_rates().unwrap(), carry.implied_yields().unwrap()] {
-        assert_abs_diff_eq!(curve[0], curve[1], epsilon = 0.001);
+        assert_close(curve[0], curve[1], 0.001);
     }
     Ok(())
 }
 
 #[test]
-fn unanchored_weeklies_converge_with_wide_spreads_and_stale_funding() -> unfold_core::Result<()> {
+fn unanchored_weeklies_converge_with_wide_spreads_and_stale_funding() -> Result<()> {
     let mut chain = spot_book_at_rate(&WEEKS, &[], 0., 0.05);
     chain.rate_curve = vec![RatePoint::new(1., 0.01)];
     let fit = check_funding_mismatch(chain, 0.30)?;
@@ -299,7 +292,8 @@ fn unanchored_weeklies_converge_with_wide_spreads_and_stale_funding() -> unfold_
 }
 
 #[test]
-fn stale_funding_levels_leave_the_market_rate_visible() -> unfold_core::Result<()> {
+fn stale_funding_levels_leave_the_market_rate_visible() -> Result<()> {
+    let book = funding_book(&YEAR, &[], 0., |t| 0.05 * t);
     for (stale, spread) in [
         (0.02, 0.10),
         (0.045, 0.10),
@@ -308,31 +302,20 @@ fn stale_funding_levels_leave_the_market_rate_visible() -> unfold_core::Result<(
         (0.02, 0.15),
         (0.08, 0.15),
     ] {
-        let mut chain = funding_book(&YEAR, &[], |t| 0.05 * t);
+        let mut chain = book.clone();
         chain.rate_curve = vec![RatePoint::new(1., stale)];
-        let fit = check_funding_mismatch(chain, spread)?;
-        let rates = fit.surface.carry().zero_rates().unwrap();
-        assert_abs_diff_eq!(*rates.last().unwrap(), 0.05, epsilon = 0.0025);
-        let confidence = &fit.diagnostics.confidence;
+        let fit = check_terminal_rate(chain, spread, 0.05)?;
+        let c = &fit.diagnostics.confidence;
         if (stale - 0.05).abs() > 0.01 {
-            assert_eq!(
-                confidence.level,
-                ConfidenceLevel::Investigate,
-                "{confidence:?}"
-            );
+            assert_eq!(c.level, Investigate, "{c:?}");
         }
-        assert!(
-            confidence
-                .reasons
-                .contains(&ConfidenceReason::RateDisagreement),
-            "{confidence:?}"
-        );
+        assert!(c.reasons.contains(&RateDisagreement), "{c:?}");
     }
     Ok(())
 }
 
 #[test]
-fn weekly_funding_cut_preserves_quotes_and_cash_windows() -> unfold_core::Result<()> {
+fn weekly_funding_cut_preserves_quotes_and_cash_windows() -> Result<()> {
     let steps = [8, 24, 40, 56, 72, 88, 104, 152, 216, 280];
     // Short-interval funding dips below a flat reference curve must attenuate
     // with parity precision rather than pulling liquid quotes outside spread
@@ -340,130 +323,79 @@ fn weekly_funding_cut_preserves_quotes_and_cash_windows() -> unfold_core::Result
     let default_budget = FitConfig::default().american.max_iterations;
     for (cut, payments) in [(0.035, &[][..]), (0.045, &[(48, 0.30), (184, 0.30)][..])] {
         let integral = |t: f64| 0.055 * t - cut * (t - 24. * DT).clamp(0., 32. * DT);
-        let mut chain = funding_book(&steps, payments, integral);
+        let mut chain = funding_book(&steps, payments, 0., integral);
         chain.rate_curve = vec![RatePoint::new(1., 0.055)];
-        let fit = unfold(&chain)?;
-        check_confidence(&fit);
+        let fit = checked_fit(&chain, 1.)?;
         assert!(
             fit.diagnostics.american_iterations <= default_budget,
             "{payments:?} {:?}",
             fit.diagnostics
         );
-        let quotes = fit.diagnostics.quote_fit;
-        assert!(quotes.max_outside_ticks <= 1., "{payments:?} {quotes:?}");
-        let carry = fit.surface.carry();
-        let events = carry.dividends().unwrap();
-        assert_eq!(events.len(), payments.len(), "{payments:?} {events:?}");
-        for (event, &(step, amount)) in events.iter().zip(payments) {
-            let ex = step as f64 * DT;
-            assert!(event.earliest < ex && ex < event.latest, "{event:?}");
-            assert_abs_diff_eq!(
-                event.present_value,
-                amount * (-integral(ex)).exp(),
-                epsilon = 4. * chain.tick
-            );
-        }
+        assert_dividend_events(events(&fit), payments, integral, 4. * chain.tick);
     }
     Ok(())
 }
 
 #[test]
-fn flat_reference_does_not_turn_a_funding_jump_into_cash() -> unfold_core::Result<()> {
+fn mismatched_references_preserve_terminal_rates_without_creating_cash() -> Result<()> {
+    // Abrupt and smooth inversions.
     for flat in [0.04, 0.05] {
-        let mut chain = funding_book(&YEAR, &[], |t| 0.02 * t + 0.06 * t.min(0.25));
+        let mut chain = funding_book(&YEAR, &[], 0., inverted);
         chain.rate_curve = vec![RatePoint::new(1., flat)];
-        let fit = check_funding_mismatch(chain, 0.10)?;
-        let rates = fit.surface.carry().zero_rates().unwrap();
-        assert_abs_diff_eq!(*rates.last().unwrap(), 0.035, epsilon = 0.0025);
+        check_terminal_rate(chain, 0.10, 0.035)?;
     }
-    Ok(())
-}
-
-#[test]
-fn smooth_inversion_does_not_create_late_cash() -> unfold_core::Result<()> {
     for reference in [vec![], vec![RatePoint::new(1., 0.04)]] {
-        let mut chain = funding_book(&YEAR, &[], |t| (0.053 - 0.012 * t) * t);
+        let mut chain = funding_book(&YEAR, &[], 0., |t| (0.053 - 0.012 * t) * t);
         chain.rate_curve = reference;
-        let fit = check_funding_mismatch(chain, 0.04)?;
-        let rates = fit.surface.carry().zero_rates().unwrap();
-        assert_abs_diff_eq!(*rates.last().unwrap(), 0.041, epsilon = 0.0025);
+        check_terminal_rate(chain, 0.04, 0.041)?;
     }
-    Ok(())
-}
 
-#[test]
-fn flat_reference_preserves_a_two_year_rise_in_funding() -> unfold_core::Result<()> {
-    let mut chain = funding_book(&TWO_YEARS, &[], |t| (0.02 + 0.025 * t) * t);
+    // A nearly flat reference against a two-year rise.
+    let mut chain = funding_book(&TWO_YEARS, &[], 0., |t| (0.02 + 0.025 * t) * t);
     for change in [0., 1e-12, 0.0001] {
-        chain.rate_curve = vec![
-            RatePoint::new(0.25, 0.04),
-            RatePoint::new(2., 0.04 + change),
-        ];
-        let fit = check_funding_mismatch(chain.clone(), 0.04)?;
-        let rates = fit.surface.carry().zero_rates().unwrap();
-        assert_abs_diff_eq!(*rates.last().unwrap(), 0.07, epsilon = 0.0025);
+        chain.rate_curve = reference(&[(0.25, 0.04), (2., 0.04 + change)]);
+        check_terminal_rate(chain.clone(), 0.04, 0.07)?;
     }
+
+    // Increasing reference discounts against flat market rates.
+    let mut chain = funding_book(&YEAR, &[], 0., |t| 0.04 * t);
+    chain.rate_curve = reference(&[(0.25, 0.08), (0.50, 0.03), (1., 0.04)]);
+    check_terminal_rate(chain, 0.10, 0.04)?;
     Ok(())
 }
 
 #[test]
-fn increasing_reference_discounts_do_not_displace_flat_market_rates() -> unfold_core::Result<()> {
-    let mut chain = funding_book(&YEAR, &[], |t| 0.04 * t);
-    chain.rate_curve = vec![
-        RatePoint::new(0.25, 0.08),
-        RatePoint::new(0.50, 0.03),
-        RatePoint::new(1., 0.04),
-    ];
-    let fit = check_funding_mismatch(chain, 0.10)?;
-    let rates = fit.surface.carry().zero_rates().unwrap();
-    assert_abs_diff_eq!(*rates.last().unwrap(), 0.04, epsilon = 0.0025);
-    Ok(())
-}
-
-#[test]
-fn rising_funding_curves_preserve_zero_yield() -> unfold_core::Result<()> {
+fn rising_funding_curves_preserve_zero_yield() -> Result<()> {
     let rising = |t: f64| 0.042 * t + 0.032 * (-3. * t).exp_m1() / 3.;
     let steep = |t: f64| (0.03 + 0.05 * t) * t;
     for integral in [rising as fn(f64) -> f64, steep] {
-        let mut chain = funding_book(&YEAR, &[], integral);
+        let chain = funding_book(&YEAR, &[], 0., integral);
         let rate = |t| integral(t) / t;
-        for supplied in [true, false] {
-            if !supplied {
-                chain.rate_curve.clear();
-            }
-            let fit = unfold(&chain)?;
-            check_continuous(&chain, &fit, rate, 0.);
-            let quotes = fit.diagnostics.quote_fit;
-            assert!(quotes.max_outside_ticks <= 1., "{quotes:?}");
+        for book in with_and_without_curve(chain) {
+            let fit = checked_fit(&book, 1.)?;
+            check_carry(&book, &fit, rate, 0., 0.001);
         }
     }
     Ok(())
 }
 
 #[test]
-fn inverted_funding_does_not_create_cash_with_or_without_a_curve() -> unfold_core::Result<()> {
+fn inverted_funding_does_not_create_cash_with_or_without_a_curve() -> Result<()> {
     // The instantaneous rate falls from 8% to 2% between listed expiries.
-    let integral = |t: f64| 0.02 * t + 0.06 * t.min(0.25);
-    let rate = |t| integral(t) / t;
-    let mut chain = funding_book(&YEAR, &[], integral);
-    check_continuous(&chain, &unfold(&chain)?, rate, 0.);
+    let rate = |t| inverted(t) / t;
+    let mut chain = funding_book(&YEAR, &[], 0., inverted);
+    check_carry(&chain, &unfold(&chain)?, rate, 0., 0.001);
     chain.rate_curve.clear();
-    check_continuous(&chain, &unfold(&chain)?, rate, 0.);
+    check_carry(&chain, &unfold(&chain)?, rate, 0., 0.001);
     chain.spot_ref = None;
-    check_continuous(&chain, &unfold(&chain)?, rate, 0.);
-    chain.rate_curve = vec![
-        RatePoint::new(0.1, 0.02),
-        RatePoint::new(0.5, 0.04),
-        RatePoint::new(1., 0.06),
-    ];
-    let fit = check_funding_mismatch(chain, 0.04)?;
-    let rates = fit.surface.carry().zero_rates().unwrap();
-    assert_abs_diff_eq!(*rates.last().unwrap(), rate(1.), epsilon = 0.0025);
+    check_carry(&chain, &unfold(&chain)?, rate, 0., 0.001);
+    chain.rate_curve = reference(&[(0.1, 0.02), (0.5, 0.04), (1., 0.06)]);
+    check_terminal_rate(chain, 0.04, rate(1.))?;
     Ok(())
 }
 
 #[test]
-fn continuous_yield_can_exceed_the_funding_rate_cap() -> unfold_core::Result<()> {
+fn continuous_yield_can_exceed_the_funding_rate_cap() -> Result<()> {
     for (steps, spot, q, cap) in [
         (&YEAR, Some(100.), 0.25, 0.15),
         (&TWO_YEARS, None, 0.15, 0.05),
@@ -487,259 +419,149 @@ fn continuous_yield_can_exceed_the_funding_rate_cap() -> unfold_core::Result<()>
             assert_eq!(expiry.price(Put, strike)?, pricer.price(Put, strike)?);
         }
         cfg.american.min_tree_steps = 300;
-        check_continuous(&chain, &unfold_with(&chain, &cfg)?, |_| RATE, q);
+        check_carry(&chain, &unfold_with(&chain, &cfg)?, |_| RATE, q, 0.001);
     }
     Ok(())
 }
 
 #[test]
-fn tight_pairs_near_spot_give_little_discount_leverage() -> unfold_core::Result<()> {
+fn tight_pairs_near_spot_give_little_discount_leverage() -> Result<()> {
     for (wing, spacing) in [(8, 0.5), (6, 1.), (10, 0.5)] {
-        let mut chain = spot_book_with_strikes(
-            &YEAR,
-            &[],
-            0.,
-            |_, _| 0.05,
-            |_| (-wing..=wing).map(move |i| 100. + spacing * f64::from(i)),
-        );
+        let strikes = |_| (-wing..=wing).map(move |i| 100. + spacing * f64::from(i));
+        let mut chain = spot_book_with_strikes(&YEAR, &[], 0., |_, _| 0.05, strikes);
         chain.spot_ref = Some(100.);
-        let fit = unfold(&chain)?;
-        check_confidence(&fit);
-        let events = fit.surface.carry().dividends().unwrap();
-        assert!(events.is_empty(), "{events:?}");
+        let fit = checked_fit(&chain, 1.)?;
+        assert!(events(&fit).is_empty(), "{:?}", events(&fit));
         let iterations = fit.diagnostics.american_iterations;
         assert!(iterations < 20, "{iterations} iterations");
-        let quotes = fit.diagnostics.quote_fit;
-        assert!(quotes.max_outside_ticks <= 1., "{quotes:?}");
     }
     Ok(())
 }
 
-fn check_cash_at_five_percent(
+fn flat_book(
     steps: &[usize],
     payments: &[(usize, f64)],
-) -> unfold_core::Result<()> {
-    let rate = 0.05;
-    let mut chain = spot_book_at_rate(steps, payments, 0., rate);
+    yield_rate: f64,
+    rate: f64,
+    spread: f64,
+) -> OptionChain {
+    let mut chain = spot_book_at_rate(steps, payments, yield_rate, rate);
     chain.spot_ref = Some(100.);
     chain.rate_curve = vec![RatePoint::new(1., rate)];
-    widen(&mut chain, 0.02);
-    let fit = unfold(&chain)?;
-    check_confidence(&fit);
-    let quotes = fit.diagnostics.quote_fit;
-    assert!(quotes.max_outside_ticks <= 1., "{quotes:?}");
-    let carry = fit.surface.carry();
-    for &r in carry.zero_rates().unwrap() {
-        assert_abs_diff_eq!(r, rate, epsilon = 0.0025);
+    set_tree_spread(&mut chain, spread);
+    chain
+}
+
+fn check_flat_cash(chain: &OptionChain, payments: &[(usize, f64)], rate: f64) -> Result<()> {
+    let fit = checked_fit(chain, 1.)?;
+    for &r in fit.surface.carry().zero_rates().unwrap() {
+        assert_close(r, rate, 0.0025);
     }
-    let events = carry.dividends().unwrap();
-    assert_eq!(events.len(), payments.len(), "{events:?}");
-    for (event, &(step, amount)) in events.iter().zip(payments) {
-        let ex = step as f64 * DT;
-        assert!(
-            event.earliest < ex && ex < event.latest,
-            "{event:?} at {ex}"
-        );
-        assert_abs_diff_eq!(
-            event.present_value,
-            amount * (-rate * ex).exp(),
-            epsilon = 3. * chain.tick
-        );
+    assert_dividend_events(events(&fit), payments, |t| rate * t, 3. * chain.tick);
+    Ok(())
+}
+
+#[test]
+fn exact_funding_preserves_small_and_unequal_payments_across_gaps() -> Result<()> {
+    let monthly = [64, 128, 192, 256, 320, 384, 448, 512, 640, 800];
+    let long_gap = [40, 80, 120, 160, 240, 320, 400, 800];
+    for (steps, payments) in [
+        (
+            &monthly[..],
+            &[(96, 0.40), (288, 0.40), (480, 0.40), (720, 0.40)][..],
+        ),
+        (&YEAR, &[(200, 0.45), (360, 0.45), (500, 0.45)]),
+        (&long_gap, &[(140, 0.65), (360, 0.65), (600, 1.30)]),
+        (&YEAR, &[(140, 0.65), (360, 0.65), (500, 1.20)]),
+    ] {
+        let chain = flat_book(steps, payments, 0., 0.05, 0.02);
+        check_flat_cash(&chain, payments, 0.05)?;
     }
     Ok(())
 }
 
 #[test]
-fn exact_funding_preserves_payments_smaller_than_interest_accrual() -> unfold_core::Result<()> {
-    let monthly = [64, 128, 192, 256, 320, 384, 448, 512, 640, 800];
-    check_cash_at_five_percent(
-        &monthly,
-        &[(96, 0.40), (288, 0.40), (480, 0.40), (720, 0.40)],
-    )?;
-    check_cash_at_five_percent(&YEAR, &[(200, 0.45), (360, 0.45), (500, 0.45)])
-}
-
-#[test]
-fn adjacent_windows_recover_unequal_cash_after_a_hike_or_a_long_gap() -> unfold_core::Result<()> {
-    let long_gap = [40, 80, 120, 160, 240, 320, 400, 800];
-    check_cash_at_five_percent(&long_gap, &[(140, 0.65), (360, 0.65), (600, 1.30)])?;
-    check_cash_at_five_percent(&YEAR, &[(140, 0.65), (360, 0.65), (500, 1.20)])
-}
-
-#[test]
-fn recurring_cash_survives_exact_and_infeasible_funding_curves() -> unfold_core::Result<()> {
+fn recurring_cash_survives_exact_and_infeasible_funding_curves() -> Result<()> {
     // Undeclared ex-dates are estimated at the midpoint of each expiry window.
     let payments = [(140, 0.65), (360, 0.65), (500, 0.65)];
     for rate in [RATE, 0.05] {
-        let mut chain = spot_book_with_rates(&YEAR, &payments, 0., |_, _| rate, |_| 100.);
-        chain.spot_ref = Some(100.);
-        widen(&mut chain, 0.02);
+        let mut chain = flat_book(&YEAR, &payments, 0., rate, 0.02);
         for points in [
             &[][..],
             &[(1., rate)][..],
             &[(0.25, 0.08), (0.50, 0.03), (0.75, 0.07), (1.0, 0.02)][..],
             &[(0.25, 0.30), (0.50, 0.10), (1.0, 0.25)][..],
         ] {
-            chain.rate_curve = points.iter().map(|&(t, r)| RatePoint::new(t, r)).collect();
-            let fit = unfold(&chain)?;
-            check_confidence(&fit);
-            let quotes = fit.diagnostics.quote_fit;
-            assert!(quotes.max_outside_ticks <= 1., "{quotes:?}");
-            let events = fit.surface.carry().dividends().unwrap();
-            assert_eq!(events.len(), payments.len(), "{events:?}");
-            for &r in fit.surface.carry().zero_rates().unwrap() {
-                assert_abs_diff_eq!(r, rate, epsilon = 0.0025);
-            }
-            for (event, (step, amount)) in events.iter().zip(payments) {
-                let ex = step as f64 * DT;
-                assert!(event.earliest < ex && ex < event.latest, "{event:?}");
-                assert_abs_diff_eq!(
-                    event.present_value,
-                    amount * (-rate * ex).exp(),
-                    epsilon = 3. * chain.tick
-                );
-            }
+            chain.rate_curve = reference(points);
+            check_flat_cash(&chain, &payments, rate)?;
         }
     }
     Ok(())
 }
 
 #[test]
-fn inverted_funding_after_one_payment_does_not_create_more_cash() -> unfold_core::Result<()> {
+fn inverted_funding_after_one_payment_does_not_create_more_cash() -> Result<()> {
     let steps = [32, 64, 96, 128, 160, 200, 400, 600, 800];
-    let integral = |t: f64| 0.02 * t + 0.06 * t.min(0.25);
+    let payments = [(48, 0.65)];
     for q in [0., 0.02] {
-        let mut chain = spot_book_with_rates(
-            &steps,
-            &[(48, 0.65)],
-            q,
-            |s, t| (integral(t) - integral(s)) / (t - s),
-            |_| 100.,
-        );
-        chain.spot_ref = Some(100.);
-        for supplied in [false, true] {
-            if supplied {
-                chain.rate_curve = chain
-                    .expiries
-                    .iter()
-                    .map(|e| RatePoint::new(e.maturity, integral(e.maturity) / e.maturity))
-                    .collect();
-            }
-            let fit = unfold(&chain)?;
-            check_confidence(&fit);
-            let events = fit.surface.carry().dividends().unwrap();
-            assert_eq!(events.len(), 1, "{events:?}");
-            let ex = 48. * DT;
-            assert!(
-                events[0].earliest < ex && ex < events[0].latest,
-                "{events:?}"
-            );
-            assert_abs_diff_eq!(
-                events[0].present_value,
-                0.65 * (-integral(ex)).exp(),
-                epsilon = 2. * chain.tick
-            );
-            let quotes = fit.diagnostics.quote_fit;
-            assert!(quotes.max_outside_ticks <= 1., "{quotes:?}");
-            let confidence = &fit.diagnostics.confidence;
-            assert!(
-                !confidence
-                    .reasons
-                    .contains(&ConfidenceReason::RateDisagreement),
-                "{confidence:?}"
-            );
+        let book = funding_book(&steps, &payments, q, inverted);
+        for chain in with_and_without_curve(book) {
+            let fit = checked_fit(&chain, 1.)?;
+            assert_dividend_events(events(&fit), &payments, inverted, 2. * chain.tick);
+            let c = &fit.diagnostics.confidence;
+            assert!(!c.reasons.contains(&RateDisagreement), "{c:?}");
         }
     }
     Ok(())
 }
 
 #[test]
-fn a_funding_cut_after_two_payments_does_not_create_later_cash() -> unfold_core::Result<()> {
+fn a_funding_cut_after_two_payments_does_not_create_later_cash() -> Result<()> {
     let payments = [(140, 0.50), (200, 0.50)];
     let integral = |t: f64| 0.02 * t + 0.06 * t.min(0.50);
-    let mut chain = funding_book(&YEAR, &payments, integral);
-    widen(&mut chain, 0.02);
-    let fit = unfold(&chain)?;
-    check_confidence(&fit);
-    let quotes = fit.diagnostics.quote_fit;
-    assert!(quotes.max_outside_ticks <= 1., "{quotes:?}");
-    let carry = fit.surface.carry();
-    let events = carry.dividends().unwrap();
-    assert_eq!(events.len(), payments.len(), "{events:?}");
-    for (event, (step, amount)) in events.iter().zip(payments) {
-        let ex = step as f64 * DT;
-        assert!(event.earliest < ex && ex < event.latest, "{event:?}");
-        assert_abs_diff_eq!(
-            event.present_value,
-            amount * (-integral(ex)).exp(),
-            epsilon = 2. * chain.tick
-        );
-    }
-    for (&t, &r) in carry.maturities().iter().zip(carry.zero_rates().unwrap()) {
-        assert_abs_diff_eq!(r, integral(t) / t, epsilon = 0.001);
+    let chain = two_tick_book(&YEAR, &payments, integral);
+    let fit = checked_fit(&chain, 1.)?;
+    assert_dividend_events(events(&fit), &payments, integral, 2. * chain.tick);
+    for (t, r) in rates(&fit) {
+        assert_close(r, integral(t) / t, 0.001);
     }
     Ok(())
 }
 
 #[test]
-fn steep_funding_preserves_the_first_cash_window() -> unfold_core::Result<()> {
+fn steep_funding_preserves_the_first_cash_window() -> Result<()> {
     let rate = |t: f64| 0.01 + 0.035 * t;
     for steps in [[500, 700, 1000], [120, 1000, 1400]] {
         let payments = steps.map(|step| (step, 0.80));
-        let mut chain = funding_book(&TWO_YEARS, &payments, |t| rate(t) * t);
-        widen(&mut chain, 0.02);
-        let fit = unfold(&chain)?;
-        check_confidence(&fit);
-        let quotes = fit.diagnostics.quote_fit;
-        assert!(quotes.max_outside_ticks <= 1., "{steps:?} {quotes:?}");
-        let carry = fit.surface.carry();
-        let events = carry.dividends().unwrap();
+        let chain = two_tick_book(&TWO_YEARS, &payments, |t| rate(t) * t);
+        let fit = checked_fit(&chain, 1.)?;
+        let events = events(&fit);
         // Rising financing can mask the later payments in long windows.
         // The first payment is supported and every published window must be real.
         assert!(!events.is_empty(), "{steps:?} {events:?}");
-        let first = steps[0] as f64 * DT;
-        assert!(
-            events[0].earliest < first && first < events[0].latest,
-            "{steps:?} {events:?}"
-        );
-        assert_abs_diff_eq!(
-            events[0].present_value,
-            0.80 * (-rate(first) * first).exp(),
-            epsilon = 0.10
-        );
-        for event in events {
+        assert_dividend_events(&events[..1], &payments[..1], |t| rate(t) * t, 0.10);
+        let times = steps.map(|step| step as f64 * DT);
+        for e in events {
             assert!(
-                steps.iter().any(|&step| {
-                    let ex = step as f64 * DT;
-                    event.earliest < ex && ex < event.latest
-                }),
-                "{steps:?} {event:?}"
+                times.iter().any(|&t| e.earliest < t && t < e.latest),
+                "{steps:?} {e:?}"
             );
         }
-        for (&t, &r) in carry
-            .maturities()
-            .iter()
-            .zip(carry.zero_rates().unwrap())
-            .take_while(|(t, _)| **t <= 0.50)
-        {
-            assert_abs_diff_eq!(r, rate(t), epsilon = 0.0025);
+        for (t, r) in rates(&fit).take_while(|(t, _)| *t <= 0.50) {
+            assert_close(r, rate(t), 0.0025);
         }
     }
     Ok(())
 }
 
 #[test]
-fn rising_rates_with_recurring_payments_resist_reference_mismatch() -> unfold_core::Result<()> {
+fn rising_rates_with_recurring_payments_resist_reference_mismatch() -> Result<()> {
     let rate = |t| 0.01 + 0.035 * t;
     let payments = [(120, 0.80), (500, 0.80), (1000, 0.80)];
     let mut chain = spot_book_with_rates(&TWO_YEARS, &payments, 0., |s, t| rate(s + t), |_| 100.);
     chain.spot_ref = Some(100.);
-    widen(&mut chain, 0.04);
-    let exact = chain
-        .expiries
-        .iter()
-        .map(|e| RatePoint::new(e.maturity, rate(e.maturity)))
-        .collect();
+    set_tree_spread(&mut chain, 0.04);
+    let exact = curve(&chain, rate);
     for reference in [
         exact,
         vec![RatePoint::new(1., 0.04)],
@@ -747,29 +569,17 @@ fn rising_rates_with_recurring_payments_resist_reference_mismatch() -> unfold_co
         vec![],
     ] {
         chain.rate_curve = reference;
-        let fit = unfold(&chain)?;
-        check_confidence(&fit);
-        let carry = fit.surface.carry();
-        let events = carry.dividends().unwrap();
+        let fit = checked_fit(&chain, 1.)?;
+        let events = events(&fit);
         // The first two payments have supported expiry windows. A third
         // falls in the six-month gap where rising funding masks the drop.
         assert!((2..=3).contains(&events.len()), "{events:?}");
-        for (event, (step, amount)) in events.iter().zip(payments) {
-            let ex = step as f64 * DT;
-            assert!(event.earliest < ex && ex < event.latest, "{event:?}");
-            assert_abs_diff_eq!(
-                event.present_value,
-                amount * (-rate(ex) * ex).exp(),
-                epsilon = 0.10
-            );
-        }
-        let quotes = fit.diagnostics.quote_fit;
-        assert!(quotes.max_outside_ticks <= 1., "{quotes:?}");
-        let rates = carry.zero_rates().unwrap();
-        assert_abs_diff_eq!(*rates.last().unwrap(), rate(2.), epsilon = 0.0025);
+        assert_dividend_events(events, &payments[..events.len()], |t| rate(t) * t, 0.10);
+        let rates = fit.surface.carry().zero_rates().unwrap();
+        assert_close(*rates.last().unwrap(), rate(2.), 0.0025);
         if chain.rate_curve.len() == TWO_YEARS.len() {
-            for (t, r) in carry.maturities().iter().zip(rates) {
-                assert_abs_diff_eq!(*r, rate(*t), epsilon = 0.0025);
+            for (t, r) in fit.surface.carry().maturities().iter().zip(rates) {
+                assert_close(*r, rate(*t), 0.0025);
             }
         }
     }
@@ -777,203 +587,119 @@ fn rising_rates_with_recurring_payments_resist_reference_mismatch() -> unfold_co
 }
 
 #[test]
-fn unanchored_cash_and_yield_converge_with_stale_funding() -> unfold_core::Result<()> {
+fn unanchored_cash_and_yield_converge_with_stale_funding() -> Result<()> {
     let payments = [(140, 0.65), (360, 0.65), (560, 0.65)];
     let mut chain = spot_book(&YEAR, &payments, 0.025);
     chain.rate_curve = vec![RatePoint::new(1., 0.10)];
-    widen(&mut chain, 0.05);
-    let fit = unfold(&chain)?;
-    check_confidence(&fit);
-    let events = fit.surface.carry().dividends().unwrap();
+    set_tree_spread(&mut chain, 0.05);
+    let fit = checked_fit(&chain, 1.)?;
+    let events = events(&fit);
     assert_eq!(events.len(), payments.len(), "{events:?}");
-    let quotes = fit.diagnostics.quote_fit;
-    assert!(quotes.max_outside_ticks <= 1., "{quotes:?}");
     Ok(())
 }
 
 #[test]
-fn late_growth_does_not_erase_earlier_payments() -> unfold_core::Result<()> {
+fn late_growth_does_not_erase_earlier_payments() -> Result<()> {
     let payments = [60, 120, 200, 320, 500, 700, 1000, 1400].map(|step| (step, 0.65));
-    let mut chain = funding_book(&TWO_YEARS, &payments, |t| 0.06 * t);
-    widen(&mut chain, 0.02);
-    let fit = unfold(&chain)?;
-    check_confidence(&fit);
+    let chain = two_tick_book(&TWO_YEARS, &payments, |t| 0.06 * t);
+    let fit = checked_fit(&chain, 1.)?;
     // In the longer back windows, interest alone exceeds the payment.
     // Those windows cannot establish the drift before the first four drops.
-    let events = fit.surface.carry().dividends().unwrap();
+    let events = events(&fit);
     assert!(events.len() >= 4, "{events:?}");
-    for (event, (step, cash)) in events[..4].iter().zip(payments) {
-        let ex = step as f64 * DT;
-        assert!(
-            event.earliest < ex && ex < event.latest,
-            "{event:?} at {ex}"
-        );
-        assert_abs_diff_eq!(
-            event.present_value,
-            cash * (-0.06 * ex).exp(),
-            epsilon = 0.12
-        );
-    }
-    let quotes = fit.diagnostics.quote_fit;
-    assert!(quotes.max_outside_ticks <= 1., "{quotes:?}");
+    assert_dividend_events(&events[..4], &payments[..4], |t| 0.06 * t, 0.12);
     Ok(())
 }
 
 #[test]
-fn funding_cut_preserves_a_late_declared_or_inferred_payment() -> unfold_core::Result<()> {
-    let integral = |t: f64| 0.02 * t + 0.06 * t.min(0.25);
+fn funding_cut_preserves_a_late_declared_or_inferred_payment() -> Result<()> {
     let ex = 700. * DT;
-    for supplied in [false, true] {
-        let mut chain = funding_book(&YEAR, &[(700, 1.20)], integral);
-        widen(&mut chain, 0.02);
-        if !supplied {
-            chain.rate_curve.clear();
-        }
-        for declared in [false, true] {
-            if declared {
-                chain.declared_dividends = vec![DeclaredDividend::cash(ex, 1.20)];
-            }
-            let fit = unfold(&chain)?;
-            check_confidence(&fit);
-            let events = fit.surface.carry().dividends().unwrap();
-            assert_eq!(events.len(), 1, "{events:?}");
-            assert!(
-                events[0].earliest <= ex && ex <= events[0].latest,
-                "{events:?}"
-            );
-            assert_abs_diff_eq!(
-                events[0].present_value,
-                1.20 * (-integral(ex)).exp(),
-                epsilon = 0.04
-            );
-            let quotes = fit.diagnostics.quote_fit;
-            assert!(quotes.max_outside_ticks <= 1., "{quotes:?}");
+    let pv = 1.20 * (-inverted(ex)).exp();
+    let book = two_tick_book(&YEAR, &[(700, 1.20)], inverted);
+    for mut chain in with_and_without_curve(book) {
+        for declarations in [vec![], vec![DeclaredDividend::cash(ex, 1.20)]] {
+            chain.declared_dividends = declarations;
+            let fit = checked_fit(&chain, 1.)?;
+            let [event] = events(&fit) else {
+                panic!("expected one dividend: {:?}", events(&fit))
+            };
+            assert!(event.earliest <= ex && ex <= event.latest, "{event:?}");
+            assert_close(event.present_value, pv, 0.04);
         }
     }
     Ok(())
 }
 
 #[test]
-fn declining_funding_preserves_recurring_cash_through_maturity() -> unfold_core::Result<()> {
+fn declining_funding_preserves_recurring_cash_through_maturity() -> Result<()> {
     let integral = |t: f64| 0.038 * t + 0.006 * t.min(0.50) + 0.010 * t.min(0.25);
     let payments = [140, 360, 500, 700].map(|step| (step, 0.45));
-    for supplied in [false, true] {
-        let mut chain = funding_book(&YEAR, &payments, integral);
-        widen(&mut chain, 0.02);
-        if !supplied {
-            chain.rate_curve.clear();
-        }
-        let fit = unfold(&chain)?;
-        check_confidence(&fit);
-        let events = fit.surface.carry().dividends().unwrap();
-        assert_eq!(events.len(), payments.len(), "{events:?}");
-        for (event, (step, cash)) in events.iter().zip(payments) {
-            let ex = step as f64 * DT;
-            assert!(
-                event.earliest < ex && ex < event.latest,
-                "{event:?} at {ex}"
-            );
-            assert_abs_diff_eq!(
-                event.present_value,
-                cash * (-integral(ex)).exp(),
-                epsilon = 0.04
-            );
-        }
-        let quotes = fit.diagnostics.quote_fit;
-        assert!(quotes.max_outside_ticks <= 1., "{quotes:?}");
+    let book = two_tick_book(&YEAR, &payments, integral);
+    for chain in with_and_without_curve(book) {
+        let fit = checked_fit(&chain, 1.)?;
+        assert_dividend_events(events(&fit), &payments, integral, 0.04);
     }
     Ok(())
 }
 
 #[test]
-fn wide_quotes_preserve_a_single_payment_and_smooth_yield() -> unfold_core::Result<()> {
+fn wide_quotes_preserve_a_single_payment_and_smooth_yield() -> Result<()> {
     let steps = [80, 160, 240, 320, 400, 480, 560, 640, 720, 800];
-    let (step, amount) = (360, 0.65);
+    let step = 360;
     let rate = 0.05;
     let yield_rate = 0.02;
-    let mut chain = spot_book_at_rate(&steps, &[(step, amount)], yield_rate, rate);
-    chain.spot_ref = Some(100.);
-    chain.rate_curve = vec![RatePoint::new(1., rate)];
-    widen(&mut chain, 0.20);
+    let payments = [(step, 0.65)];
+    let chain = flat_book(&steps, &payments, yield_rate, rate, 0.20);
     let fit = unfold(&chain)?;
     check_confidence(&fit);
     let carry = fit.surface.carry();
     let events = carry.dividends().unwrap();
-    assert_eq!(events.len(), 1, "{events:?}");
-    let event = &events[0];
-    let ex = step as f64 * DT;
-    assert!(event.earliest < ex && ex < event.latest, "{event:?}");
-    assert_abs_diff_eq!(
-        event.present_value,
-        amount * (-rate * ex).exp(),
-        epsilon = 5. * chain.tick
-    );
+    assert_dividend_events(events, &payments, |t| rate * t, 5. * chain.tick);
 
     // Remove the escrowed cash before the payment. At constant yield the
     // remaining stock value decays exponentially across the entire term.
     let prepaid = carry.prepaid_forwards().unwrap();
     let decay = (-yield_rate * steps[0] as f64 * DT).exp();
-    let pv = event.present_value;
+    let pv = events[0].present_value;
     let mut previous = 100. - pv;
     for (j, &expiry) in steps.iter().enumerate() {
         let stock = prepaid[j] - if expiry < step { pv } else { 0. };
-        assert_abs_diff_eq!(stock, previous * decay, epsilon = 3. * chain.tick);
+        assert_close(stock, previous * decay, 3. * chain.tick);
         previous = stock;
     }
     Ok(())
 }
 
 #[test]
-fn widening_spreads_preserves_funding_with_both_cash_and_yield() -> unfold_core::Result<()> {
+fn widening_spreads_preserves_funding_with_both_cash_and_yield() -> Result<()> {
     let payments = [140, 360, 500].map(|step| (step, 0.65));
     for spread in [0.12, 0.13, 0.15, 0.20, 0.25] {
-        let mut chain = spot_book_at_rate(&YEAR, &payments, 0.02, 0.05);
-        chain.spot_ref = Some(100.);
-        chain.rate_curve = vec![RatePoint::new(1., 0.05)];
-        widen(&mut chain, spread);
-        let fit = unfold(&chain)?;
-        check_confidence(&fit);
-        let carry = fit.surface.carry();
-        let events = carry.dividends().unwrap();
+        let chain = flat_book(&YEAR, &payments, 0.02, 0.05, spread);
+        let fit = checked_fit(&chain, 1.)?;
+        let events = events(&fit);
         assert_eq!(events.len(), payments.len(), "{spread}: {events:?}");
-        for &rate in carry.zero_rates().unwrap() {
-            assert_abs_diff_eq!(rate, 0.05, epsilon = 0.004);
+        for &rate in fit.surface.carry().zero_rates().unwrap() {
+            assert_close(rate, 0.05, 0.004);
         }
-        let quotes = fit.diagnostics.quote_fit;
-        assert!(quotes.max_outside_ticks <= 1., "{spread}: {quotes:?}");
     }
     Ok(())
 }
 
 #[test]
-fn stale_funding_cannot_displace_cash_across_the_spread_boundary() -> unfold_core::Result<()> {
+fn stale_funding_cannot_displace_cash_across_the_spread_boundary() -> Result<()> {
     let payments = [140, 360, 500].map(|step| (step, 0.65));
     for q in [0., 0.02] {
         for spread in [0.12, 0.13, 0.15, 0.20] {
-            let mut chain = spot_book_at_rate(&YEAR, &payments, q, 0.05);
-            chain.spot_ref = Some(100.);
-            widen(&mut chain, spread);
+            let mut chain = flat_book(&YEAR, &payments, q, 0.05, spread);
             for stale in [0.07, 0.08, 0.10] {
                 chain.rate_curve = vec![RatePoint::new(1., stale)];
-                let fit = unfold(&chain)?;
-                assert_audit_passed(&fit);
+                let fit = checked_fit(&chain, 1.)?;
                 let case = (q, spread, stale);
-                let quotes = fit.diagnostics.quote_fit;
-                assert!(quotes.max_outside_ticks <= 1., "{case:?} {quotes:?}");
-                let events = fit.surface.carry().dividends().unwrap();
+                let events = events(&fit);
                 assert_eq!(events.len(), payments.len(), "{case:?} {events:?}");
-                let confidence = &fit.diagnostics.confidence;
-                assert_eq!(
-                    confidence.level,
-                    ConfidenceLevel::Investigate,
-                    "{case:?} {confidence:?}"
-                );
-                assert!(
-                    confidence
-                        .reasons
-                        .contains(&ConfidenceReason::RateDisagreement),
-                    "{case:?} {confidence:?}"
-                );
+                let c = &fit.diagnostics.confidence;
+                assert_eq!(c.level, Investigate, "{case:?} {c:?}");
+                assert!(c.reasons.contains(&RateDisagreement), "{case:?} {c:?}");
             }
         }
     }
@@ -981,7 +707,7 @@ fn stale_funding_cannot_displace_cash_across_the_spread_boundary() -> unfold_cor
 }
 
 #[test]
-fn smooth_funding_declines_with_wider_quotes_do_not_create_cash() -> unfold_core::Result<()> {
+fn smooth_funding_declines_with_wider_quotes_do_not_create_cash() -> Result<()> {
     // Apply the exponential decline to both the zero rate and the
     // instantaneous forward rate. Each function returns the rate integral.
     let curves: [fn(f64) -> f64; 4] = [
@@ -991,54 +717,37 @@ fn smooth_funding_declines_with_wider_quotes_do_not_create_cash() -> unfold_core
         |t| 0.02 * t - 0.02 * (-3. * t).exp_m1(),
     ];
     for integral in curves {
+        let mut chain = funding_book(&YEAR, &[], 0., integral);
+        chain.rate_curve.clear();
         for spread in [0.06, 0.08, 0.10, 0.12] {
-            let mut chain = funding_book(&YEAR, &[], integral);
-            chain.rate_curve.clear();
-            check_funding_mismatch(chain, spread)?;
+            check_funding_mismatch(chain.clone(), spread)?;
         }
     }
     Ok(())
 }
 
 #[test]
-fn a_cash_free_front_window_preserves_subsequent_payments() -> unfold_core::Result<()> {
+fn a_cash_free_front_window_preserves_subsequent_payments() -> Result<()> {
     for (rate, cash, visible) in [(0.06, 0.65, 3), (0.05, 1., 4)] {
         let payments = [120, 200, 320, 500, 700, 1000].map(|step| (step, cash));
-        let mut chain = funding_book(&TWO_YEARS, &payments, |t| rate * t);
-        widen(&mut chain, 0.02);
-        let fit = unfold(&chain)?;
-        check_confidence(&fit);
-        let carry = fit.surface.carry();
-        let events = carry.dividends().unwrap();
+        let chain = two_tick_book(&TWO_YEARS, &payments, |t| rate * t);
+        let fit = checked_fit(&chain, 1.5)?;
+        let events = events(&fit);
         // Longer windows can hide cash under interest accrual.
         assert!(events.len() >= visible, "{rate} {events:?}");
-        for (event, (step, amount)) in events[..visible].iter().zip(payments) {
-            let ex = step as f64 * DT;
-            assert!(
-                event.earliest < ex && ex < event.latest,
-                "{event:?} at {ex}"
-            );
-            assert_abs_diff_eq!(
-                event.present_value,
-                amount * (-rate * ex).exp(),
-                epsilon = 0.08
-            );
+        assert_dividend_events(&events[..visible], &payments[..visible], |t| rate * t, 0.08);
+        for &r in fit.surface.carry().zero_rates().unwrap() {
+            assert_close(r, rate, 0.004);
         }
-        for &r in carry.zero_rates().unwrap() {
-            assert_abs_diff_eq!(r, rate, epsilon = 0.004);
-        }
-        let quotes = fit.diagnostics.quote_fit;
-        assert!(quotes.max_outside_ticks <= 1.5, "{rate} {quotes:?}");
     }
     Ok(())
 }
 
 #[test]
-fn unpaired_back_expiries_retain_funding_and_fit_listed_rights() -> unfold_core::Result<()> {
+fn unpaired_back_expiries_retain_funding_and_fit_listed_rights() -> Result<()> {
     for (first, slope) in [(7, 0.), (8, 0.), (3, 0.), (3, 0.05)] {
         let rate = |t| if slope == 0. { 0.05 } else { 0.03 + slope * t };
-        let mut chain = funding_book(&YEAR, &[], |t| rate(t) * t);
-        widen(&mut chain, 0.02);
+        let mut chain = two_tick_book(&YEAR, &[], |t| rate(t) * t);
         for expiry in &mut chain.expiries[first..] {
             if first == 3 {
                 expiry.quotes.retain(|q| q.kind != Put);
@@ -1048,40 +757,25 @@ fn unpaired_back_expiries_retain_funding_and_fit_listed_rights() -> unfold_core:
                 }
             }
         }
-        let fit = unfold(&chain)?;
-        check_confidence(&fit);
-        let carry = fit.surface.carry();
-        let events = carry.dividends().unwrap();
+        let fit = checked_fit(&chain, 1.5)?;
+        let events = events(&fit);
         assert!(events.is_empty(), "{first} {events:?}");
-        for (&t, &r) in carry.maturities().iter().zip(carry.zero_rates().unwrap()) {
-            assert_abs_diff_eq!(r, rate(t), epsilon = 0.004);
+        for (t, r) in rates(&fit) {
+            assert_close(r, rate(t), 0.004);
         }
-        let quotes = fit.diagnostics.quote_fit;
-        assert!(
-            quotes.max_outside_ticks <= 1.5,
-            "{first} {slope} {quotes:?}"
-        );
     }
-
     let payments = [140, 360, 500].map(|step| (step, 0.65));
-    let mut chain = funding_book(&YEAR, &payments, |t| 0.05 * t);
-    widen(&mut chain, 0.02);
+    let mut chain = two_tick_book(&YEAR, &payments, |t| 0.05 * t);
     chain.rate_curve = vec![RatePoint::new(1., 0.08)];
     for expiry in &mut chain.expiries[3..] {
         expiry.quotes.retain(|q| q.kind != Put);
     }
-    let fit = unfold(&chain)?;
-    check_confidence(&fit);
-    let quotes = fit.diagnostics.quote_fit;
-    assert!(quotes.max_outside_ticks <= 2.5, "{quotes:?}");
+    let fit = checked_fit(&chain, 2.5)?;
     // Only the front expiries have parity evidence against stale funding.
     for &r in &fit.surface.carry().zero_rates().unwrap()[..3] {
-        assert_abs_diff_eq!(r, 0.05, epsilon = 0.004);
+        assert_close(r, 0.05, 0.004);
     }
     let reasons = &fit.diagnostics.confidence.reasons;
-    assert!(
-        reasons.contains(&ConfidenceReason::RateDisagreement),
-        "{reasons:?}"
-    );
+    assert!(reasons.contains(&RateDisagreement), "{reasons:?}");
     Ok(())
 }

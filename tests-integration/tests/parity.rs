@@ -15,6 +15,7 @@
 //! Put-call parity estimation, carry sources, discount caps and tick weighting.
 
 use approx::assert_abs_diff_eq;
+use tests_integration::assert_close;
 use tests_integration::assert_same_fit;
 use tests_integration::audited_surface;
 use tests_integration::iv_shifts;
@@ -49,7 +50,7 @@ use unfold_core::unfold_with;
 fn check_clean_pairs(chain: &OptionChain, clean_strikes: &[f64]) -> Result<f64> {
     let surface = audited_surface(chain)?;
     let expiry = surface.expiry(0).unwrap();
-    assert_abs_diff_eq!(expiry.forward(), 100.0, epsilon = chain.tick);
+    assert_close(expiry.forward(), 100.0, chain.tick);
     let clean = chain.expiries[0]
         .quotes
         .iter()
@@ -106,32 +107,34 @@ fn check_spreads(chain: &OptionChain, clean: &[usize], noise: f64) -> Result<Sur
 }
 
 #[test]
-fn three_displaced_itm_puts_cannot_overrule_four_clean_pairs() -> Result<()> {
-    // The three tight pairs permit at most 99.89. The four wider pairs agree on 100.
-    let clean = &[80.0, 85.0, 90.0, 95.0];
-    let chain = displaced_put_chain(clean, &[105.0, 110.0, 115.0]);
-    for spec in [chain.spec, ContractSpec::linear_spot(European)] {
-        let mut input = OptionChain {
-            spec,
-            ..chain.clone()
-        };
+fn displaced_puts_and_tight_clusters_cannot_overrule_clean_majorities() -> Result<()> {
+    let four = &[80., 85., 90., 95.][..];
+    let five = &[80., 85., 95., 105., 115.][..];
+    let cluster = [80., 85., 90., 95., 100., 105., 110., 110.10, 110.20];
+    let futures = displaced_put_chain(four, &[105., 110., 115.]);
+    let mut spot = futures.clone();
+    spot.spec = ContractSpec::linear_spot(European);
+    let mut tight = parity_chain(&cluster, |k| (0.01, if k >= 110. { 0.09 } else { 0. }));
+    tight.spec = spot.spec;
+    let chain = displaced_put_chain(five, &[90., 110.]);
+    for (mut input, clean) in [
+        (futures, four),
+        (spot, four),
+        (tight, &cluster[..6]),
+        (chain.clone(), five),
+    ] {
         let f = check_clean_pairs(&input, clean)?;
-        input.expiries[0].quotes.reverse();
-        let reversed = check_clean_pairs(&input, clean)?;
-        assert_abs_diff_eq!(reversed, f, epsilon = 0.01 * chain.tick);
+        if clean == four {
+            input.expiries[0].quotes.reverse();
+            let reversed = check_clean_pairs(&input, clean)?;
+            assert_close(reversed, f, 0.01 * input.tick);
+        }
     }
-    Ok(())
-}
-
-#[test]
-fn two_displaced_puts_on_opposite_sides_cannot_overrule_the_majority() -> Result<()> {
-    // The tight pairs straddle the centre, but only two strikes support their forward.
-    let clean = &[80.0, 85.0, 95.0, 105.0, 115.0];
-    let chain = displaced_put_chain(clean, &[90.0, 110.0]);
-    check_clean_pairs(&chain, clean)?;
+    // With the two displaced pairs on opposite sides, check both legs as well.
+    let clean = five;
     let surface = audited_surface(&chain)?;
     let expiry = surface.expiry(0).unwrap();
-    assert_abs_diff_eq!(expiry.forward(), 100.0, epsilon = chain.tick);
+    assert_close(expiry.forward(), 100.0, chain.tick);
     assert_eq!(retained_pairs(expiry), clean.len());
     // OTM-only sees the shifted put at 90 without its opposite call.
     // Supply both legs to the fit to check recovery from the disagreement.
@@ -148,19 +151,6 @@ fn two_displaced_puts_on_opposite_sides_cannot_overrule_the_majority() -> Result
     let score = score_quotes(&fit.surface, &unaffected, 0.0)?;
     assert_eq!(score.n_evaluated_quotes, 2 * clean.len() + 2);
     assert_eq!(score.within_one_tick_pct, 100.0);
-    Ok(())
-}
-
-#[test]
-fn a_tight_cluster_cannot_borrow_discount_freedom_from_distant_strikes() -> Result<()> {
-    // All spreads are equal. Only the last three strikes are tightly spaced,
-    // and their puts are nine ticks high.
-    let strikes = [80.0, 85.0, 90.0, 95.0, 100.0, 105.0, 110.0, 110.10, 110.20];
-    let chain = OptionChain {
-        spec: ContractSpec::linear_spot(European),
-        ..parity_chain(&strikes, |k| (0.01, if k >= 110.0 { 0.09 } else { 0.0 }))
-    };
-    check_clean_pairs(&chain, &strikes[..6])?;
     Ok(())
 }
 
@@ -188,32 +178,30 @@ fn a_tight_pair_inside_wide_spreads_still_pins_the_forward() -> Result<()> {
         assert!((99.91..=99.93).contains(&f), "{f}");
     }
 
-    // At K = 90 the spread still covers the tight pair at 105, but rules out
-    // a competing tight pair at 110. The three wide midpoints alone favour 110.
-    let chain = parity_chain(&[90.0, 95.0, 100.0, 105.0, 110.0], |k| match k {
-        90.0 => (0.05, 0.09),
-        105.0 => (0.005, 0.09),
-        110.0 => (0.005, -0.05),
-        _ => (0.05, 0.0),
-    });
-    let f = audited_surface(&chain)?.expiry(0).unwrap().forward();
-    assert!(
-        (99.90 - SOLVER_TOL..=99.92 + SOLVER_TOL).contains(&f),
-        "{f}"
-    );
-
-    // A wider K = 105 still belongs to the only four-way overlap, even
-    // though the midpoint of the three other wide pairs is outside it.
-    let chain = parity_chain(&[90.0, 95.0, 100.0, 105.0, 110.0], |k| match k {
-        105.0 => (0.05, -0.18),
-        110.0 => (0.005, 0.20),
-        _ => (0.05, 0.0),
-    });
-    let f = audited_surface(&chain)?.expiry(0).unwrap().forward();
-    assert!(
-        (100.08 - SOLVER_TOL..=100.10 + SOLVER_TOL).contains(&f),
-        "{f}"
-    );
+    // K=90 rules out the competing tight pair in the first book. In the
+    // second, the wider 105 belongs to the only four-way overlap.
+    let strikes = [90., 95., 100., 105., 110.];
+    for (overrides, lo, hi) in [
+        (
+            [(90., 0.05, 0.09), (105., 0.005, 0.09), (110., 0.005, -0.05)],
+            99.90,
+            99.92,
+        ),
+        (
+            [(90., 0.05, 0.), (105., 0.05, -0.18), (110., 0.005, 0.20)],
+            100.08,
+            100.10,
+        ),
+    ] {
+        let chain = parity_chain(&strikes, |k| {
+            overrides
+                .iter()
+                .find(|o| o.0 == k)
+                .map_or((0.05, 0.), |&(_, half, bias)| (half, bias))
+        });
+        let f = audited_surface(&chain)?.expiry(0).unwrap().forward();
+        assert!((lo - SOLVER_TOL..=hi + SOLVER_TOL).contains(&f), "{f}");
+    }
 
     // On spot, D = 1 would reject K = 110. A = 98.11 and D = 0.98 fit the first
     // five pairs. K = 115 requires an offset of at most -0.17 at D = 1,
@@ -230,9 +218,9 @@ fn a_tight_pair_inside_wide_spreads_still_pins_the_forward() -> Result<()> {
         let expiry = surface.expiry(0).unwrap();
         let parity = |k| expiry.prepaid_forward().unwrap() - expiry.discount_factor().unwrap() * k;
         for &k in &strikes[..4] {
-            assert_abs_diff_eq!(parity(k), 100.0 - k, epsilon = 0.10 + SOLVER_TOL);
+            assert_close(parity(k), 100.0 - k, 0.10 + SOLVER_TOL);
         }
-        assert_abs_diff_eq!(parity(110.0), -9.69, epsilon = 0.01 + SOLVER_TOL);
+        assert_close(parity(110.0), -9.69, 0.01 + SOLVER_TOL);
     }
     Ok(())
 }
@@ -255,10 +243,10 @@ fn losing_a_parity_majority_by_a_fraction_of_a_tick_keeps_the_forward_close() ->
         let edge = 100.0 + sign * 0.10;
         // The spread-only pilot can stall at a 0.3-tick gap.
         for gap in [-0.0001, 0.0001, 0.003] {
-            assert_abs_diff_eq!(forward(gap)?, edge, epsilon = 0.01);
+            assert_close(forward(gap)?, edge, 0.01);
         }
         // Two ticks apart, the tight quote regains its full influence.
-        assert_abs_diff_eq!(forward(0.02)?, 100.0 + sign * 0.50, epsilon = 0.02);
+        assert_close(forward(0.02)?, 100.0 + sign * 0.50, 0.02);
     }
     // Swapping which tight group is closer must not flip the forward,
     // whether the competing overlaps have three of four or five of seven.
@@ -273,10 +261,10 @@ fn losing_a_parity_majority_by_a_fraction_of_a_tick_keeps_the_forward_close() ->
     let four = [90.0, 95.0, 105.0, 110.0];
     let seven = [85.0, 90.0, 95.0, 100.0, 105.0, 110.0, 115.0];
     for (strikes, miss) in [(&four[..], 0.01), (&seven[..], 0.0001)] {
-        assert_abs_diff_eq!(
+        assert_close(
             competing(strikes, miss, -0.00005)?,
             competing(strikes, miss, 0.0001)?,
-            epsilon = 0.01
+            0.01,
         );
     }
     Ok(())
@@ -294,7 +282,7 @@ fn american_pairs_without_a_dividend_keep_the_clean_majority() -> Result<()> {
     let surface = audited_surface(&chain)?;
     assert!(surface.carry().dividends().unwrap().is_empty());
     let f = surface.expiry(0).unwrap().forward();
-    assert_abs_diff_eq!(f, 100.0, epsilon = 0.5 * chain.tick);
+    assert_close(f, 100.0, 0.5 * chain.tick);
     Ok(())
 }
 
@@ -318,10 +306,10 @@ fn sparse_parity_limits_the_influence_of_a_remote_pair() -> Result<()> {
         let small = movement(tick)?;
         assert!((0.25 * tick..=0.75 * tick).contains(&small), "{small}");
         let doubled = movement(2.0 * tick)?;
-        assert_abs_diff_eq!(doubled, 2.0 * small, epsilon = 0.1 * tick);
+        assert_close(doubled, 2.0 * small, 0.1 * tick);
         let limit = movement(1.0)?;
         assert!((doubled..=4.0 * tick).contains(&limit), "{limit}");
-        assert_abs_diff_eq!(movement(5.0)?, limit, epsilon = 0.1 * tick);
+        assert_close(movement(5.0)?, limit, 0.1 * tick);
     }
     Ok(())
 }
@@ -376,7 +364,7 @@ fn sparse_parity_needs_corroboration_before_dismissing_a_pair() -> Result<()> {
             previous = next;
             last = step;
         }
-        assert_abs_diff_eq!(previous.expiry(0).unwrap().forward(), 100.0, epsilon = tick);
+        assert_close(previous.expiry(0).unwrap().forward(), 100.0, tick);
     }
     // Remove the unshifted put at 110. With only three pairs the same conflict must still move F.
     let mut sparse = shifted(shift);
@@ -524,8 +512,8 @@ fn upfront_european_futures_keep_and_reprice_discounted_itm_pairs() -> Result<()
             public_forward_weight,
         }] if public_forward_weight.is_some_and(|w| w.is_finite() && w > 0.0)
     ));
-    assert_abs_diff_eq!(fitted.forward(), 100.0, epsilon = 1e-5);
-    assert_abs_diff_eq!(fitted.discount_factor().unwrap(), 0.95, epsilon = 0.002);
+    assert_close(fitted.forward(), 100.0, 1e-5);
+    assert_close(fitted.discount_factor().unwrap(), 0.95, 0.002);
     for quote in &chain.expiries[0].quotes {
         let (bid, ask) = (quote.bid.unwrap(), quote.ask.unwrap());
         if (quote.kind, quote.strike) == (Call, 95.0) || (quote.kind, quote.strike) == (Put, 105.0)
@@ -581,11 +569,14 @@ fn long_dated_spreads_can_support_a_positive_forward_when_midpoints_do_not() -> 
         (101.0, [0.94, 0.95], [28.23, 28.24]),
         (102.0, [0.91, 0.92], [28.52, 28.53]),
     ]);
-    let chain = |expiries| OptionChain::new(spec, 0.01, expiries);
-    check_spreads(&chain(vec![shallow]), &[2], 0.0)?;
-    check_spreads(&chain(vec![narrow]), &[2], 0.0)?;
-    check_spreads(&chain(combined), &[1, 2], 0.0)?;
-    check_spreads(&chain(vec![touching]), &[3], 0.0)?;
+    for (books, counts) in [
+        (vec![shallow], &[2][..]),
+        (vec![narrow], &[2]),
+        (combined, &[1, 2]),
+        (vec![touching], &[3]),
+    ] {
+        check_spreads(&OptionChain::new(spec, 0.01, books), counts, 0.)?;
+    }
     Ok(())
 }
 
@@ -642,8 +633,8 @@ fn long_dated_parity_survives_a_bad_endpoint_call() -> Result<()> {
         let expiry = surface.expiry(0).unwrap();
         assert!(retained.contains(&retained_pairs(expiry)));
         let tolerance = tick.max(noise / discount);
-        assert_abs_diff_eq!(expiry.forward(), forward, epsilon = tolerance);
-        assert_abs_diff_eq!(expiry.discount_factor().unwrap(), discount, epsilon = 0.002);
+        assert_close(expiry.forward(), forward, tolerance);
+        assert_close(expiry.discount_factor().unwrap(), discount, 0.002);
     }
     Ok(())
 }
@@ -717,8 +708,8 @@ fn distant_strikes_do_not_disable_a_clean_discounted_publication() -> Result<()>
     for (input, parity_pairs) in [(&clean, 2), (&distant, 3)] {
         let surface = audited_surface(input)?;
         let expiry = surface.expiry(0).unwrap();
-        assert_abs_diff_eq!(expiry.forward(), 100.0, epsilon = input.tick);
-        assert_abs_diff_eq!(expiry.discount_factor().unwrap(), 0.70, epsilon = 0.002);
+        assert_close(expiry.forward(), 100.0, input.tick);
+        assert_close(expiry.discount_factor().unwrap(), 0.70, 0.002);
         assert_eq!(
             expiry.carry_source(),
             CarrySource::JointFit {
@@ -756,12 +747,12 @@ fn an_atm_point_pair_cannot_reprice_discount_on_a_subtick_forward_move() -> Resu
     for forward in [99.9999, 100.0001] {
         let shifted = fit(forward)?;
         let fitted = shifted.expiry(0).unwrap();
-        assert_abs_diff_eq!(
+        assert_close(
             fitted.discount_factor().unwrap(),
             base.discount_factor().unwrap(),
-            epsilon = 1e-4
+            1e-4,
         );
-        assert_abs_diff_eq!(fitted.forward(), base.forward(), epsilon = 1e-4);
+        assert_close(fitted.forward(), base.forward(), 1e-4);
     }
     Ok(())
 }
@@ -853,11 +844,7 @@ fn inverse_sources_distinguish_missing_data_fallbacks() {
     );
     let t = curve.maturities();
     let w = (t[1] - t[0]) / (t[2] - t[0]);
-    assert_abs_diff_eq!(
-        curve.forwards()[1],
-        50_000.0 * 1.02_f64.powf(w),
-        epsilon = 1e-8
-    );
+    assert_close(curve.forwards()[1], 50_000.0 * 1.02_f64.powf(w), 1e-8);
 
     chain.expiries[0].public_forward = None;
     let fit = unfold(&chain).unwrap();

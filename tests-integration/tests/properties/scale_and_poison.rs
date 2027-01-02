@@ -19,6 +19,7 @@ use tests_integration::harness::Stream;
 use tests_integration::harness::SynthParams;
 use tests_integration::harness::assert_fit_invariants;
 use tests_integration::harness::assert_invalid;
+use tests_integration::harness::build_deterministic_chain;
 use tests_integration::harness::build_synthetic_chain;
 use tests_integration::harness::check_adversarial_fit;
 use tests_integration::harness::checked;
@@ -102,13 +103,11 @@ fn extreme_params(rng: &mut Rng) -> (SynthParams, bool) {
         divs.push((time, spot * rng.range_f64(0.003, 0.025)));
     }
     let params = SynthParams {
-        spec,
         spot,
         tick,
         r,
         q,
         base_vol,
-        maturities,
         deliveries,
         delivery_forwards,
         divs,
@@ -122,7 +121,7 @@ fn extreme_params(rng: &mut Rng) -> (SynthParams, bool) {
         rel_half_spread: rng.range_f64(0.002, 0.02),
         include_spot_ref: rng.bool_p(0.55),
         include_public_forward: rng.bool_p(0.65),
-        crr_steps: 120,
+        ..SynthParams::new(spec, maturities)
     };
     (params, allow_negative_rates)
 }
@@ -155,11 +154,11 @@ fn extreme_scale_chains_preserve_invariants() {
             check_adversarial_fit(&chain, &config, &ctx);
         }
     }
-    let (mut rng, ctx) = case(Stream::ExtremeScale, usize::MAX);
+    let (_, ctx) = case(Stream::ExtremeScale, usize::MAX);
 
     // Check both selections on the same liquid inverse book, even in a short run.
     let params = SynthParams::new(ContractSpec::inverse_spot(), vec![0.1, 0.4]);
-    let chain = build_synthetic_chain(&params, &mut rng).chain;
+    let chain = build_deterministic_chain(&params).chain;
     let mut config = FitConfig::default();
     let fit = checked(unfold_with(&chain, &config), &ctx);
     assert_fit_invariants(&chain, &config, &fit, true, &ctx);
@@ -292,10 +291,10 @@ fn poisoned_quote_books_preserve_invariants() {
         quote.bid = Some(ask + rng.range_f64(1.0, 20.0) * tick);
         assert_invalid(unfold_with(&book.chain, &config), &ctx);
     }
-    let (mut rng, ctx) = case(Stream::Poison, usize::MAX);
+    let (_, ctx) = case(Stream::Poison, usize::MAX);
     for exercise in [European, American] {
         let params = SynthParams::new(ContractSpec::linear_spot(exercise), vec![0.15, 0.35, 0.6]);
-        let mut chain = build_synthetic_chain(&params, &mut rng).chain;
+        let mut chain = build_deterministic_chain(&params).chain;
         let clean = checked(unfold_with(&chain, &config), &ctx);
         assert_fit_invariants(&chain, &config, &clean, false, &ctx);
         // One stale call, displaced by 300 ticks. Check all other strikes,

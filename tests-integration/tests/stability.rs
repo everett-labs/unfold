@@ -27,94 +27,34 @@
 //! * Each ±0.25 tick jitter seed must retain 90% coverage and keep median/max shifts within
 //!   0.20/1.00 vp at every expiry.
 
-use std::array;
-
-use tests_integration::TestResult;
+use tests_integration::Shock;
+use tests_integration::Shock::High;
+use tests_integration::Shock::Low;
+use tests_integration::assert_audit_passed;
+use tests_integration::audited_surface;
+use tests_integration::harness::Rng;
+use tests_integration::iv_shifts;
 use tests_integration::load_fixture;
+use tests_integration::poison_quote;
+use tests_integration::quote_mid;
 use tests_integration::reference_call;
 use unfold_core::ContractSpec;
 use unfold_core::ExerciseStyle;
 use unfold_core::Expiry;
 use unfold_core::ExpiryQuotes;
-use unfold_core::Fit;
 use unfold_core::OptionChain;
 use unfold_core::OptionKind;
-use unfold_core::Pricer;
-use unfold_core::Quote;
+use unfold_core::Result;
+use unfold_core::Surface;
 use unfold_core::config::CarryConfig;
 use unfold_core::score_quotes;
 use unfold_core::unfold;
 
-type Grid = [f64; 31];
-
-const SCORE_TOL_TICKS: f64 = 1e-4;
-
-fn failed<const N: usize>(checks: [(bool, &str); N]) -> String {
-    checks
-        .into_iter()
-        .filter_map(|(ok, gate)| (!ok).then_some(gate))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-fn report(header: &str, failures: Vec<String>) {
-    assert!(
-        failures.is_empty(),
-        "Failing rows: {}\n{header}\n{}",
-        failures.len(),
-        failures.join("\n")
-    );
-}
-
-fn audited(fit: &Fit) -> bool {
-    fit.audit.as_ref().is_some_and(|audit| audit.passed)
-}
-
-fn baseline_failures(name: &str, fit: &Fit) -> Vec<String> {
-    let pct = fit.diagnostics.quote_fit.within_one_tick_pct;
-    if audited(fit) && pct >= 95.0 {
-        return Vec::new();
-    }
-    vec![format!(
-        "{name} clean audit={} coverage={pct:.2}%",
-        audited(fit)
-    )]
-}
-
-fn active_strikes(clean: Expiry<'_>) -> TestResult<Grid> {
-    let width = clean.atm_total_variance().ok_or("no ATM variance")?.sqrt();
-    if !width.is_finite() || width <= 0.0 {
-        return Err("invalid ATM width".into());
-    }
-    Ok(array::from_fn(|i| {
-        clean.forward() * ((i as f64 - 15.0) * width / 10.0).exp()
-    }))
-}
-
-fn sample_iv(expiry: Expiry<'_>, strikes: &Grid) -> TestResult<Grid> {
-    let mut iv = [0.0; 31];
-    for (value, &strike) in iv.iter_mut().zip(strikes) {
-        *value = expiry
-            .iv(strike)?
-            .filter(|v| v.is_finite())
-            .ok_or_else(|| format!("no finite IV at {strike}"))?
-            * 100.0;
-    }
-    Ok(iv)
-}
-
-struct Shift {
-    median: f64,
-    max: f64,
-}
-
-fn shift(before: &Grid, after: &Grid) -> Shift {
-    let mut delta: Grid = array::from_fn(|i| (after[i] - before[i]).abs());
-    delta.sort_by(f64::total_cmp);
-    Shift {
-        median: delta[15],
-        max: delta[30],
-    }
+fn baseline(chain: &OptionChain) -> Result<Surface> {
+    let fit = unfold(chain)?;
+    assert_audit_passed(&fit);
+    assert!(fit.diagnostics.quote_fit.within_one_tick_pct >= 95.);
+    Ok(fit.surface)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -144,11 +84,7 @@ fn ramp_chain(mode: RampMode, displacement_ticks: f64) -> OptionChain {
                 RampMode::ItmOnly if k < f => (bump, 0.0),
                 RampMode::ItmOnly => (0.0, -bump),
             };
-            let quote = |kind, mid| match kind {
-                _ if mid <= half => Quote::ask_only(kind, k, mid + half),
-                OptionKind::Call => Quote::call(k, mid - half, mid + half),
-                OptionKind::Put => Quote::put(k, mid - half, mid + half),
-            };
+            let quote = |kind, mid| quote_mid(kind, k, mid, half, 0.);
             [
                 quote(OptionKind::Call, c + dc),
                 quote(OptionKind::Put, p + dp),
@@ -205,108 +141,48 @@ fn conflict_ticks(chain: &OptionChain) -> f64 {
     best / (4.0 * chain.tick)
 }
 
-fn check_ramp(mode: RampMode) -> TestResult {
-    let clean = ramp_chain(mode, 0.0);
-    assert_eq!(conflict_ticks(&clean), 0.0);
-    let fit = unfold(&clean)?;
-    let expiry = fit.surface.expiry(0).ok_or("missing ramp expiry")?;
-    let strikes = active_strikes(expiry)?;
-    let mut previous = Some(sample_iv(expiry, &strikes)?);
-    let mut failures = baseline_failures("ramp", &fit);
-    let mut last = 0.0;
-    // Keep each leg's move small even while the spreads overlap. In ITM-only mode
-    // a single leg absorbs the entire displacement instead of half.
+fn check_ramp(mode: RampMode) -> Result<()> {
+    let chain = ramp_chain(mode, 0.);
+    assert_eq!(conflict_ticks(&chain), 0.);
+    let surface = baseline(&chain)?;
+    let clean = surface.expiry(0).unwrap();
+    let mut previous = None;
+    let mut last = 0.;
+    // In ITM-only mode a single leg absorbs the entire displacement.
     let (steps, increment, target) = match mode {
         RampMode::BothLegs => (320, 0.05, 2.5),
-        RampMode::ItmOnly => (450, 0.03, 2.0),
+        RampMode::ItmOnly => (450, 0.03, 2.),
     };
     for step in 1..=steps {
-        let displacement = step as f64 * increment;
-        let chain = ramp_chain(mode, displacement);
+        let chain = ramp_chain(mode, f64::from(step) * increment);
         let conflict = conflict_ticks(&chain);
-        let sample = || -> TestResult<_> {
-            let fit = unfold(&chain)?;
-            let expiry = fit.surface.expiry(0).ok_or("missing ramp expiry")?;
-            Ok((audited(&fit), sample_iv(expiry, &strikes)?))
-        };
-        let interval = format!("{displacement:7.2}    {last:7.4} -> {conflict:7.4}");
-        if !(last..=last + increment / 4.0 + 1e-10).contains(&conflict) {
-            failures.push(format!("{interval}  invalid conflict step"));
-        }
-        previous = match sample() {
-            Ok((audit, iv)) => {
-                let jump = previous
-                    .as_ref()
-                    .map_or(f64::NAN, |before| shift(before, &iv).max);
-                let gates = failed([(audit, "audit"), (jump < 0.35, "jump")]);
-                if !gates.is_empty() {
-                    failures.push(format!("{interval}  {jump:>9.4}  {gates}"));
-                }
-                Some(iv)
-            }
-            Err(err) => {
-                failures.push(format!("{interval}  {err}"));
-                None
-            }
-        };
+        assert!(
+            (last..=last + increment / 4. + 1e-10).contains(&conflict),
+            "{mode:?} {step} {last} -> {conflict}"
+        );
+        let next = audited_surface(&chain)?;
+        let (_, jump) = iv_shifts(
+            clean,
+            previous.as_ref().unwrap_or(&surface).expiry(0).unwrap(),
+            next.expiry(0).unwrap(),
+        )?;
+        assert!(jump < 0.35, "{mode:?} {step} jump={jump}");
+        previous = Some(next);
         last = conflict;
     }
-    if last < target {
-        failures.push(format!("{mode:?} reached only {last:.4} conflict ticks"));
-    }
-    report(
-        "C-P bump    conflict ticks      jump (vp)  failed",
-        failures,
-    );
+    assert!(last >= target, "{mode:?} {last}");
     Ok(())
 }
 
 #[test]
-fn conflict_ramp_stays_smooth() -> TestResult {
-    check_ramp(RampMode::BothLegs)
+fn conflict_ramp_stays_smooth() {
+    check_ramp(RampMode::BothLegs).unwrap();
 }
 
 #[test]
-fn itm_conflict_ramp_stays_smooth() -> TestResult {
-    check_ramp(RampMode::ItmOnly)
+fn itm_conflict_ramp_stays_smooth() {
+    check_ramp(RampMode::ItmOnly).unwrap();
 }
-
-#[derive(Clone, Copy, Debug)]
-enum PoisonDirection {
-    Up,
-    Down,
-}
-
-struct Shock {
-    index: usize,
-    direction: PoisonDirection,
-    bid: f64,
-    ask: f64,
-}
-
-impl Shock {
-    fn new(chain: &OptionChain, index: usize, direction: PoisonDirection) -> Option<Self> {
-        let original = &chain.expiries[1].quotes[index];
-        let tick = original.tick.unwrap_or(chain.tick);
-        let bid = original.bid.expect("eligible bid");
-        let mid = (bid + original.ask.expect("eligible ask")) / 2.0;
-        let bad_mid = match direction {
-            PoisonDirection::Up => 1.45 * mid + 3.0 * tick,
-            PoisonDirection::Down => 0.55 * mid,
-        };
-        let (bad_bid, bad_ask) = (bad_mid - tick, bad_mid + tick);
-        match direction {
-            PoisonDirection::Down if bad_bid <= 0.0 || bad_ask >= bid => None,
-            _ => Some(Self {
-                index,
-                direction,
-                bid: bad_bid,
-                ask: bad_ask,
-            }),
-        }
-    }
-}
-
 // A convex decreasing curve must admit a supporting line through each bid or
 // above it, below every ask. Lower the line to the bid and intersect the allowed
 // slopes. An empty intersection is a certificate, independent of the poisoned fit.
@@ -349,165 +225,6 @@ fn statically_inconsistent(chain: &OptionChain, clean: Expiry<'_>) -> bool {
     })
 }
 
-enum Recovery {
-    Required,
-    Plausible,
-}
-
-struct PoisonCase {
-    poisoned: OptionChain,
-    shocks: Vec<Shock>,
-    recovery: Recovery,
-}
-
-impl PoisonCase {
-    fn single(chain: &OptionChain, expiry: Expiry<'_>, shock: Shock) -> Self {
-        let shocks = vec![shock];
-        let poisoned = apply_shocks(chain, &shocks);
-        let recovery = if statically_inconsistent(&poisoned, expiry) {
-            Recovery::Required
-        } else {
-            Recovery::Plausible
-        };
-        Self {
-            poisoned,
-            shocks,
-            recovery,
-        }
-    }
-}
-
-struct PoisonBaseline<'a> {
-    name: &'a str,
-    chain: &'a OptionChain,
-    expiry: Expiry<'a>,
-    strikes: Grid,
-    iv: Grid,
-}
-
-impl PoisonBaseline<'_> {
-    fn run_case(&self, case: PoisonCase) -> Vec<String> {
-        match self.scored_rows(case.poisoned, &case.shocks, case.recovery) {
-            Ok(rows) => rows,
-            Err(e) => case
-                .shocks
-                .iter()
-                .map(|shock| {
-                    let q = &self.chain.expiries[1].quotes[shock.index];
-                    format!(
-                        "{} {} {:?} {:?}  {e}",
-                        self.name, q.strike, q.kind, shock.direction
-                    )
-                })
-                .collect(),
-        }
-    }
-
-    fn scored_rows(
-        &self,
-        poisoned: OptionChain,
-        shocks: &[Shock],
-        recovery: Recovery,
-    ) -> TestResult<Vec<String>> {
-        let fit = unfold(&poisoned)?;
-        let expiry = fit
-            .surface
-            .expiry(1)
-            .filter(|e| e.maturity() == self.expiry.maturity())
-            .ok_or("missing poisoned expiry")?;
-        let movement = shift(&self.iv, &sample_iv(expiry, &self.strikes)?);
-        let (local, global) = untouched_coverage(&fit, poisoned, shocks)?;
-        let score = PoisonScore {
-            pricer: expiry.pricer(),
-            audit: audited(&fit),
-            local,
-            global,
-            movement,
-            recovery,
-        };
-        Ok(shocks
-            .iter()
-            .filter_map(|shock| score.failure(self, shock))
-            .collect())
-    }
-}
-
-// Remove only the shocked contracts, keeping their opposite legs intact.
-fn untouched_coverage(
-    fit: &Fit,
-    mut chain: OptionChain,
-    shocks: &[Shock],
-) -> TestResult<(f64, f64)> {
-    let mut indices: Vec<_> = shocks.iter().map(|shock| shock.index).collect();
-    indices.sort_unstable();
-    for index in indices.into_iter().rev() {
-        chain.expiries[1].quotes.remove(index);
-    }
-    let score = |chain: &OptionChain| {
-        score_quotes(&fit.surface, chain, SCORE_TOL_TICKS).map(|s| s.within_one_tick_pct)
-    };
-    let global = score(&chain)?;
-    chain.expiries = vec![chain.expiries.swap_remove(1)];
-    let local = score(&chain)?;
-    Ok((local, global))
-}
-
-struct PoisonScore<'a> {
-    pricer: Pricer<'a>,
-    audit: bool,
-    local: f64,
-    global: f64,
-    movement: Shift,
-    recovery: Recovery,
-}
-
-impl PoisonScore<'_> {
-    fn failure(&self, baseline: &PoisonBaseline<'_>, shock: &Shock) -> Option<String> {
-        let name = baseline.name;
-        let q = &baseline.chain.expiries[1].quotes[shock.index];
-        let kind = format!("{:?}", q.kind);
-        let direction = format!("{:?}", shock.direction);
-        let key = format!("{name:<25} {:>8} {kind:4} {direction:4}", q.strike);
-        let price = match self.pricer.price(q.kind, q.strike) {
-            Ok(price) => price,
-            Err(e) => return Some(format!("{key}  {e}")),
-        };
-        let resisted = match shock.direction {
-            PoisonDirection::Up => price < shock.bid,
-            PoisonDirection::Down => price > shock.ask,
-        };
-        let outside = (q.bid.unwrap() - price).max(price - q.ask.unwrap());
-        let miss = outside.max(0.0) / q.tick.unwrap_or(baseline.chain.tick);
-        let recovery_ok =
-            matches!(self.recovery, Recovery::Plausible) || miss <= 1.0 + SCORE_TOL_TICKS;
-        let gates = failed([
-            (self.audit, "audit"),
-            (resisted, "direction"),
-            (self.local >= 95.0, "local"),
-            (self.global >= 95.0, "global"),
-            (self.movement.median <= 0.35, "median"),
-            (self.movement.max <= 1.25, "max"),
-            (recovery_ok, "recovery"),
-        ]);
-        (!gates.is_empty()).then(|| {
-            format!(
-                "{key}  {:6.2}  {:6.2}  {:6.3}  {:6.3}  {miss:8.3}  {gates}",
-                self.local, self.global, self.movement.median, self.movement.max
-            )
-        })
-    }
-}
-
-fn apply_shocks(chain: &OptionChain, shocks: &[Shock]) -> OptionChain {
-    let mut poisoned = chain.clone();
-    for shock in shocks {
-        let q = &mut poisoned.expiries[1].quotes[shock.index];
-        q.bid = Some(shock.bid);
-        q.ask = Some(shock.ask);
-    }
-    poisoned
-}
-
 fn near_atm_otm_strikes(chain: &OptionChain, forward: f64) -> Vec<usize> {
     let quotes = &chain.expiries[1].quotes;
     let near_atm = 0.85 * forward..=1.15 * forward;
@@ -525,170 +242,106 @@ fn near_atm_otm_strikes(chain: &OptionChain, forward: f64) -> Vec<usize> {
     cands
 }
 
-fn simultaneous_cases(
+// Remove only the shocked contracts before scoring. Their opposite legs stay in the book.
+fn check_shocks(
     chain: &OptionChain,
-    cands: &[usize],
-    expected_picks: usize,
-) -> TestResult<Vec<PoisonCase>> {
-    let n = cands.len();
-    if n < 3 * expected_picks {
-        return Err(format!("{n} eligible strikes for {expected_picks} groups").into());
-    }
-    let shocks: Vec<_> = (0..expected_picks)
-        .map(|i| {
-            let group = &cands[i * n / expected_picks..(i + 1) * n / expected_picks];
-            Shock::new(chain, group[group.len() / 2], PoisonDirection::Up).unwrap()
-        })
-        .collect();
-    Ok(vec![PoisonCase {
-        poisoned: apply_shocks(chain, &shocks),
-        shocks,
-        recovery: Recovery::Required,
-    }])
-}
-
-struct SweepSpec {
-    interior: usize,
-    valid: usize,
-    inconsistent: usize,
-}
-
-fn sweep_cases(
-    name: &str,
-    chain: &OptionChain,
-    expiry: Expiry<'_>,
-    cands: &[usize],
-    expected: SweepSpec,
-) -> TestResult<(Vec<PoisonCase>, Vec<String>)> {
-    let mut rows = Vec::new();
-    if statically_inconsistent(chain, expiry) {
-        rows.push(format!("{name} clean quotes inconsistent at clean carry"));
-    }
-    let n = cands.len();
-    let needed = expected.interior + 2;
-    if n != needed {
-        return Err(format!("{n} eligible strikes, expected {needed}").into());
-    }
-    let cases: Vec<_> = cands[1..n - 1]
-        .iter()
-        .flat_map(|&i| [(i, PoisonDirection::Up), (i, PoisonDirection::Down)])
-        .filter_map(|(i, direction)| Shock::new(chain, i, direction))
-        .map(|shock| PoisonCase::single(chain, expiry, shock))
-        .collect();
-    let proofs = cases
-        .iter()
-        .filter(|case| matches!(case.recovery, Recovery::Required))
-        .count();
-
-    let mismatch = |kind, actual, target| {
-        (actual != target).then(|| format!("{name} {actual} {kind} shocks, expected {target}"))
-    };
-    rows.extend(mismatch("valid", cases.len(), expected.valid));
-    rows.extend(mismatch("inconsistent", proofs, expected.inconsistent));
-    Ok((cases, rows))
-}
-
-type CaseBuilder<S> =
-    fn(&str, &OptionChain, Expiry<'_>, &[usize], S) -> TestResult<(Vec<PoisonCase>, Vec<String>)>;
-
-fn run_poison_fixture<S>(
-    name: &str,
-    expected: S,
-    build: CaseBuilder<S>,
-) -> TestResult<Vec<String>> {
-    let chain = load_fixture(name);
-    let fit = unfold(&chain)?;
-    let expiry = fit.surface.expiry(1).ok_or("missing clean expiry")?;
-    if expiry.maturity() != chain.expiries[1].maturity {
-        return Err("expiry 1 maturity mismatch".into());
-    }
-    let strikes = active_strikes(expiry)?;
-    let baseline = PoisonBaseline {
-        name,
-        chain: &chain,
-        expiry,
-        strikes,
-        iv: sample_iv(expiry, &strikes)?,
-    };
-    let mut rows = baseline_failures(name, &fit);
-    let cands = near_atm_otm_strikes(&chain, expiry.forward());
-    let (cases, failures) = build(name, &chain, expiry, &cands, expected)?;
-    rows.extend(failures);
-    rows.extend(cases.into_iter().flat_map(|case| baseline.run_case(case)));
-    Ok(rows)
-}
-
-fn check_poison<S>(fixtures: [(&str, S); 3], build: CaseBuilder<S>) {
-    let mut failures = Vec::new();
-    for (name, expected) in fixtures {
-        match run_poison_fixture(name, expected, build) {
-            Ok(rows) => failures.extend(rows),
-            Err(e) => failures.push(format!("{name} clean: {e}")),
+    clean: Expiry<'_>,
+    indices: &[usize],
+    shock: Shock,
+    simultaneous: bool,
+) -> Result<Option<bool>> {
+    let mut input = chain.clone();
+    for &i in indices {
+        let q = &mut input.expiries[1].quotes[i];
+        let bid = q.bid.unwrap();
+        poison_quote(q, chain.tick, shock);
+        if matches!(shock, Low) && (q.bid.unwrap() <= 0. || q.ask.unwrap() >= bid) {
+            return Ok(None);
         }
     }
-    report(
-        "fixture                     strike kind dir   local% global%  med vp  max vp  miss (t)  failed",
-        failures,
+    let required = simultaneous || statically_inconsistent(&input, clean);
+    let surface = audited_surface(&input)?;
+    let after = surface.expiry(1).unwrap();
+    assert_eq!(after.maturity(), clean.maturity());
+    let (median, max) = iv_shifts(clean, clean, after)?;
+    assert!(
+        median <= 0.35 && max <= 1.25,
+        "{indices:?} {shock:?} {median} {max}"
     );
+    for &i in indices {
+        let q = &chain.expiries[1].quotes[i];
+        let bad = &input.expiries[1].quotes[i];
+        let price = after.price(q.kind, q.strike)?;
+        match shock {
+            High => assert!(price < bad.bid.unwrap(), "{q:?} {price}"),
+            Low => assert!(price > bad.ask.unwrap(), "{q:?} {price}"),
+        }
+        let miss =
+            (q.bid.unwrap() - price).max(price - q.ask.unwrap()) / q.tick.unwrap_or(chain.tick);
+        assert!(!required || miss <= 1.0001, "{q:?} {miss} ticks");
+    }
+    let mut sorted = indices.to_vec();
+    sorted.sort_unstable();
+    for i in sorted.into_iter().rev() {
+        input.expiries[1].quotes.remove(i);
+    }
+    let coverage = |c: &OptionChain| score_quotes(&surface, c, 1e-4).map(|m| m.within_one_tick_pct);
+    let global = coverage(&input)?;
+    input.expiries = vec![input.expiries.swap_remove(1)];
+    let local = coverage(&input)?;
+    assert!(
+        global >= 95. && local >= 95.,
+        "{indices:?} {shock:?} {local} {global}"
+    );
+    Ok(Some(required))
 }
 
 #[test]
-fn isolated_poison_quotes_stay_local() {
-    let fixtures = [
-        ("ext_ultra_low_vol", 3),
-        ("syn_american_discrete_div", 2),
-        ("syn_crypto_inverse_pure", 1),
-    ];
-    check_poison(fixtures, |_, chain, _, cands, picks| {
-        Ok((simultaneous_cases(chain, cands, picks)?, Vec::new()))
-    });
-}
-
-#[test]
-fn single_strike_bidirectional_poison_sweep_stays_local() {
-    // The two invalid low-vol downs overlap their original spreads. Four other
-    // downs still admit a convex curve, so only 34 of 38 require recovery.
-    let fixtures = [
-        (
-            "ext_ultra_low_vol",
-            SweepSpec {
-                interior: 20,
-                valid: 38,
-                inconsistent: 34,
-            },
-        ),
-        (
-            "syn_american_discrete_div",
-            SweepSpec {
-                interior: 7,
-                valid: 14,
-                inconsistent: 14,
-            },
-        ),
-        (
-            "syn_crypto_inverse_pure",
-            SweepSpec {
-                interior: 4,
-                valid: 8,
-                inconsistent: 8,
-            },
-        ),
-    ];
-    check_poison(fixtures, sweep_cases);
+fn single_strike_bidirectional_poison_sweep_stays_local() -> Result<()> {
+    // Two low-vol downs overlap the spread. Four more still admit a convex curve.
+    for (name, picks, interior, expected) in [
+        ("ext_ultra_low_vol", 3, 20, (38, 34)),
+        ("syn_american_discrete_div", 2, 7, (14, 14)),
+        ("syn_crypto_inverse_pure", 1, 4, (8, 8)),
+    ] {
+        let chain = load_fixture(name);
+        let surface = baseline(&chain)?;
+        let clean = surface.expiry(1).unwrap();
+        assert_eq!(clean.maturity(), chain.expiries[1].maturity);
+        assert!(!statically_inconsistent(&chain, clean), "{name}");
+        let cands = near_atm_otm_strikes(&chain, clean.forward());
+        let n = cands.len();
+        assert_eq!(n, interior + 2, "{name}");
+        assert!(n >= 3 * picks);
+        let simultaneous: Vec<_> = (0..picks)
+            .map(|i| {
+                let group = &cands[i * n / picks..(i + 1) * n / picks];
+                group[group.len() / 2]
+            })
+            .collect();
+        assert_eq!(
+            check_shocks(&chain, clean, &simultaneous, High, true)?,
+            Some(true),
+            "{name}"
+        );
+        let mut counts = (0, 0);
+        for &i in &cands[1..n - 1] {
+            for shock in [High, Low] {
+                if let Some(proven) = check_shocks(&chain, clean, &[i], shock, false)? {
+                    counts.0 += 1;
+                    counts.1 += usize::from(proven);
+                }
+            }
+        }
+        assert_eq!(counts, expected, "{name}");
+    }
+    Ok(())
 }
 
 fn jitter(chain: &OptionChain, seed: u64) -> OptionChain {
     // Deterministic independent bid/ask draws in [-0.25, 0.25) ticks.
-    let mut state = 6364136223846793005u64
-        .wrapping_mul(seed + 101)
-        .wrapping_add(1);
-    let mut draw = || {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let unit = ((state >> 11) as f64) / ((1u64 << 53) as f64);
-        (unit - 0.5) * 0.5
-    };
+    let mut rng = Rng::from_seed(seed);
+    let mut draw = || rng.range_f64(-0.25, 0.25);
     let mut perturbed = chain.clone();
     for q in perturbed.expiries.iter_mut().flat_map(|e| &mut e.quotes) {
         let tick = q.tick.unwrap_or(chain.tick);
@@ -700,58 +353,27 @@ fn jitter(chain: &OptionChain, seed: u64) -> OptionChain {
 }
 
 #[test]
-fn jitter_perturbations_stay_lipschitz_stable() -> TestResult {
+fn jitter_perturbations_stay_lipschitz_stable() -> Result<()> {
     let chain = load_fixture("syn_american_discrete_div");
-    let clean = unfold(&chain)?;
-    let baseline = clean
-        .surface
-        .expiries()
-        .map(|expiry| -> TestResult<_> {
-            let strikes = active_strikes(expiry)?;
-            Ok((expiry.maturity(), strikes, sample_iv(expiry, &strikes)?))
-        })
-        .collect::<TestResult<Vec<_>>>()?;
-    assert_eq!(baseline.len(), chain.expiries.len());
-    let mut failures = baseline_failures("jitter", &clean);
+    let clean = baseline(&chain)?;
+    assert_eq!(clean.n_expiries(), chain.expiries.len());
     for seed in 0..3 {
-        let fit = match unfold(&jitter(&chain, seed)) {
-            Ok(fit) => fit,
-            Err(e) => {
-                failures.push(format!("{seed}  {e}"));
-                continue;
-            }
-        };
-        let pct = fit.diagnostics.quote_fit.within_one_tick_pct;
-        let gates = failed([
-            (audited(&fit), "audit"),
-            (pct >= 90.0, "coverage"),
-            (fit.surface.n_expiries() == baseline.len(), "expiry count"),
-        ]);
-        if !gates.is_empty() {
-            failures.push(format!(
-                "{seed:4}     all  {pct:6.2}                  {gates}"
-            ));
-        }
-        for (j, (maturity, strikes, before)) in baseline.iter().enumerate() {
-            let key = format!("{seed:4}  {j:6}  {pct:6.2}");
-            let after = fit
-                .surface
-                .expiry(j)
-                .filter(|expiry| expiry.maturity() == *maturity)
-                .ok_or_else(|| "missing matching expiry".into())
-                .and_then(|expiry| sample_iv(expiry, strikes));
-            match after {
-                Ok(iv) => {
-                    let Shift { median, max } = shift(before, &iv);
-                    let gates = failed([(median <= 0.20, "median"), (max <= 1.0, "max")]);
-                    if !gates.is_empty() {
-                        failures.push(format!("{key}  {median:6.3}  {max:6.3}  {gates}"));
-                    }
-                }
-                Err(e) => failures.push(format!("{key}  {e}")),
-            }
+        let fit = unfold(&jitter(&chain, seed))?;
+        assert_audit_passed(&fit);
+        assert!(
+            fit.diagnostics.quote_fit.within_one_tick_pct >= 90.,
+            "seed={seed}"
+        );
+        assert_eq!(fit.surface.n_expiries(), clean.n_expiries());
+        for (a, b) in clean.expiries().zip(fit.surface.expiries()) {
+            assert_eq!(a.maturity(), b.maturity());
+            let (median, max) = iv_shifts(a, a, b)?;
+            assert!(
+                median <= 0.20 && max <= 1.,
+                "seed={seed} t={} {median} {max}",
+                a.maturity()
+            );
         }
     }
-    report("seed  expiry   fit %  med vp  max vp  failed", failures);
     Ok(())
 }

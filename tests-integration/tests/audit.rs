@@ -16,19 +16,23 @@
 
 use std::mem;
 
-use approx::assert_abs_diff_eq;
-use tests_integration::TestResult;
+use serde_json::json;
 use tests_integration::assert_audit_passed;
+use tests_integration::assert_close;
 use tests_integration::assert_invalid_query;
 use tests_integration::load_fixture;
+use tests_integration::paired_expiry;
 use tests_integration::reference_call;
+use tests_integration::snapshot::restore;
 use unfold_core::AuditReport;
 use unfold_core::ContractSpec;
 use unfold_core::ErrorKind;
 use unfold_core::ExerciseStyle::American;
 use unfold_core::ExpiryQuotes;
+use unfold_core::Fit;
 use unfold_core::FitConfig;
 use unfold_core::OptionChain;
+use unfold_core::OptionKind;
 use unfold_core::OptionKind::Call;
 use unfold_core::OptionKind::Put;
 use unfold_core::PremiumStyle::FuturesStyle;
@@ -41,6 +45,24 @@ use unfold_core::audit_surface;
 use unfold_core::score_quotes;
 use unfold_core::unfold;
 use unfold_core::unfold_with;
+
+fn unrefined_fit(chain: &OptionChain) -> Result<Fit> {
+    let mut config = FitConfig::default();
+    config.spline.max_cal_refinements = 0;
+    unfold_with(chain, &config)
+}
+
+fn refined_price(
+    surface: &Surface,
+    index: usize,
+    kind: OptionKind,
+    k: f64,
+    n: usize,
+) -> Result<f64> {
+    let e = surface.expiry(index).unwrap();
+    let price = |steps| e.pricer().with_min_tree_steps(steps)?.price(kind, k);
+    Ok(price(n)?.midpoint(price(n + 1)?))
+}
 
 fn disjoint_american_chain(early_forward: f64, later_forward: f64, tick: f64) -> OptionChain {
     // With the same total variance, increasing the forward pushes the
@@ -123,8 +145,8 @@ fn standalone_checks_validate_tolerances_and_contract_conventions() -> Result<()
 }
 
 #[test]
-fn butterfly_audit_is_idempotent_on_the_default_fit() -> Result<()> {
-    let chain = load_fixture("ext_5min_0dte");
+fn butterfly_audit_passes_after_calendar_refinement() -> Result<()> {
+    let mut chain = load_fixture("ext_5min_0dte");
     let fit = unfold(&chain)?;
     let report = fit.audit.expect("default audit");
     assert!(report.passed);
@@ -133,12 +155,7 @@ fn butterfly_audit_is_idempotent_on_the_default_fit() -> Result<()> {
 
     let repeated = audit_surface(&fit.surface, Some(&chain), report.shape.tolerance, 0.0)?;
     assert_eq!(repeated, report);
-    Ok(())
-}
 
-#[test]
-fn butterfly_audit_passes_after_calendar_refinement() -> Result<()> {
-    let mut chain = load_fixture("ext_5min_0dte");
     // Invert the last two smiles to force crossings between knots.
     let [_, near, far] = chain.expiries.as_mut_slice() else {
         unreachable!()
@@ -189,13 +206,13 @@ fn butterfly_audit_passes_after_two_american_iterations() -> Result<()> {
 }
 
 #[test]
-fn audit_reports_the_tolerance_used_by_each_check() -> TestResult {
+fn audit_reports_the_tolerance_used_by_each_check() -> Result<()> {
     let fit = unfold(&load_fixture("ext_bimodal_event"))?;
     let tol = 2e-7;
     let report = audit_surface(&fit.surface, None, tol, 0.05)?;
     let shape = report.shape;
     let dist = report.distribution;
-    let calendar = report.calendar.ok_or("missing calendar")?;
+    let calendar = report.calendar.expect("missing calendar");
 
     assert!(shape.passed && dist.passed && calendar.passed == Some(true));
     assert!(shape.all_finite);
@@ -206,24 +223,24 @@ fn audit_reports_the_tolerance_used_by_each_check() -> TestResult {
     assert_eq!(dist.tolerance, 1e-4);
     assert!(dist.max_mass_error <= dist.tolerance && dist.max_mean_error <= dist.tolerance);
     assert_eq!(calendar.tolerance, tol);
-    assert!(calendar.max_violation.ok_or("missing maximum violation")? <= tol);
+    assert!(calendar.max_violation.expect("missing maximum violation") <= tol);
     assert_eq!(calendar.skipped_pairs, 0);
     Ok(())
 }
 
 #[test]
-fn calendar_checks_follow_expiry_count_and_contract_spec() -> TestResult {
+fn calendar_checks_follow_expiry_count_and_contract_spec() -> Result<()> {
     let mut single = load_fixture("syn_american_discrete_div");
     single.expiries.truncate(1);
-    let report = unfold(&single)?.audit.ok_or("missing audit")?;
+    let report = unfold(&single)?.audit.expect("missing audit");
     assert!(report.calendar.is_none());
     assert!(report.american_calendar.is_none());
 
     let mut futures = load_fixture("syn_futures_style_margin");
     futures.spec = ContractSpec::linear_futures(American, FuturesStyle);
     for chain in [load_fixture("ext_bimodal_event"), futures] {
-        let report = unfold(&chain)?.audit.ok_or("missing audit")?;
-        let check = report.calendar.ok_or("missing calendar")?;
+        let report = unfold(&chain)?.audit.expect("missing audit");
+        let check = report.calendar.expect("missing calendar");
         if chain.spec.is_futures() {
             assert_eq!((check.passed, check.max_violation), (None, None));
             assert_eq!((check.checked_pairs, check.skipped_pairs), (0, 2));
@@ -243,16 +260,7 @@ fn american_calendar_refines_nearly_tied_prices_before_passing() -> Result<()> {
     let separate = unfold(&chain)?.surface;
     let strike = 99.;
     let gap = |surface: &Surface, n| -> Result<f64> {
-        let refined = |index| -> Result<f64> {
-            let expiry = surface.expiry(index).unwrap();
-            let price = |steps| {
-                expiry
-                    .pricer()
-                    .with_min_tree_steps(steps)?
-                    .price(Put, strike)
-            };
-            Ok(price(n)?.midpoint(price(n + 1)?))
-        };
+        let refined = |i| refined_price(surface, i, Put, strike, n);
         Ok(refined(0)? - refined(1)?)
     };
     for expiry in &mut chain.expiries {
@@ -376,11 +384,7 @@ fn american_put_keeps_earlier_exercise_dates_between_tree_nodes() -> Result<()> 
         let pricer = far.pricer().with_min_tree_steps(steps)?;
         let price = pricer.price(Put, strike)?;
         let normalized = pricer.normalized().price(Put, strike / far.forward())?;
-        assert_abs_diff_eq!(
-            normalized * far.prepaid_forward().unwrap(),
-            price,
-            epsilon = 1e-10
-        );
+        assert_close(normalized * far.prepaid_forward().unwrap(), price, 1e-10);
         assert!(
             price + 1e-10 >= earlier,
             "{steps} steps: {price} < {earlier}"
@@ -443,9 +447,7 @@ fn fixed_strike_refinement_clears_inversions_in_either_quote_order() -> Result<(
     futures.expiries.insert(1, other_delivery(0.5, 25., 0.004));
 
     for (mut chain, right) in [(spot, Put), (futures, Call)] {
-        let mut cfg = FitConfig::default();
-        cfg.spline.max_cal_refinements = 0;
-        let unchecked = unfold_with(&chain, &cfg)?;
+        let unchecked = unrefined_fit(&chain)?;
         let before = unchecked.audit.unwrap().american_calendar.unwrap();
         assert_eq!(before.passed, Some(false), "{before:?}");
         assert_eq!(before.worst.unwrap().kind, right);
@@ -468,19 +470,15 @@ fn fixed_strike_refinement_clears_inversions_in_either_quote_order() -> Result<(
             }
             for kind in [Call, Put] {
                 // Reprice both rights independently of the audit's cached trees.
-                let price = |surface: &Surface, j| -> Result<f64> {
-                    let slice = surface.expiry(j).unwrap();
-                    let at = |n| slice.pricer().with_min_tree_steps(n)?.price(kind, k);
-                    Ok(at(400)?.midpoint(at(401)?))
-                };
+                let price = |s, j| refined_price(s, j, kind, k, 400);
                 let near = price(&fit.surface, 0)?;
                 let later = price(&fit.surface, far)?;
                 assert!(
                     near <= later + calendar.tolerance,
                     "{kind:?} K={k}: {near} vs {later}, {calendar:?}"
                 );
-                assert_abs_diff_eq!(near, price(&reversed.surface, 0)?, epsilon = 1e-7);
-                assert_abs_diff_eq!(later, price(&reversed.surface, far)?, epsilon = 1e-7);
+                assert_close(near, price(&reversed.surface, 0)?, 1e-7);
+                assert_close(later, price(&reversed.surface, far)?, 1e-7);
                 comparisons += 1;
             }
         }
@@ -490,7 +488,7 @@ fn fixed_strike_refinement_clears_inversions_in_either_quote_order() -> Result<(
 }
 
 #[test]
-fn interleaved_futures_certify_the_unquoted_right_and_preserve_snapshot_verdicts() -> TestResult {
+fn interleaved_futures_certify_the_unquoted_right_and_preserve_snapshot_verdicts() -> Result<()> {
     let mut chain = skewed_futures(0.14);
     let mut other = other_delivery(0.5, 5000., 0.25);
     // A real shared strike with a much more expensive intervening call.
@@ -498,9 +496,7 @@ fn interleaved_futures_certify_the_unquoted_right_and_preserve_snapshot_verdicts
     ask.tick = Some(0.25);
     other.quotes.push(ask);
     chain.expiries.insert(1, other);
-    let mut cfg = FitConfig::default();
-    cfg.spline.max_cal_refinements = 0;
-    let raw = unfold_with(&chain, &cfg)?;
+    let raw = unrefined_fit(&chain)?;
     let restored = Surface::from_snapshot(raw.surface.to_snapshot())?;
     let before = audit_surface(&restored, Some(&chain), 1e-6, 1e-3)?;
     assert_eq!(raw.audit.as_ref(), Some(&before));
@@ -515,7 +511,7 @@ fn interleaved_futures_certify_the_unquoted_right_and_preserve_snapshot_verdicts
         (1, 1, 18)
     );
     assert_eq!(check.passed, Some(false));
-    assert_abs_diff_eq!(check.tolerance, 0.005, epsilon = 1e-10);
+    assert_close(check.tolerance, 0.005, 1e-10);
     let worst = check.worst.unwrap();
     assert_eq!((worst.expiry_lo_index, worst.expiry_hi_index), (0, 2));
     assert_eq!((worst.strike, worst.kind), (40., Call));
@@ -542,10 +538,10 @@ fn interleaved_futures_certify_the_unquoted_right_and_preserve_snapshot_verdicts
     assert_eq!(audit_surface(&restored, Some(&chain), 1e-6, 1e-3)?, after);
 
     // Change only the delivery assignment on the failing snapshot and chain.
-    let mut snapshot = serde_json::to_value(raw.surface.to_snapshot())?;
+    let mut snapshot = json!(raw.surface.to_snapshot());
     snapshot["expiries"][2]["delivery"] = "C".into();
     chain.expiries[2].delivery = Some("C".into());
-    let separate = Surface::from_snapshot(serde_json::from_value(snapshot)?)?;
+    let separate = restore(&snapshot)?;
     let independent = audit_surface(&separate, Some(&chain), 1e-6, 1e-3)?;
     assert!(independent.passed, "{independent:?}");
     assert!(independent.american_calendar.is_none());
@@ -558,7 +554,7 @@ fn futures_blocks_honor_the_global_tick_and_only_comparable_forward_scales() -> 
     input.expiries.push(other_delivery(0.5, 25., 0.01));
     // A cheap singleton does not tighten the scale for delivery A.
     let check = unfold(&input)?.audit.unwrap().american_calendar.unwrap();
-    assert_abs_diff_eq!(check.tolerance, 0.005, epsilon = 1e-10);
+    assert_close(check.tolerance, 0.005, 1e-10);
     assert_eq!(check.passed, Some(true));
     assert!(check.max_violation.unwrap() > 0.0025, "{check:?}");
 
@@ -567,9 +563,7 @@ fn futures_blocks_honor_the_global_tick_and_only_comparable_forward_scales() -> 
     input.expiries.push(other_delivery(0.75, 25., 0.01));
     // Either a finer tick or a second expiry on B now forces A to clear the gap.
     for (chain, limit) in [(fine, 0.0015), (input, 0.0025)] {
-        let mut cfg = FitConfig::default();
-        cfg.spline.max_cal_refinements = 0;
-        let raw = unfold_with(&chain, &cfg)?
+        let raw = unrefined_fit(&chain)?
             .audit
             .unwrap()
             .american_calendar
@@ -579,7 +573,7 @@ fn futures_blocks_honor_the_global_tick_and_only_comparable_forward_scales() -> 
         let audit = unfold(&chain)?.audit.unwrap();
         assert!(audit.passed, "{audit:?}");
         let check = audit.american_calendar.unwrap();
-        assert_abs_diff_eq!(check.tolerance, limit, epsilon = 1e-10);
+        assert_close(check.tolerance, limit, 1e-10);
         assert_eq!(check.passed, Some(true));
     }
     Ok(())
@@ -588,9 +582,7 @@ fn futures_blocks_honor_the_global_tick_and_only_comparable_forward_scales() -> 
 #[test]
 fn futures_calendar_requires_shared_strikes_on_the_matching_delivery() -> Result<()> {
     let chain = skewed_futures(0.14);
-    let mut cfg = FitConfig::default();
-    cfg.spline.max_cal_refinements = 0;
-    let surface = unfold_with(&chain, &cfg)?.surface;
+    let surface = unrefined_fit(&chain)?.surface;
     let full = audit_surface(&surface, Some(&chain), 1e-6, 1e-3)?;
     assert_eq!(full.american_calendar.unwrap().passed, Some(false));
 
@@ -613,22 +605,25 @@ fn futures_calendar_requires_shared_strikes_on_the_matching_delivery() -> Result
     Ok(())
 }
 
-fn tightening_futures() -> OptionChain {
+fn tightening_futures(two_strikes: bool) -> OptionChain {
     let mut input = skewed_futures(0.135);
-    // The two-sided parity evidence lets B's shared forward move down as
-    // exercise is repriced. A's small gap then exceeds the merged tolerance.
     for t in [1.25, 1.5] {
-        let put = 1.5 * t;
-        let call = put + 9.5;
-        let mut e = ExpiryQuotes::new(
-            t,
-            vec![
-                Quote::call(27.5, call - 0.01, call + 0.01),
-                Quote::put(27.5, put - 0.01, put + 0.01),
-            ],
-        );
-        e.delivery = Some("B".into());
-        input.expiries.push(e);
+        let p = 1.5 * t;
+        let mut row = if two_strikes {
+            paired_expiry(
+                t,
+                &[
+                    (27.5, [p + 10.09, p + 10.11], [p - 0.01, p + 0.01]),
+                    (39., [p - 0.61, p - 0.59], [p + 0.74, p + 0.76]),
+                ],
+            )
+        } else {
+            // Repricing exercise lowers B's shared forward and tightens A's tolerance.
+            let c = p + 9.5;
+            paired_expiry(t, &[(27.5, [c - 0.01, c + 0.01], [p - 0.01, p + 0.01])])
+        };
+        row.delivery = Some("B".into());
+        input.expiries.push(row);
     }
     input
 }
@@ -638,11 +633,11 @@ fn fitted_forward_can_tighten_another_delivery_after_the_first_solve() -> Result
     let baseline = unfold(&skewed_futures(0.135))?;
     let alone = baseline.audit.unwrap().american_calendar.unwrap();
     assert_eq!(alone.passed, Some(true));
-    assert_abs_diff_eq!(alone.tolerance, 0.005, epsilon = 1e-10);
+    assert_close(alone.tolerance, 0.005, 1e-10);
     let gap = alone.max_violation.unwrap();
     assert!(gap > 0. && gap <= alone.tolerance, "{alone:?}");
 
-    let input = tightening_futures();
+    let input = tightening_futures(false);
     let mut other = input.clone();
     other.expiries.drain(..2);
     let second = unfold(&other)?;
@@ -686,7 +681,7 @@ fn fitted_forward_can_tighten_another_delivery_after_the_first_solve() -> Result
 
 #[test]
 fn recertification_preserves_an_expensive_delivery_and_its_budget() -> Result<()> {
-    let mut input = tightening_futures();
+    let mut input = tightening_futures(false);
     let mut slow = ExpiryQuotes::new(
         2.,
         vec![Quote::call(60., 42.99, 43.01), Quote::put(60., 2.99, 3.01)],
@@ -717,34 +712,23 @@ fn recertification_preserves_an_expensive_delivery_and_its_budget() -> Result<()
         (used..=budget).contains(&total),
         "reported {total} updates with budget {budget}"
     );
-    assert_abs_diff_eq!(
+    assert_close(
         fit.surface.expiry(4).unwrap().price(Call, 60.)?,
         reference.surface.expiry(0).unwrap().price(Call, 60.)?,
-        epsilon = 1e-8
+        1e-8,
     );
     Ok(())
 }
 
 #[test]
 fn later_delivery_uses_the_tighter_forward_in_the_same_pass() -> Result<()> {
-    let mut input = skewed_futures(0.135);
-    let alone = unfold(&input)?.audit.unwrap().american_calendar.unwrap();
-    // Two separated parity strikes identify B's rate, so B solves first
-    // despite its later maturities. A can certify in one pass, but not two.
-    for t in [1.25, 1.5] {
-        let p = 1.5 * t;
-        let mut expiry = ExpiryQuotes::new(
-            t,
-            vec![
-                Quote::call(27.5, p + 10.09, p + 10.11),
-                Quote::put(27.5, p - 0.01, p + 0.01),
-                Quote::call(39., p - 0.61, p - 0.59),
-                Quote::put(39., p + 0.74, p + 0.76),
-            ],
-        );
-        expiry.delivery = Some("B".into());
-        input.expiries.push(expiry);
-    }
+    let alone = unfold(&skewed_futures(0.135))?
+        .audit
+        .unwrap()
+        .american_calendar
+        .unwrap();
+    // Two separated parity strikes identify B's rate so it solves first.
+    let input = tightening_futures(true);
     let mut cfg = FitConfig::default();
     cfg.american.max_iterations = 5;
     let fit = unfold_with(&input, &cfg)?;

@@ -25,6 +25,12 @@ use tests_integration::harness::build_deterministic_chain;
 use tests_integration::harness::check_adversarial_fit;
 use tests_integration::harness::checked;
 use tests_integration::harness::dividend_chain;
+use tests_integration::paired_expiry;
+use tests_integration::scale_chain;
+use tests_integration::snapshot::linear;
+use tests_integration::snapshot::reject_fields;
+use tests_integration::snapshot::restore;
+use tests_integration::snapshot::rows;
 use unfold_core::CarryQuery;
 use unfold_core::ContractSpec;
 use unfold_core::DeclaredDividend;
@@ -65,8 +71,7 @@ fn malformed_snapshots_reject_invalid_payloads() {
     let valid = checked(serde_json::to_value(surface.to_snapshot()), ctx);
 
     // The original payload must survive both validation layers.
-    let original = checked(serde_json::from_value(valid.clone()), ctx);
-    let restored = checked(Surface::from_snapshot(original), ctx);
+    let restored = checked(restore(&valid), ctx);
     let audit = audit(&restored, None, ctx);
     assert!(audit.passed, "{ctx} {audit:?}");
 
@@ -92,19 +97,14 @@ fn malformed_snapshots_reject_invalid_payloads() {
     date_without_payment["dividend_pv_step"] = json!(0.0);
     date_without_payment["dividend_ex_time"] = json!(0.05);
 
-    // All 39 remaining payloads are well-typed and must fail restoration.
-    let rejected: [(&str, Value); 39] = [
-        ("/version", json!(0)),
+    // Snapshot header boundaries are exercised in validate_header_and_spot_carry.
+    let rejected = [
         ("/version", json!(99)),
         ("/spot", json!(0.0)),
         ("/spot", json!(-10.0)),
         ("/spot", Value::Null),
-        ("/default_min_tree_steps", json!(0)),
-        ("/default_min_tree_steps", json!(1)),
         ("/default_min_tree_steps", json!(u64::MAX)),
-        ("/solver_tol", json!(0.0)),
         ("/solver_tol", json!(-1e-9)),
-        ("/expiries", json!([])),
         ("/expiries", Value::Array(swapped)),
         ("/expiries/1/maturity", start.clone()),
         ("/expiries/0/maturity", json!(-0.1)),
@@ -134,13 +134,7 @@ fn malformed_snapshots_reject_invalid_payloads() {
         ("/expiries/0/quoted_strike_range", json!([120.0, 80.0])),
         ("/expiries/0/quoted_strike_range", json!([-10.0, 80.0])),
     ];
-    for (i, (path, replacement)) in rejected.into_iter().enumerate() {
-        let ctx = format!("{ctx} mutation={i} {path}");
-        let mut payload = valid.clone();
-        *payload.pointer_mut(path).expect(&ctx) = replacement;
-        let snapshot = checked(serde_json::from_str(&payload.to_string()), &ctx);
-        assert_invalid(Surface::from_snapshot(snapshot), &ctx);
-    }
+    reject_fields(&valid, &rejected);
 }
 
 #[test]
@@ -174,27 +168,27 @@ fn adversarial_query_probes_never_panic() {
         0.85 + 1e-6,
     ] {
         let ctx = format!("{ctx} x={x:?}");
-        for price in [
+        let price = |result, valid| {
+            if valid {
+                let value: f64 = checked(result, &ctx);
+                assert!(value.is_finite() && value >= 0., "{ctx} price={value}");
+            } else {
+                assert_invalid(result, &ctx);
+            }
+        };
+        for result in [
             expiry.price(Call, x),
             expiry.price(Put, x),
             expiry.european_price(Call, x),
             expiry.early_exercise_premium(Put, x),
             pricer.normalized().price(Call, x),
         ] {
-            if !x.is_finite() || x < 0. {
-                assert_invalid(price, &ctx);
-            } else {
-                let value = checked(price, &ctx);
-                assert!(value.is_finite() && value >= 0., "{ctx} price={value}");
-            }
+            price(result, x.is_finite() && x >= 0.);
         }
-        let log_price = pricer.log_moneyness().price(Call, x);
-        if !x.exp().is_finite() || x.exp() == 0. {
-            assert_invalid(log_price, &ctx);
-        } else {
-            let value = checked(log_price, &ctx);
-            assert!(value.is_finite() && value >= 0., "{ctx} log price={value}");
-        }
+        price(
+            pricer.log_moneyness().price(Call, x),
+            x.exp().is_finite() && x.exp() != 0.,
+        );
         if x.is_finite() && x > 0. {
             let iv = checked(expiry.iv(x), &ctx);
             let smooth = checked(expiry.iv_smoothed(x), &ctx);
@@ -270,18 +264,16 @@ fn close_maturities_reject_tiny_gaps_and_interpolate_above_tolerance() {
     let fit = checked(unfold_with(&base, &config), ctx);
     // Flat carry stays consistent even when the first maturity is subnormal.
     let mut valid = checked(serde_json::to_value(fit.surface.to_snapshot()), ctx);
-    let spot = valid["spot"].clone();
-    for row in valid["expiries"].as_array_mut().expect(ctx) {
-        row["forward"] = spot.clone();
-        row["prepaid_forward"] = spot.clone();
-        row["discount_factor"] = json!(1.);
+    let spot = valid["spot"].as_f64().unwrap();
+    for row in rows(&mut valid) {
+        linear(row, spot, 1.);
         row["dividend_pv_step"] = json!(0.);
     }
-    let restore = |first: f64, second: f64, ctx: &str| {
+    let with_times = |first: f64, second: f64| {
         let mut payload = valid.clone();
         payload["expiries"][0]["maturity"] = json!(first);
         payload["expiries"][1]["maturity"] = json!(second);
-        Surface::from_snapshot(checked(serde_json::from_value(payload), ctx))
+        restore(&payload)
     };
 
     let params = SynthParams::new(spec, vec![t0, t1]);
@@ -297,7 +289,7 @@ fn close_maturities_reject_tiny_gaps_and_interpolate_above_tolerance() {
         invalid.expiries[0].maturity = first;
         invalid.expiries[1].maturity = second;
         assert_invalid(unfold_with(&invalid, &config), &ctx);
-        assert_invalid(restore(first, second, &ctx), &ctx);
+        assert_invalid(with_times(first, second), &ctx);
     };
     reject(t0, t0 + 5e-13);
     // Start at the gap itself so even the smallest pair has distinct dates.
@@ -305,20 +297,15 @@ fn close_maturities_reject_tiny_gaps_and_interpolate_above_tolerance() {
         reject(gap, 2. * gap);
     }
 
-    let surface = checked(restore(t0, t1, ctx), ctx);
+    let surface = checked(with_times(t0, t1), ctx);
     let mid = t0.midpoint(t1);
     let expiry = checked(surface.interpolate_expiry(mid), ctx);
     assert_eq!(expiry.maturity(), mid, "{ctx}");
     let forward = expiry.forward();
     let discount = expiry.discount_factor().expect(ctx);
-    assert!(
-        forward.is_finite() && forward > 0.,
-        "{ctx} forward={forward}"
-    );
-    assert!(
-        discount.is_finite() && discount > 0.,
-        "{ctx} discount={discount}"
-    );
+    for value in [forward, discount] {
+        assert!(value.is_finite() && value > 0., "{ctx} {value}");
+    }
 
     // A genuine blend must have strictly intermediate ATM total variance.
     let [lo, hi] = [0, 1].map(|i| {
@@ -446,22 +433,22 @@ fn extreme_magnitude_inputs_preserve_invariants() {
         chain.declared_dividends = vec![DeclaredDividend::cash(0.16, amount)];
         check(&chain, format!("amount={amount:e}"));
     }
+    let pairs = [
+        (0.9, [0.11, 0.12], [0.01, 0.02]),
+        (1., [0.04, 0.05], [0.04, 0.05]),
+        (1.1, [0.01, 0.02], [0.11, 0.12]),
+    ];
+    let mut unit = OptionChain::new(
+        ContractSpec::linear_spot(European),
+        1e-4,
+        vec![paired_expiry(0.25, &pairs)],
+    );
+    unit.spot_ref = Some(1.);
     for scale in [1e-12, 1e-6, 1e8, 1e12, 1e50, 1e150] {
-        let quotes = vec![
-            Quote::call(0.9 * scale, 0.11 * scale, 0.12 * scale),
-            Quote::put(0.9 * scale, 0.01 * scale, 0.02 * scale),
-            Quote::call(scale, 0.04 * scale, 0.05 * scale),
-            Quote::put(scale, 0.04 * scale, 0.05 * scale),
-            Quote::call(1.1 * scale, 0.01 * scale, 0.02 * scale),
-            Quote::put(1.1 * scale, 0.11 * scale, 0.12 * scale),
-        ];
-        let mut chain = OptionChain::new(
-            ContractSpec::linear_spot(European),
-            1e-4 * scale,
-            vec![ExpiryQuotes::new(0.25, quotes)],
+        check(
+            &scale_chain(unit.clone(), scale),
+            format!("scale={scale:e}"),
         );
-        chain.spot_ref = Some(scale);
-        check(&chain, format!("scale={scale:e}"));
     }
     for rate in [-50., -10., 10., 50., 100.] {
         let mut chain = base.clone();
