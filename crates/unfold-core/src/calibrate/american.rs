@@ -53,13 +53,13 @@ use crate::ir::surface::FittedSurface;
 use crate::pricing::american::validate_trace;
 use crate::pricing::calendar::CalendarPricers;
 use crate::pricing::calendar::check_american_calendar;
+use crate::pricing::carry::DiscountBounds;
 use crate::pricing::carry::ExercisePlateau;
 use crate::pricing::carry::ForwardCurve;
 use crate::pricing::carry::LinearCarry;
 use crate::pricing::carry::LinearUnderlying;
 use crate::pricing::carry::Publication;
 use crate::pricing::carry::RATE_DEADBAND;
-use crate::pricing::carry::discount_bounds;
 use crate::pricing::carry::linear_curve;
 use crate::pricing::carry::rate_bounds;
 use crate::pricing::carry::rate_floor;
@@ -67,6 +67,7 @@ use crate::pricing::clock::Anchor;
 use crate::pricing::pricer::TerminalPrices;
 use crate::support::error::ErrorKind::SolverFailure;
 use crate::support::error::Result;
+use crate::support::error::ResultContextExt;
 use crate::support::error::SolverStatus;
 use crate::support::error::UnfoldError;
 
@@ -89,8 +90,13 @@ impl AmericanFitConfig {
         )
     }
 
-    fn discount_bounds(&self, spec: ContractSpec, t: f64, published: bool) -> (f64, f64) {
-        discount_bounds(self.rate_bounds(spec, published), t)
+    fn discount_bounds(
+        &self,
+        spec: ContractSpec,
+        t: f64,
+        published: bool,
+    ) -> Result<DiscountBounds> {
+        DiscountBounds::try_new(self.rate_bounds(spec, published), t)
     }
 }
 
@@ -117,7 +123,7 @@ pub(super) struct Step<'a> {
     reliability: &'a [f64],
     dynamic_weights: Option<DynamicWeights<'a>>,
     probe: &'a Probe<'a>,
-    bounds: &'a [(f64, f64)],
+    bounds: &'a [DiscountBounds],
     cfg: &'a AmericanFitConfig,
     selected: &'a [bool],
     damping: f64,
@@ -187,10 +193,13 @@ impl<'a> AmericanSolver<'a> {
         let mut bounds = chain
             .expiries
             .iter()
-            .map(|e| cfg.discount_bounds(chain.spec, e.maturity, e.public_forward.is_some()))
-            .collect::<Vec<_>>();
+            .map(|e| {
+                cfg.discount_bounds(chain.spec, e.maturity, e.public_forward.is_some())
+                    .at_expiries([e.input_index])
+            })
+            .collect::<Result<Vec<_>>>()?;
         if !cfg.allow_negative_rates {
-            propagate_bounds(&mut bounds);
+            propagate_bounds(&mut bounds)?;
         }
 
         if !chain.spec.is_futures() {
@@ -246,14 +255,8 @@ impl<'a> AmericanSolver<'a> {
 }
 
 // A nonincreasing curve must satisfy every earlier upper and later lower bound.
-fn propagate_bounds(bounds: &mut [(f64, f64)]) {
-    for i in 1..bounds.len() {
-        bounds[i].1 = bounds[i].1.min(bounds[i - 1].1);
-    }
-
-    for i in (1..bounds.len()).rev() {
-        bounds[i - 1].0 = bounds[i - 1].0.max(bounds[i].0);
-    }
+fn propagate_bounds(bounds: &mut [DiscountBounds]) -> Result<()> {
+    DiscountBounds::propagate_monotone(bounds)
 }
 
 // Apply an optional parallel shift to a legal-bounds-clamped external zero rate.
@@ -406,8 +409,8 @@ struct DeliverySolver<'a> {
     cfg: &'a AmericanFitConfig,
     selection: &'a [ResolvedQuoteSelection],
     anchor: Option<Anchor<'a>>,
-    initial_bounds: &'a [(f64, f64)],
-    bounds: Vec<(f64, f64)>,
+    initial_bounds: &'a [DiscountBounds],
+    bounds: Vec<DiscountBounds>,
     calendar_limit: Option<CalendarLimit>,
     deliveries: Vec<SolvedDelivery>,
 }
@@ -494,7 +497,7 @@ impl DeliverySolver<'_> {
         let remaining = self.remaining_config(group, spent)?;
         // Free only this delivery. The other fitted discounts still
         // constrain it on both sides, including interleaved expiries.
-        self.release_bounds(group.expiries());
+        self.release_bounds(group.expiries())?;
         let (delivery, _) = self.solve_group_with(group, &remaining, fixed_curve_shift, spent)?;
         Ok(delivery)
     }
@@ -530,9 +533,9 @@ impl DeliverySolver<'_> {
     ) -> Result<(SolvedDelivery, Vec<SolvedDiscount>)> {
         let indices = group.expiries();
         let local = self.chain.delivery_block(group.id());
-        let initial = delivery_carry(self.raw, &local, indices);
+        let initial = delivery_carry(self.raw, &local, indices)?;
         let select: Vec<_> = indices.iter().map(|&j| self.selection[j]).collect();
-        let limits: Vec<(f64, f64)> = indices.iter().map(|&j| self.bounds[j]).collect();
+        let limits: Vec<DiscountBounds> = indices.iter().map(|&j| self.bounds[j]).collect();
         let probe = Probe::fit(
             &local,
             &initial,
@@ -558,9 +561,13 @@ impl DeliverySolver<'_> {
             .d
             .iter()
             .zip(limits)
-            .map(|(&dj, (lo, hi))| SolvedDiscount { d: dj, lo, hi })
+            .map(|(&dj, b)| SolvedDiscount {
+                d: dj,
+                lo: b.lo(),
+                hi: b.hi(),
+            })
             .collect();
-        self.pin_bounds(indices, &carry.d);
+        self.pin_bounds(indices, &carry.d)?;
         Ok((
             SolvedDelivery {
                 group: group.id(),
@@ -573,22 +580,24 @@ impl DeliverySolver<'_> {
         ))
     }
 
-    fn release_bounds(&mut self, indices: &[usize]) {
+    fn release_bounds(&mut self, indices: &[usize]) -> Result<()> {
         for &j in indices {
             self.bounds[j] = self.initial_bounds[j];
         }
         if !self.cfg.allow_negative_rates {
-            propagate_bounds(&mut self.bounds);
+            propagate_bounds(&mut self.bounds)?;
         }
+        Ok(())
     }
 
-    fn pin_bounds(&mut self, indices: &[usize], discounts: &[f64]) {
+    fn pin_bounds(&mut self, indices: &[usize], discounts: &[f64]) -> Result<()> {
         for (&j, &d) in indices.iter().zip(discounts) {
-            self.bounds[j] = (d, d);
+            self.bounds[j] = DiscountBounds::point(d)?;
         }
         if !self.cfg.allow_negative_rates {
-            propagate_bounds(&mut self.bounds);
+            propagate_bounds(&mut self.bounds)?;
         }
+        Ok(())
     }
 
     // A later solve can tighten an earlier delivery's tolerance. Check
@@ -725,7 +734,7 @@ struct FuturesBlock<'a> {
     probe: Probe<'a>,
     cfg: &'a AmericanFitConfig,
     selection: &'a [ResolvedQuoteSelection],
-    bounds: Vec<(f64, f64)>,
+    bounds: Vec<DiscountBounds>,
     options: BlockOptions<'a>,
     selected: Vec<bool>,
     pilot: Candidate,
@@ -738,7 +747,7 @@ impl<'a> FuturesBlock<'a> {
         probe: Probe<'a>,
         cfg: &'a AmericanFitConfig,
         selection: &'a [ResolvedQuoteSelection],
-        mut bounds: Vec<(f64, f64)>,
+        mut bounds: Vec<DiscountBounds>,
         options: BlockOptions<'a>,
     ) -> Result<Self> {
         let chain = probe.chain;
@@ -748,7 +757,7 @@ impl<'a> FuturesBlock<'a> {
             cfg,
             options.fixed_curve_shift,
             &mut bounds,
-        );
+        )?;
         let selected = chain.selected_rows(&probe.carry.f, cfg.quote_selection);
         let pilot = Candidate::new(
             probe.solution(),
@@ -894,14 +903,13 @@ fn pin_unpaired_published_discounts(
     initial_discounts: &[f64],
     cfg: &AmericanFitConfig,
     fixed_curve_shift: Option<f64>,
-    bounds: &mut [(f64, f64)],
-) {
+    bounds: &mut [DiscountBounds],
+) -> Result<()> {
     for (j, e) in chain.expiries.iter().enumerate() {
         let paired = chain.pairs[j]
             .iter()
             .any(|p| chain.has_parity_pair(&chain.rows[p.call]));
         if e.public_forward.is_some() && !paired {
-            let (lo, hi) = bounds[j];
             let target = match (chain.rate_curve.as_ref(), fixed_curve_shift) {
                 (Some(curve), Some(shift)) => {
                     let rate_bounds = cfg.rate_bounds(chain.spec, true);
@@ -910,13 +918,14 @@ fn pin_unpaired_published_discounts(
                 }
                 _ => initial_discounts[j],
             };
-            let fixed = target.clamp(lo, hi);
-            bounds[j] = (fixed, fixed);
+            let fixed = bounds[j].clamp(target);
+            bounds[j] = DiscountBounds::point(fixed)?;
             if !cfg.allow_negative_rates {
-                propagate_bounds(bounds);
+                propagate_bounds(bounds)?;
             }
         }
     }
+    Ok(())
 }
 
 struct Trial {
@@ -1252,7 +1261,7 @@ impl Trust {
     }
 }
 
-fn delivery_carry(carry: &Carry, local: &PreparedChain<'_>, indices: &[usize]) -> Carry {
+fn delivery_carry(carry: &Carry, local: &PreparedChain<'_>, indices: &[usize]) -> Result<Carry> {
     let select = |values: &[f64]| indices.iter().map(|&j| values[j]).collect();
     ForwardCurve {
         spec: carry.spec,

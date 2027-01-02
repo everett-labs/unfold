@@ -67,6 +67,7 @@ use crate::ir::spline::ExpirySpline;
 use crate::pricing::american::TreeMarket;
 use crate::pricing::calendar::CalendarPricers;
 use crate::pricing::calendar::violations;
+use crate::pricing::carry::DiscountBounds;
 use crate::pricing::carry::MIN_PUBLISHED_DIVIDEND_RATIO;
 use crate::pricing::carry::RATE_DEADBAND;
 use crate::pricing::carry::carry_caps;
@@ -344,7 +345,7 @@ impl<'a> Step<'a> {
             && anchor == Some(SpotAnchor::Anchored)
             && !has_rate_curve
             && monotone
-            && self.bounds.iter().any(|(lo, hi)| lo != hi);
+            && self.bounds.iter().any(|b| !b.is_fixed());
         let slope = if regularize_term {
             SlopeRegime::LogTerm
         } else if joint {
@@ -461,19 +462,19 @@ impl<'a> Step<'a> {
 
         // Keep slope weights fixed throughout a stage, even when a
         // selection step crosses the cash publication threshold.
-        let (lo, hi) = self.bounds[j];
-        let dd = if lo == hi && lo == at.d[j] {
+        let bounds = self.bounds[j];
+        let dd = if bounds.is_fixed() && bounds.lo() == at.d[j] {
             Row::default()
-        } else if lo == hi {
-            Row::fixed_step(lo - at.d[j])
+        } else if bounds.is_fixed() {
+            Row::fixed_step(bounds.lo() - at.d[j])
         } else {
             let scale = tick / f;
             self.model.free(qp, CarryVar::Discount(j), scale)
         };
         let d = Row::constant(at.d[j]) + dd.clone();
         if d.has_terms() {
-            qp.le(Row::constant(lo), d.clone());
-            qp.le(d.clone(), Row::constant(hi));
+            qp.le(Row::constant(bounds.lo()), d.clone());
+            qp.le(d.clone(), Row::constant(bounds.hi()));
         }
         if j > 0 && monotone && (d.has_terms() || state.prev.has_terms()) {
             qp.le(d.clone(), state.prev.clone());
@@ -484,7 +485,7 @@ impl<'a> Step<'a> {
         let dt = if log_slopes { t - state.time } else { horizon };
         // Project onto feasible discounts. A common basis cancels from
         // differences of adjacent log slopes.
-        let target = reference.map_or(1., |curve| curve.discount(t).clamp(lo, hi));
+        let target = reference.map_or(1., |curve| bounds.clamp(curve.discount(t)));
         let ref_d = target.min(state.prev_ref);
         let projected = target > state.prev_ref;
         let ref_slope = log_ratio(ref_d, state.prev_ref) / dt;
@@ -806,13 +807,14 @@ impl<'a> Step<'a> {
         let chain = self.probe.chain;
         let base = self.probe.carry;
         let monotone = !self.cfg.allow_negative_rates;
-        let (lo, hi) = self.cfg.discount_bounds(chain.spec, t, true);
-        let radius = 0.5 * (hi - lo);
-        if chain.rate_curve.is_some()
-            || !monotone
-            || chain.expiries[j].public_forward.is_none()
-            || radius <= 0.
-        {
+        if chain.rate_curve.is_some() || !monotone || chain.expiries[j].public_forward.is_none() {
+            return;
+        }
+        let Ok(bounds) = self.cfg.discount_bounds(chain.spec, t, true) else {
+            return;
+        };
+        let radius = 0.5 * bounds.width();
+        if radius <= 0. {
             return;
         }
         let local_tick = self.expiry_min_tick(j).unwrap_or(f64::INFINITY);
@@ -827,7 +829,7 @@ impl<'a> Step<'a> {
             })
             .sum::<f64>();
         qp.penalty(
-            (d.clone() - Row::constant(lo.midpoint(hi))) * (1. / radius),
+            (d.clone() - Row::constant(bounds.midpoint())) * (1. / radius),
             0.01 / t.powi(3).max(0.005) / (1. + information.powi(2)),
         );
     }
@@ -2320,7 +2322,7 @@ impl DecodedCarry {
         at: Option<&Carry>,
         spot_times: Option<&[f64]>,
         monotone: bool,
-        bounds: &[(f64, f64)],
+        bounds: &[DiscountBounds],
     ) -> Result<Self> {
         const TOL: f64 = 1e-4;
         let valid = |x: f64| x.is_finite() && x > 0.;
@@ -2328,24 +2330,27 @@ impl DecodedCarry {
             bail!(UnfoldError::solver_failure("invalid spot"));
         }
         let cash_tol = TOL * self.spot;
-        let (mut previous, mut raw_previous) = (1., 1.);
+        let (mut previous, mut raw_previous) = (1.0_f64, 1.0_f64);
         let (mut total, mut accepted_total) = (0., 0.);
         for (j, d) in self.discount.iter_mut().enumerate() {
             let f = &mut self.forward[j];
             if !valid(*f) || !valid(*d) {
                 bail!(UnfoldError::solver_failure("invalid carry level"));
             }
-            let (lo, hi) = bounds[j];
-            let upper = if monotone { hi.min(previous) } else { hi };
-            if lo > upper
-                || *d < lo - TOL
-                || *d > upper + TOL
-                || monotone && *d > raw_previous + TOL
+            let limit = if monotone {
+                bounds[j]
+                    .with_upper_cap(previous)
+                    .ok_or_else(|| UnfoldError::solver_failure("discount outside bounds"))?
+            } else {
+                bounds[j]
+            };
+            if !limit.contains_within(*d, TOL)
+                || monotone && *d > raw_previous + TOL * raw_previous.max(1.)
             {
                 bail!(UnfoldError::solver_failure("discount outside bounds"));
             }
             raw_previous = *d;
-            *d = d.clamp(lo, upper);
+            *d = limit.clamp(*d);
             previous = *d;
             let Some(times) = spot_times else { continue };
             let (ac, hc) = carry_caps(times[j]);

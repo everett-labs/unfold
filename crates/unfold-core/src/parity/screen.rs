@@ -29,6 +29,7 @@ use crate::parity::estimate::american_seed_with_plateaus;
 use crate::parity::estimate::plateaus as detect_plateaus;
 use crate::pricing::carry::ExercisePlateau;
 use crate::support::error::Result;
+use crate::support::error::ResultContextExt;
 
 /// Pre-screened chain, initial carry curve, and exercise-plateau windows for direct American fits.
 pub(crate) struct ScreenedCarry<'a> {
@@ -64,16 +65,17 @@ fn screen_american<'a>(
     // under explicit OTM selection. Unpaired asks must not bias that seed.
     let otm = quote_selection == QuoteSelection::OtmOnly;
     let eligible = |i: usize| !otm || chain.has_parity_pair(&chain.rows[i]);
-    let mut book = screened(chain.clone(), cfg, eligible);
+    let mut book = screened(chain.clone(), cfg, eligible)?;
     if book.spec.is_american() && !book.spec.is_futures() && book.expiries.len() > 1 {
-        book.spot_ref = book.spot_ref.filter(|&s| {
-            // Unpaired ITM quotes can refute spot even when excluded from parity.
-            if otm {
-                !exercise_refutes(&screened(chain.clone(), cfg, |_| true), s)
-            } else {
-                !exercise_refutes(&book, s)
-            }
-        });
+        let spot_ref = book.spot_ref;
+        let refuted = match spot_ref {
+            Some(s) if otm => exercise_refutes(&screened(chain.clone(), cfg, |_| true)?, s),
+            Some(s) => exercise_refutes(&book, s),
+            None => false,
+        };
+        if refuted {
+            book.spot_ref = None;
+        }
     }
     let (mut carry, mut plateaus) = american_seed_with_plateaus(&book, cfg, otm, None)?;
     // Each broken pair can exclude an ask that shielded another bid.
@@ -82,7 +84,7 @@ fn screen_american<'a>(
         let mut pairs = count(&book);
         loop {
             let selected = book.selected_rows(&carry.f, quote_selection);
-            book = screened(book, cfg, |i| selected[i]);
+            book = screened(book, cfg, |i| selected[i])?;
             let remaining = count(&book);
             if remaining == pairs {
                 if book.spec.is_american()
@@ -130,9 +132,12 @@ fn screened<'a>(
     mut book: PreparedChain<'a>,
     cfg: &CarryConfig,
     eligible: impl Fn(usize) -> bool,
-) -> PreparedChain<'a> {
+) -> Result<PreparedChain<'a>> {
     for (j, e) in book.expiries.iter().enumerate() {
-        let (_, max_d) = cfg.discount_bounds(book.spec, e.maturity, e.public_forward.is_some());
+        let max_d = cfg
+            .discount_bounds(book.spec, e.maturity, e.public_forward.is_some())
+            .at_expiries([e.input_index])?
+            .hi();
         let slope_bound = max_d.max(1.);
         let rows = e.rows.clone().filter(|&i| eligible(i)).collect::<Vec<_>>();
         let futures = book.spec.is_futures();
@@ -209,7 +214,7 @@ fn screened<'a>(
         }
         book.pairs[j].retain(|p| book.rows[p.call].opposite.is_some());
     }
-    book
+    Ok(book)
 }
 
 // Symmetric counterpart to `impossible_bid`: a single rich bid cannot establish

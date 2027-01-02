@@ -30,6 +30,7 @@ use crate::parity::pairs::ParitySlice;
 use crate::parity::pairs::active_pairs;
 use crate::parity::pairs::slice_tick;
 use crate::parity::sparse::ConstraintRows;
+use crate::pricing::carry::DiscountBounds;
 use crate::support::error::Result;
 use crate::support::error::SolverStatus;
 use crate::support::error::UnfoldError;
@@ -86,6 +87,15 @@ impl Program {
     }
 
     pub(super) fn solve(&self, stage: &str, q: &[f64]) -> Result<Vec<f64>> {
+        if !self.p.nzval.iter().all(|v| v.is_finite())
+            || !q.iter().all(|v| v.is_finite())
+            || !self.a.nzval.iter().all(|v| v.is_finite())
+            || !self.b.iter().all(|v| v.is_finite())
+        {
+            bail!(UnfoldError::solver_failure(format!(
+                "non-finite {stage} QP data"
+            )));
+        }
         let settings = DefaultSettingsBuilder::default()
             .verbose(false)
             .tol_gap_abs(1e-10)
@@ -132,7 +142,7 @@ fn checked_status(
 
 /// Minimize the largest reliability-weighted interval violation. Widening
 /// both legs by one tick widens their difference by the sum of their ticks.
-fn minimax_conflict(pairs: &[Interval], (d_min, d_max): (f64, f64)) -> Result<f64> {
+fn minimax_conflict(pairs: &[Interval], bounds: DiscountBounds) -> Result<f64> {
     const PREPAID: usize = 0;
     const DISCOUNT: usize = 1;
     const EPSILON: usize = 2;
@@ -163,8 +173,8 @@ fn minimax_conflict(pairs: &[Interval], (d_min, d_max): (f64, f64)) -> Result<f6
         }
     }
     constraints.push_inequality([(PREPAID, -1.0)], 0.0);
-    constraints.push_inequality([(DISCOUNT, -1.0)], -d_min);
-    constraints.push_inequality([(DISCOUNT, 1.0)], d_max);
+    constraints.push_inequality([(DISCOUNT, -1.0)], -bounds.lo());
+    constraints.push_inequality([(DISCOUNT, 1.0)], bounds.hi());
     constraints.push_inequality([(EPSILON, -1.0)], 0.0);
 
     let lp = Program::new(CscMatrix::zeros((3, 3)), constraints);
@@ -399,5 +409,31 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn program_solve_rejects_nonfinite_qp_data_before_clarabel() {
+        use clarabel::algebra::CscMatrix;
+
+        use crate::parity::qp::Constraints;
+        use crate::parity::qp::Program;
+
+        let build = |p_val: f64, a_val: f64, rhs: f64| {
+            let p = CscMatrix::new(1, 1, vec![0, 1], vec![0], vec![p_val]);
+            let mut rows = Constraints::with_capacity(1, 1, 1);
+            rows.push_inequality([(0, a_val)], rhs);
+            Program::new(p, rows)
+        };
+        assert!(build(2.0, 1.0, 1.0).solve("clean", &[-2.0]).is_ok());
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for res in [
+                build(bad, 1.0, 1.0).solve("bad P", &[-2.0]),
+                build(2.0, bad, 1.0).solve("bad A", &[-2.0]),
+                build(2.0, 1.0, bad).solve("bad b", &[-2.0]),
+                build(2.0, 1.0, 1.0).solve("bad q", &[bad]),
+            ] {
+                assert_eq!(res.unwrap_err().kind(), ErrorKind::SolverFailure);
+            }
+        }
     }
 }

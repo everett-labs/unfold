@@ -245,6 +245,9 @@ fn expiry(surface: &Surface, index: usize) -> unfold_core::Result<Expiry<'_>> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::from_value;
+    use serde_json::json;
+    use serde_json::to_value;
     use unfold_core::ContractSpec;
     use unfold_core::DeltaBasis::DiscountedForward;
     use unfold_core::DeltaBasis::Forward;
@@ -411,9 +414,17 @@ mod tests {
             Quote::call(0.6, 0.163, 0.165),
             Quote::put(0.6, 0.263, 0.265),
         ];
-        let expiry = ExpiryQuotes::new(1e-309, quotes);
+        let expiry = ExpiryQuotes::new(1e-9, quotes);
         let chain = OptionChain::new(ContractSpec::linear_spot(European), 0.001, vec![expiry]);
-        let surface = unfold(&chain)?.surface;
+        let fitted = unfold(&chain)?.surface;
+        let mut payload = to_value(fitted.to_snapshot()).unwrap();
+        let row = &mut payload["expiries"][0];
+        let forward = row["forward"].clone();
+        row["maturity"] = json!(1e-309);
+        row["discount_factor"] = json!(1.0);
+        row["prepaid_forward"] = forward.clone();
+        payload["spot"] = forward;
+        let surface = Surface::from_snapshot(from_value(payload).unwrap())?;
         let e = surface.expiry(0).unwrap();
         let k = 0.5;
         let iv = e.iv(k)?.unwrap();

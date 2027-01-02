@@ -50,7 +50,7 @@ pub(super) fn fit(
     let cols = problem.columns();
     if !spec.is_futures() || chain.calendar.pairs().is_empty() {
         let solution = problem.solve_step(None)?;
-        let mut estimates = cols.estimates(&solution, data);
+        let mut estimates = cols.estimates(&solution, data)?;
         // Use the exact equality target at exercise boundaries, where even
         // roundoff in spot can change whether a bid survives.
         if let Some(spot) = data.fixed_spot {
@@ -67,7 +67,7 @@ pub(super) fn fit(
             failed = state.update(cols, &solution);
         }
         if failed.is_empty() {
-            return Ok(cols.estimates(&solution, data));
+            return cols.estimates(&solution, data);
         }
     }
     exn::bail!(
@@ -109,13 +109,12 @@ impl<'a> SharedForwardState<'a> {
                 .iter()
                 .enumerate()
                 .map(|(j, &t)| {
-                    chain.rate_curve.as_ref().map_or_else(
+                    let bounds = data.slices[j].discount_bounds;
+                    let raw = chain.rate_curve.as_ref().map_or_else(
                         || futures_discount_prior(chain.spec, t),
-                        |curve| {
-                            let (lo, hi) = data.slices[j].discount_bounds;
-                            curve.discount(t).clamp(lo, hi)
-                        },
-                    )
+                        |curve| curve.discount(t),
+                    );
+                    bounds.clamp(raw)
                 })
                 .collect(),
         }
@@ -126,13 +125,15 @@ impl<'a> SharedForwardState<'a> {
         for &DeliveryForward { group, forward: f } in &self.deliveries {
             let j = group.first_expiry();
             for &k in group.tail_expiries() {
-                let ratio = self.discounts[j] / self.discounts[k];
+                let (dj, dk) = (self.discounts[j], self.discounts[k]);
+                let scale = dj.max(dk);
+                let (wj, wk) = (dk / scale, dj / scale);
                 rows.push_equality(
                     [
-                        (cols.prepaid(j), 1.0),
-                        (cols.discount(j), -f),
-                        (cols.prepaid(k), -ratio),
-                        (cols.discount(k), ratio * f),
+                        (cols.prepaid(j), wj),
+                        (cols.discount(j), -wj * f),
+                        (cols.prepaid(k), -wk),
+                        (cols.discount(k), wk * f),
                     ],
                     0.0,
                 );
@@ -280,19 +281,29 @@ impl Columns {
             .collect()
     }
 
-    fn estimates(self, solution: &[f64], data: &ParityData) -> LinearCarry {
+    fn estimates(self, solution: &[f64], data: &ParityData) -> Result<LinearCarry> {
+        const BOUND_TOL: f64 = 1e-6;
         let spot = solution[self.spot()] * data.spot_scale;
         let dividend_steps = self.steps(solution, data.spot_scale);
-        LinearCarry {
+        let mut discounts = Vec::with_capacity(self.expiries);
+        for j in 0..self.expiries {
+            let d = solution[self.discount(j)];
+            let bounds = data.slices[j].discount_bounds;
+            if !bounds.contains_within(d, BOUND_TOL) {
+                exn::bail!(UnfoldError::solver_failure(
+                    "carry QP discount outside bounds"
+                ));
+            }
+            discounts.push(bounds.clamp(d));
+        }
+        Ok(LinearCarry {
             prepaid: (0..self.expiries)
                 .map(|j| solution[self.prepaid(j)] * data.prepaid_scale(j))
                 .collect(),
-            discounts: (0..self.expiries)
-                .map(|j| solution[self.discount(j)])
-                .collect(),
+            discounts,
             spot,
             dividend_steps,
-        }
+        })
     }
 }
 
@@ -363,18 +374,18 @@ impl RatePrior {
         let mut expiries = Vec::with_capacity(n);
         let mut votes = [0usize; 2];
         for (j, &t) in times.iter().enumerate() {
-            let (lo, hi) = data.slices[j].discount_bounds;
+            let bounds = data.slices[j].discount_bounds;
             let (min_r, max_r) =
                 cfg.rate_bounds(chain.spec, chain.expiries[j].public_forward.is_some());
             let z = curve.zero_rate(t).clamp(min_r, max_r);
-            let target = (-z * t).exp().clamp(lo, hi);
+            let target = bounds.clamp((-z * t).exp());
             let basis_coeff = RATE_DEADBAND * t * target;
             let deadband = basis_coeff.max(1e-6);
             let [info_d, s_ky] = centered[j];
             let info_rate = (info_d * basis_coeff * basis_coeff).min(1e12);
             if info_rate > 1.0 && info_d > 0.0 {
                 let d_hat = -s_ky / info_d;
-                if d_hat > lo && d_hat < hi {
+                if d_hat > bounds.lo() && d_hat < bounds.hi() {
                     let gap = -d_hat.ln() / t - z;
                     if gap.abs() > RATE_DEADBAND {
                         votes[usize::from(gap > 0.0)] += 1;
@@ -869,7 +880,6 @@ impl Objective {
                     let prior = (-0.03 * t).exp();
                     if spec.is_american() {
                         let slice = &data.slices[j];
-                        let (lo, hi) = slice.discount_bounds;
                         let information = slice
                             .pairs
                             .iter()
@@ -880,7 +890,7 @@ impl Objective {
                         } else {
                             1e-3 + 5. / (1. + information.powi(2))
                         };
-                        (prior.clamp(lo, hi), weight)
+                        (slice.discount_bounds.clamp(prior), weight)
                     } else {
                         (prior, 1e-3)
                     }
@@ -998,9 +1008,9 @@ fn curve_constraints(
         let a = cols.prepaid(j);
         let d = cols.discount(j);
         let h = cols.dividends(j);
-        let (lower, upper) = data.slices[j].discount_bounds;
-        rows.push_inequality([(d, -1.0)], -lower);
-        rows.push_inequality([(d, 1.0)], upper);
+        let bounds = data.slices[j].discount_bounds;
+        rows.push_inequality([(d, -1.0)], -bounds.lo());
+        rows.push_inequality([(d, 1.0)], bounds.hi());
         rows.push_inequality([(a, -1.0)], -prices.floor());
 
         // H starts at zero and cannot decrease or exceed the dividend cap.

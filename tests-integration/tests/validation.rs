@@ -38,6 +38,7 @@ use unfold_core::OptionKind::Call;
 use unfold_core::PremiumStyle::FuturesStyle;
 use unfold_core::PremiumStyle::Upfront;
 use unfold_core::Quote;
+use unfold_core::RatePoint;
 use unfold_core::Result;
 use unfold_core::SettlementKind::Inverse;
 use unfold_core::SettlementKind::Linear;
@@ -651,4 +652,99 @@ fn contract_spec_rejects_obsolete_quote_policy() {
     assert!(spec.get("quote_side").is_none());
     spec["quote_side"] = "otm".into();
     assert!(serde_json::from_value::<ContractSpec>(spec).is_err());
+}
+
+#[test]
+fn maturity_and_rate_time_domain_enforced_at_ingress() {
+    let make_chain = |maturity: f64| {
+        let quotes = vec![
+            Quote::call(95.0, 6.0, 6.2),
+            Quote::put(95.0, 1.0, 1.2),
+            Quote::call(100.0, 2.5, 2.7),
+            Quote::put(100.0, 2.5, 2.7),
+            Quote::call(105.0, 1.0, 1.2),
+            Quote::put(105.0, 6.0, 6.2),
+        ];
+        OptionChain::new(
+            ContractSpec::linear_spot(European),
+            0.05,
+            vec![ExpiryQuotes::new(maturity, quotes)],
+        )
+    };
+
+    // Positive boundaries: 1e-9 years and 1000 years (with negative rates and |r*T| <= 50)
+    // must validate and never panic or leak non-finite zero rates.
+    let mut long_cfg = FitConfig::default();
+    long_cfg.carry.allow_negative_rates = true;
+    long_cfg.carry.max_rate = 0.05;
+    for (maturity, cfg) in [(1e-9, FitConfig::default()), (1_000.0, long_cfg.clone())] {
+        let chain = make_chain(maturity);
+        chain.validate().unwrap();
+        let fit = unfold_with(&chain, &cfg).unwrap();
+        let carry = fit.surface.carry();
+        assert!(carry.zero_rates().unwrap().iter().all(|r| r.is_finite()));
+        assert!(
+            carry
+                .implied_yields()
+                .unwrap()
+                .iter()
+                .all(|q| q.is_finite())
+        );
+    }
+
+    // Negative maturity boundaries: below 1e-9 or above 1000 years rejected at ingress.
+    for bad_maturity in [1e-10, 1e-308, 1_000.1, 1e100] {
+        let chain = make_chain(bad_maturity);
+        assert_eq!(
+            chain.validate().unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            unfold_with(&chain, &long_cfg).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+
+    // Rate-curve node or extrapolated expiry exceeding |r*T| > 50 or maturity bounds rejected at
+    // ingress.
+    for (maturity, node) in [
+        (2.0, RatePoint::new(0.1, -30.0)),
+        (1.0, RatePoint::new(1.0, 51.0)),
+        (1.0, RatePoint::new(1e-10, 0.05)),
+        (1.0, RatePoint::new(1_000.1, 0.01)),
+    ] {
+        let mut bad_curve = make_chain(maturity);
+        bad_curve.rate_curve = vec![node];
+        assert_eq!(
+            bad_curve.validate().unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            unfold_with(&bad_curve, &long_cfg).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+
+    // carry.max_rate * maturity > 50 rejected cleanly as InvalidInput for linear upfront,
+    // while inverse contracts ignore max_rate and keep confidence diagnostics intact.
+    let mut high_rate_cfg = FitConfig::default();
+    high_rate_cfg.carry.max_rate = 60.0;
+    assert_eq!(
+        unfold_with(&make_chain(1.0), &high_rate_cfg)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    let mut inv_expiry = ExpiryQuotes::new(
+        500.0,
+        vec![
+            Quote::put(90.0, 0.04, 0.05),
+            Quote::call(100.0, 0.10, 0.11),
+            Quote::put(100.0, 0.10, 0.11),
+            Quote::call(110.0, 0.04, 0.05),
+        ],
+    );
+    inv_expiry.public_forward = Some(100.0);
+    let inv_chain = OptionChain::new(ContractSpec::inverse_spot(), 1e-4, vec![inv_expiry]);
+    assert!(unfold_with(&inv_chain, &FitConfig::default()).is_ok());
 }

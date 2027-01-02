@@ -294,7 +294,7 @@ fn impossible_one_sided_asks_cannot_remove_their_bid_witnesses() -> Result<()> {
                 .map(|&k| Quote::call(k, 101. - k, 101.02 - k)),
         );
         let data = input(Upfront, 0.01, quotes);
-        let book = screened(data.prepare()?, &CarryConfig::default(), |_| true);
+        let book = screened(data.prepare()?, &CarryConfig::default(), |_| true)?;
         assert!(book.rows[..2].iter().all(|r| r.ask.is_none() == (n == 2)));
         if n == 2 {
             assert!(book.rows[2..].iter().all(|r| r.raw_spread().is_some()));

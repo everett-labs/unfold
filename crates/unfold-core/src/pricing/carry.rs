@@ -81,6 +81,27 @@ pub(crate) fn fill_missing_forwards(
     Ok(())
 }
 
+/// Validate that a maturity lies within `[MIN_MATURITY, MAX_MATURITY]`.
+pub(crate) fn validate_maturity(field: &str, maturity: f64) -> Result<()> {
+    if !maturity.is_finite() || !(MIN_MATURITY..=MAX_MATURITY).contains(&maturity) {
+        bail!(UnfoldError::invalid_input(format!(
+            "{field} must be finite and in {MIN_MATURITY:e}..={MAX_MATURITY}, got {maturity}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate that an annualized rate-maturity exponent lies within `[-MAX_ABS_RATE_TIME,
+/// MAX_ABS_RATE_TIME]`.
+pub(crate) fn validate_rate_time(field: &str, rate_time: f64) -> Result<()> {
+    if !rate_time.is_finite() || rate_time.abs() > MAX_ABS_RATE_TIME {
+        bail!(UnfoldError::invalid_input(format!(
+            "{field} rate-maturity product must be finite with |r * T| <= {MAX_ABS_RATE_TIME}, got {rate_time}"
+        )));
+    }
+    Ok(())
+}
+
 /// Built-in annualized rate deadband and Huber scale (25 bp) for external rate curves.
 pub(crate) const RATE_DEADBAND: f64 = 0.0025;
 
@@ -95,7 +116,7 @@ pub(crate) fn rate_bounds(
     spec: ContractSpec,
     published: bool,
 ) -> (f64, f64) {
-    if spec.is_futures_style_margin() {
+    if spec.is_futures_style_margin() || spec.is_inverse() {
         return (0.0, 0.0);
     }
     let max_rate = if spec.is_futures() && published {
@@ -106,18 +127,150 @@ pub(crate) fn rate_bounds(
     (min_rate, max_rate)
 }
 
-/// Discount interval implied by the same zero-rate limits.
-pub(crate) fn discount_bounds((min_rate, max_rate): (f64, f64), t: f64) -> (f64, f64) {
-    if min_rate == 0.0 && max_rate == 0.0 {
-        return (1.0, 1.0);
+/// Validated strictly positive, finite discount-factor interval `[lo, hi]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct DiscountBounds {
+    lo: f64,
+    hi: f64,
+}
+
+impl DiscountBounds {
+    /// Construct validated discount bounds from a zero-rate interval `(min_rate, max_rate)` at
+    /// maturity `t`.
+    pub(crate) fn try_new((min_rate, max_rate): (f64, f64), t: f64) -> Result<Self> {
+        validate_maturity("maturity", t)?;
+        if !min_rate.is_finite() || !max_rate.is_finite() || min_rate > max_rate {
+            bail!(UnfoldError::invalid_input(format!(
+                "invalid zero-rate bounds [{min_rate}, {max_rate}]"
+            )));
+        }
+        if min_rate == 0.0 && max_rate == 0.0 {
+            return Ok(Self { lo: 1.0, hi: 1.0 });
+        }
+        let lo_exp = -max_rate * t;
+        let hi_exp = -min_rate * t;
+        validate_rate_time("carry.max_rate", lo_exp)?;
+        validate_rate_time("carry.min_rate", hi_exp)?;
+        let lo = lo_exp.exp();
+        let hi = if min_rate == 0.0 { 1.0 } else { hi_exp.exp() };
+        debug_assert!(lo.is_finite() && hi.is_finite() && lo > 0.0 && lo <= hi);
+        Ok(Self { lo, hi })
     }
-    let d_lo = (-max_rate * t).exp();
-    let d_hi = if min_rate == 0.0 {
-        1.0
-    } else {
-        (-min_rate * t).exp()
-    };
-    (d_lo, d_hi)
+
+    /// Construct a singleton bound `[d, d]` for a finite positive discount factor.
+    pub(crate) fn point(d: f64) -> Result<Self> {
+        if !d.is_finite() || d <= 0.0 {
+            bail!(UnfoldError::solver_failure(format!(
+                "discount factor must be finite and positive, got {d}"
+            )));
+        }
+        Ok(Self { lo: d, hi: d })
+    }
+
+    /// Order two finite positive endpoints into a valid interval, returning `None` if either is
+    /// non-finite or non-positive.
+    pub(crate) fn ordered(a: f64, b: f64) -> Option<Self> {
+        if !(a.is_finite() && b.is_finite() && a > 0.0 && b > 0.0) {
+            return None;
+        }
+        Some(if a <= b {
+            Self { lo: a, hi: b }
+        } else {
+            Self { lo: b, hi: a }
+        })
+    }
+
+    #[inline]
+    pub(crate) fn lo(self) -> f64 {
+        self.lo
+    }
+
+    #[inline]
+    pub(crate) fn hi(self) -> f64 {
+        self.hi
+    }
+
+    #[inline]
+    pub(crate) fn width(self) -> f64 {
+        self.hi - self.lo
+    }
+
+    #[inline]
+    pub(crate) fn midpoint(self) -> f64 {
+        self.lo.midpoint(self.hi)
+    }
+
+    #[inline]
+    pub(crate) fn is_fixed(self) -> bool {
+        self.lo == self.hi
+    }
+
+    #[inline]
+    pub(crate) fn contains(self, d: f64) -> bool {
+        d >= self.lo && d <= self.hi
+    }
+
+    /// Check whether `d` lies within `[lo, hi]` up to `tol` scaled by `bound.max(1.0)`.
+    #[inline]
+    pub(crate) fn contains_within(self, d: f64, tol: f64) -> bool {
+        d.is_finite()
+            && d >= self.lo - tol * self.lo.max(1.0)
+            && d <= self.hi + tol * self.hi.max(1.0)
+    }
+
+    /// Clamp `d` into `[lo, hi]`, preserving `NaN` instead of panicking.
+    #[inline]
+    pub(crate) fn clamp(self, d: f64) -> f64 {
+        if d.is_nan() {
+            d
+        } else if d < self.lo {
+            self.lo
+        } else if d > self.hi {
+            self.hi
+        } else {
+            d
+        }
+    }
+
+    /// Cap the upper bound by `cap`, returning `None` if non-finite or if the interval becomes
+    /// empty.
+    #[inline]
+    pub(crate) fn with_upper_cap(self, cap: f64) -> Option<Self> {
+        if !cap.is_finite() {
+            return None;
+        }
+        let hi = self.hi.min(cap);
+        (self.lo <= hi).then_some(Self { lo: self.lo, hi })
+    }
+
+    /// Raise the lower bound by `floor`, returning `None` if non-finite or if the interval becomes
+    /// empty.
+    #[inline]
+    pub(crate) fn with_lower_floor(self, floor: f64) -> Option<Self> {
+        if !floor.is_finite() {
+            return None;
+        }
+        let lo = self.lo.max(floor);
+        (lo <= self.hi).then_some(Self { lo, hi: self.hi })
+    }
+
+    /// Propagate non-increasing discount monotonicity across maturities without inverting any
+    /// bound.
+    pub(crate) fn propagate_monotone(bounds: &mut [Self]) -> Result<()> {
+        for i in 1..bounds.len() {
+            let cap = bounds[i - 1].hi;
+            bounds[i] = bounds[i].with_upper_cap(cap).ok_or_else(|| {
+                UnfoldError::solver_failure("incompatible monotone discount bounds")
+            })?;
+        }
+        for i in (1..bounds.len()).rev() {
+            let floor = bounds[i].lo;
+            bounds[i - 1] = bounds[i - 1].with_lower_floor(floor).ok_or_else(|| {
+                UnfoldError::solver_failure("incompatible monotone discount bounds")
+            })?;
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn dividend_cap(t: f64) -> f64 {
@@ -188,7 +341,7 @@ pub(crate) fn linear_curve(
         .iter()
         .map(|e| e.delivery.map(str::to_owned))
         .collect();
-    Ok(ForwardCurve {
+    ForwardCurve {
         spec,
         calendar: chain.calendar.clone(),
         expiries,
@@ -196,7 +349,7 @@ pub(crate) fn linear_curve(
         forwards,
         sources,
     }
-    .linear(deliveries, discounts, prepaid, underlying))
+    .linear(deliveries, discounts, prepaid, underlying)
 }
 
 pub(crate) enum LinearUnderlying {
@@ -218,7 +371,7 @@ pub(crate) struct ForwardCurve {
 }
 
 impl ForwardCurve {
-    pub(crate) fn inverse(self, spot: Option<f64>) -> Carry {
+    pub(crate) fn inverse(self, spot: Option<f64>) -> Result<Carry> {
         self.debug_assert_columns();
 
         let Self {
@@ -237,7 +390,7 @@ impl ForwardCurve {
             .zip(&times)
             .map(|(&forward, &t)| log_ratio(s0, forward) / t.max(1e-8))
             .collect();
-        let carry = Carry {
+        validate_carry(Carry {
             deliveries: vec![None; n],
             calendar: self.calendar,
             expiries,
@@ -253,9 +406,7 @@ impl ForwardCurve {
             spec: self.spec,
             spot,
             sources,
-        };
-        carry.debug_assert_invariants();
-        carry
+        })
     }
 
     pub(crate) fn linear(
@@ -264,7 +415,7 @@ impl ForwardCurve {
         discounts: Vec<f64>,
         prepaid: Vec<f64>,
         underlying: LinearUnderlying,
-    ) -> Carry {
+    ) -> Result<Carry> {
         self.debug_assert_columns();
         debug_assert_eq!(deliveries.len(), self.times.len());
         debug_assert_eq!(discounts.len(), self.times.len());
@@ -296,7 +447,7 @@ impl ForwardCurve {
             // Starting at F₀ with q = r keeps the tree's expected futures price constant.
             LinearUnderlying::Futures => (None, None, (rates.clone(), rates.clone())),
         };
-        let carry = Carry {
+        validate_carry(Carry {
             deliveries,
             calendar,
             expiries,
@@ -312,9 +463,7 @@ impl ForwardCurve {
             spec,
             spot,
             sources,
-        };
-        carry.debug_assert_invariants();
-        carry
+        })
     }
 
     fn debug_assert_columns(&self) {
@@ -448,6 +597,39 @@ pub(crate) fn published_dividend_schedule(
     build_dividend_schedule(times, discounts, pv_steps.clone(), pv_steps, ex_times)
 }
 
+/// Minimum accepted maturity in years (~31 ms), matching `MIN_DIVIDEND_EX_TIME`.
+const MIN_MATURITY: f64 = 1e-9;
+
+/// Maximum accepted maturity in years.
+const MAX_MATURITY: f64 = 1_000.0;
+
+/// Maximum accepted `|zero_rate * maturity|` exponent for rate curves and carry bounds.
+/// Keeps every legal discount factor within `[exp(-50), exp(50)]` (~`[1.9e-22, 5.2e21]`).
+const MAX_ABS_RATE_TIME: f64 = 50.0;
+
+fn validate_carry(carry: Carry) -> Result<Carry> {
+    let strictly_positive = |x: f64| x.is_finite() && x > 0.0;
+    let positive_columns = carry.times.iter().all(|&x| strictly_positive(x))
+        && carry.d.iter().all(|&x| strictly_positive(x))
+        && carry.a.iter().all(|&x| strictly_positive(x))
+        && carry.f.iter().all(|&x| strictly_positive(x))
+        && strictly_positive(carry.s0)
+        && carry.spot.is_none_or(strictly_positive);
+    let finite_rates = carry
+        .r
+        .iter()
+        .chain(&carry.q)
+        .chain(&carry.q_cont)
+        .all(|x| x.is_finite());
+    if !positive_columns || !finite_rates {
+        bail!(UnfoldError::solver_failure(
+            "carry curve produced non-finite or non-positive values"
+        ));
+    }
+    carry.debug_assert_invariants();
+    Ok(carry)
+}
+
 fn dividend_schedule(
     times: &[f64],
     discounts: &[f64],
@@ -533,6 +715,15 @@ fn implied_yields(
     }
 
     (total, continuous)
+}
+
+#[cfg(test)]
+impl DiscountBounds {
+    // Direct constructor for unit tests with explicit finite positive bounds.
+    pub(crate) const fn from_pair(lo: f64, hi: f64) -> Self {
+        assert!(lo.is_finite() && hi.is_finite() && lo > 0.0 && lo <= hi);
+        Self { lo, hi }
+    }
 }
 
 #[cfg(test)]
@@ -698,6 +889,107 @@ mod tests {
                     assert_abs_diff_eq!(slope_before, slope_after, epsilon = 1e-11);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn discount_bounds_enforces_domain_clamps_safely_and_rejects_inversion() {
+        use crate::ErrorKind;
+
+        for (rates, t) in [
+            ((0.0, 0.15), MIN_MATURITY),
+            ((-0.05, 0.05), MAX_MATURITY),
+            ((-MAX_ABS_RATE_TIME, MAX_ABS_RATE_TIME), 1.0),
+            ((0.0, 0.0), MAX_MATURITY),
+        ] {
+            let b = DiscountBounds::try_new(rates, t).unwrap();
+            assert!(b.lo().is_finite() && b.hi().is_finite() && b.lo() > 0.0 && b.lo() <= b.hi());
+        }
+        for (rates, t) in [
+            ((0.0, 0.15), 0.0),
+            ((0.0, 0.15), MIN_MATURITY * 0.5),
+            ((0.0, 0.01), MAX_MATURITY + 1.0),
+            ((-0.05, 0.15), 1e100),
+            ((0.0, MAX_ABS_RATE_TIME + 0.1), 1.0),
+            ((-(MAX_ABS_RATE_TIME + 0.1), 0.0), 1.0),
+            ((0.2, 0.1), 1.0),
+        ] {
+            let err = DiscountBounds::try_new(rates, t).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{rates:?} t={t}");
+        }
+
+        let bounds = DiscountBounds::from_pair(0.9, 1.05);
+        assert!(bounds.clamp(f64::NAN).is_nan());
+        for low in [f64::NEG_INFINITY, -1.0, -0.0, 0.0, f64::from_bits(1), 0.89] {
+            assert_eq!(bounds.clamp(low), 0.9);
+        }
+        for high in [1.06, f64::MAX, f64::INFINITY] {
+            assert_eq!(bounds.clamp(high), 1.05);
+        }
+        assert_eq!(bounds.clamp(0.97), 0.97);
+
+        let mut incompatible = [
+            DiscountBounds::point(0.95).unwrap(),
+            DiscountBounds::point(0.98).unwrap(),
+        ];
+        assert_eq!(
+            DiscountBounds::propagate_monotone(&mut incompatible)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::SolverFailure
+        );
+
+        // Scale-aware tolerance handles huge negative-rate upper bounds (exp(50)) without vanishing
+        // below 1 ULP, and rejects NaN / real breaches directly.
+        let huge = DiscountBounds::try_new((-0.05, 0.05), MAX_MATURITY).unwrap();
+        assert!(huge.contains_within(huge.hi() * (1.0 + 1e-10), 1e-6));
+        assert!(!huge.contains_within(huge.hi() * (1.0 + 1e-5), 1e-6));
+        assert!(!huge.contains_within(f64::NAN, 1e-6));
+
+        // Inverse contracts always fix zero rates to (0, 0) regardless of max_rate.
+        let inv = rate_bounds(-0.05, 100.0, ContractSpec::inverse_spot(), false);
+        assert_eq!(inv, (0.0, 0.0));
+        let inv_bounds = DiscountBounds::try_new(inv, MAX_MATURITY).unwrap();
+        assert_eq!((inv_bounds.lo(), inv_bounds.hi()), (1.0, 1.0));
+    }
+
+    #[test]
+    fn forward_curve_rejects_nonfinite_or_nonpositive_carry() {
+        use crate::ErrorKind;
+        use crate::ExerciseStyle::European;
+        use crate::PremiumStyle::Upfront;
+        use crate::ir::chain::CalendarEntry;
+
+        let spec = ContractSpec::linear_futures(European, Upfront);
+        let calendar = DeliveryCalendar::from_entries(
+            spec,
+            [CalendarEntry {
+                input_index: 0,
+                maturity: 1.0,
+                label: None,
+                delivery: None,
+            }]
+            .into_iter(),
+        );
+        let build = |f: f64, d: f64| {
+            ForwardCurve {
+                spec,
+                calendar: calendar.clone(),
+                expiries: vec![None],
+                times: vec![1.0],
+                forwards: vec![f],
+                sources: vec![CarrySource::SpotReference],
+            }
+            .linear(vec![None], vec![d], vec![d * f], LinearUnderlying::Futures)
+        };
+        assert!(build(100.0, 0.95).is_ok());
+        for (f, d) in [
+            (100.0, 0.0),
+            (100.0, -0.5),
+            (f64::NAN, 0.95),
+            (f64::INFINITY, 0.95),
+        ] {
+            assert_eq!(build(f, d).unwrap_err().kind(), ErrorKind::SolverFailure);
         }
     }
 }
