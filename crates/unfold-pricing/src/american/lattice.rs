@@ -18,14 +18,9 @@
 use unfold_math::norm_cdf;
 
 use crate::OptionKind;
-use crate::american::ExerciseTree;
-use crate::american::grid::ExerciseEvent;
-use crate::american::grid::FINE;
-use crate::american::grid::Lattice;
-use crate::american::grid::Step;
-use crate::american::grid::TerminalKnot;
 use crate::black::MIN_VARIANCE;
 use crate::black::black_price;
+use crate::black::black_slopes;
 
 pub struct TreePrices {
     pub american: f64,
@@ -42,26 +37,7 @@ impl TreePrices {
         finite_max(self.american - self.european, 0.0)
     }
 
-    pub(super) fn evaluate(tree: &ExerciseTree, kind: OptionKind, strike: f64, sigma: f64) -> Self {
-        let european = black_price(
-            kind,
-            tree.forward,
-            strike,
-            tree.maturity,
-            sigma,
-            tree.discount,
-        );
-        let intrinsic = payoff(kind, tree.floor.underlying, strike);
-        let american = match &tree.lattice {
-            Some(lattice) => lattice
-                .rollback(kind, strike, sigma.clamp(MIN_VOL, MAX_VOL))
-                .corrected(european, intrinsic, strike),
-            None => finite_max(european, intrinsic),
-        };
-        let american = tree
-            .earlier_exercises(kind, strike, sigma)
-            .fold(american, |value, (_, exercise)| finite_max(value, exercise));
-        let american = finite_max(american, tree.exercise_floor(kind, strike));
+    pub(super) fn new(american: f64, european: f64) -> Self {
         Self { american, european }
     }
 
@@ -78,34 +54,33 @@ impl TreePrices {
     }
 }
 
-pub(super) enum Taper {
-    Weighted { excess: f64, sum: f64 },
-    Full,
-    Invalid,
+pub(super) struct Lattice {
+    pub(super) fine_steps: usize,
+    pub(super) escrowed_spot: f64,
+    pub(super) escrow_pv: f64,
+    pub(super) variance_dt: f64,
+    pub(super) min_log_jump: f64,
+    pub(super) steps: Vec<Step>,
+    pub(super) end_time: f64,
+    pub(super) last_dt: f64,
+    pub(super) last_rate: f64,
+    pub(super) last_yield: f64,
+    pub(super) last_knots: Vec<TerminalKnot>,
 }
-
-impl Taper {
-    pub(super) fn new(strike: f64, american: f64, european: f64, intrinsic: f64) -> Self {
-        // Scale the denominator's roundoff threshold with the contract,
-        // including the strike for small payoffs.
-        const TAPER_TOL: f64 = 1e-14;
-        let excess = finite_max(american - intrinsic, 0.0);
-        let sum = excess + finite_max(american - european, 0.0);
-        if !sum.is_finite() || !strike.is_finite() {
-            Self::Invalid
-        } else if sum > TAPER_TOL * strike.max(american).max(intrinsic) {
-            Self::Weighted { excess, sum }
-        } else {
-            Self::Full
-        }
-    }
-}
-
-pub(super) const MIN_VOL: f64 = 1e-3;
-pub(super) const MAX_VOL: f64 = 5.0;
-pub(super) const MIN_PROB: f64 = 1e-6;
 
 impl Lattice {
+    pub(super) fn price(
+        &self,
+        kind: OptionKind,
+        strike: f64,
+        sigma: f64,
+        european: f64,
+        intrinsic: f64,
+    ) -> f64 {
+        self.rollback(kind, strike, sigma.clamp(MIN_VOL, MAX_VOL))
+            .corrected(european, intrinsic, strike)
+    }
+
     /// Black–Scholes over the last calendar interval, with volatility
     /// rescaled to spend exactly one step's variance.
     #[inline]
@@ -302,15 +277,17 @@ impl Lattice {
     }
 }
 
-impl TerminalKnot {
-    pub(super) fn value(&self, kind: OptionKind, strike: f64, spot: f64, s: f64) -> f64 {
-        let payoff = if s * s <= MIN_VARIANCE {
-            payoff(kind, spot, strike)
-        } else {
-            black_price(kind, spot, strike, 1.0, s, 1.0)
-        };
-        self.discount * payoff
-    }
+/// Discount and expected growth over a single calendar interval.
+pub(super) struct Step {
+    pub(super) time: f64,
+    pub(super) dt: f64,
+    pub(super) discount: f64,
+    pub(super) growth: f64,
+    /// Cash still escrowed immediately after this node.
+    pub(super) remaining_pv: f64,
+    /// Cash paid at this node, available only before the drop.
+    pub(super) node_dividend: f64,
+    pub(super) events: Vec<ExerciseEvent>,
 }
 
 impl Step {
@@ -322,6 +299,16 @@ impl Step {
     }
 }
 
+/// Exercise at an off-grid date (ex-dividend or carry knot) between nodes.
+/// Discount and growth run only from the preceding node to the event.
+pub(super) struct ExerciseEvent {
+    pub(super) time: f64,
+    pub(super) discount: f64,
+    pub(super) growth: f64,
+    pub(super) pv_before: f64,
+    pub(super) pv_after: f64,
+}
+
 impl ExerciseEvent {
     fn exercise_cash(&self, kind: OptionKind) -> f64 {
         match kind {
@@ -331,9 +318,67 @@ impl ExerciseEvent {
     }
 }
 
+/// An earlier futures expiry inside the analytic final interval.
+pub(super) struct TerminalKnot {
+    pub(super) time: f64,
+    pub(super) discount: f64,
+    pub(super) var_fraction: f64,
+}
+
+impl TerminalKnot {
+    pub(super) fn value(&self, kind: OptionKind, strike: f64, spot: f64, s: f64) -> f64 {
+        let payoff = if s * s <= MIN_VARIANCE {
+            payoff(kind, spot, strike)
+        } else {
+            black_price(kind, spot, strike, 1.0, s, 1.0)
+        };
+        self.discount * payoff
+    }
+
+    /// Discounted sensitivities to the forward and standard deviation.
+    pub(super) fn slopes(&self, sign: f64, strike: f64, spot: f64, s: f64) -> (f64, f64) {
+        if s * s <= MIN_VARIANCE {
+            let signed = sign * (spot - strike);
+            let delta = if !signed.is_finite() {
+                f64::NAN
+            } else if signed > 0.0 {
+                sign
+            } else {
+                0.0
+            };
+            return (self.discount * delta, 0.0);
+        }
+        let (delta, density) = black_slopes(sign, strike / spot, s);
+        (self.discount * delta, spot * self.discount * density)
+    }
+}
+
+pub(super) enum Taper {
+    Weighted { excess: f64, sum: f64 },
+    Full,
+    Invalid,
+}
+
+impl Taper {
+    pub(super) fn new(strike: f64, american: f64, european: f64, intrinsic: f64) -> Self {
+        // Scale the denominator's roundoff threshold with the contract,
+        // including the strike for small payoffs.
+        const TAPER_TOL: f64 = 1e-14;
+        let excess = finite_max(american - intrinsic, 0.0);
+        let sum = excess + finite_max(american - european, 0.0);
+        if !sum.is_finite() || !strike.is_finite() {
+            Self::Invalid
+        } else if sum > TAPER_TOL * strike.max(american).max(intrinsic) {
+            Self::Weighted { excess, sum }
+        } else {
+            Self::Full
+        }
+    }
+}
+
 // A nonfinite alternative invalidates the decision, even when it would lose.
 // f64::max alone would silently select the other operand for a NaN.
-fn finite_max(a: f64, b: f64) -> f64 {
+pub(super) fn finite_max(a: f64, b: f64) -> f64 {
     if a.is_finite() && b.is_finite() {
         a.max(b)
     } else {
@@ -341,13 +386,21 @@ fn finite_max(a: f64, b: f64) -> f64 {
     }
 }
 
-fn payoff(kind: OptionKind, underlying: f64, strike: f64) -> f64 {
+pub(super) fn payoff(kind: OptionKind, underlying: f64, strike: f64) -> f64 {
     let signed = match kind {
         OptionKind::Call => underlying - strike,
         OptionKind::Put => strike - underlying,
     };
     finite_max(signed, 0.0)
 }
+
+// Four quarter-steps have the variance of one coarse step with half
+// its log jump. Keep the analytic final interval on the coarse mesh.
+pub(super) const FRONT: usize = 8;
+pub(super) const FINE: usize = 4 * FRONT;
+pub(super) const MIN_VOL: f64 = 1e-3;
+pub(super) const MAX_VOL: f64 = 5.0;
+pub(super) const MIN_PROB: f64 = 1e-6;
 
 // Average max(g,0) for a linear exercise gap g with a symmetric
 // triangular kernel. Half the harmonic mean of opposing gaps gives

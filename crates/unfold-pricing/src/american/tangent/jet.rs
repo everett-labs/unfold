@@ -21,7 +21,31 @@ use std::ops::Sub;
 
 use unfold_math::clamp_to;
 
-use crate::american::tangent::ExerciseGradient;
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ExerciseGradient {
+    pub spot: f64,
+    pub forward: f64,
+    pub discount: f64,
+    /// Present value of the published payment in this expiry window.
+    pub payment_pv: f64,
+    pub volatility: f64,
+}
+
+impl ExerciseGradient {
+    fn map(self, f: impl Fn(f64) -> f64) -> Self {
+        self.zip(self, |x, _| f(x))
+    }
+
+    fn zip(self, rhs: Self, f: impl Fn(f64, f64) -> f64) -> Self {
+        Self {
+            spot: f(self.spot, rhs.spot),
+            forward: f(self.forward, rhs.forward),
+            discount: f(self.discount, rhs.discount),
+            payment_pv: f(self.payment_pv, rhs.payment_pv),
+            volatility: f(self.volatility, rhs.volatility),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Jet {
@@ -108,6 +132,28 @@ impl Jet {
         } else {
             Self::constant(clamp_to(self.value, low, high))
         }
+    }
+
+    // Match the scalar price exactly, but keep the continuation gradient
+    // on roundoff ties. Include the strike to scale near-zero payoffs.
+    pub(super) fn try_exercise(&mut self, exercise: Self, strike: f64) -> bool {
+        const EXERCISE_TIE_TOL: f64 = 1e-12;
+        // Neither an exercise floor nor the Black fallback can repair a failed tree.
+        if !self.value.is_finite() || !exercise.value.is_finite() {
+            *self = Self::invalid();
+            return false;
+        }
+        let scale = strike.max(self.value).max(exercise.value);
+        let exercised = exercise.value > self.value + EXERCISE_TIE_TOL * scale;
+        self.value = self.value.max(exercise.value);
+        if exercised {
+            self.grad = exercise.grad;
+        }
+        exercised
+    }
+
+    pub(super) fn payoff(self, sign: f64, strike: f64) -> Self {
+        Self::default().max(self.map(sign * (self.value - strike), sign))
     }
 
     fn new(value: f64, grad: ExerciseGradient) -> Self {

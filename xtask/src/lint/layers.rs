@@ -75,16 +75,27 @@ impl Rule for LayerBoundaries {
                 ),
             );
         };
-        if let Some(submodule) = ctx.module_path.get(1) {
-            if !is_test_only(&file.attrs) {
-                check_registered_submodule(name, policy, submodule, span, diag);
-                if top == "ir" && ctx.module_path.len() > 2 {
-                    diag.report(span, FLAT_IR_STAGE);
-                }
+        let path = &ctx.module_path;
+        if path.len() == 1 {
+            // A file-level test gate skips the item walk that validates branch imports and modules.
+            if matches!(policy.kind, Branch(_)) && is_test_only(&file.attrs) {
+                return diag.report(
+                    file.span(),
+                    format_args!("branch entry `{top}` cannot be test-only"),
+                );
             }
-        } else {
             for item in &file.items {
                 check_entry(policy, item, ctx, diag);
+            }
+        } else if !is_test_only(&file.attrs) {
+            for (depth, child) in path.iter().enumerate().skip(1) {
+                check_registered_submodule(name, policy, &path[..depth], child, span, diag);
+                if !matches!(policy.kind, Branch(_)) {
+                    break;
+                }
+            }
+            if top == "ir" && path.len() > 2 {
+                diag.report(span, FLAT_IR_STAGE);
             }
         }
     }
@@ -112,12 +123,10 @@ impl Rule for LayerBoundaries {
             Item::Mod(module) => check_mod(module, ctx, diag),
             Item::Impl(item_impl) => check_impl(item_impl, ctx, diag),
             Item::Use(item_use) => {
-                let at_entry = !ctx.is_crate_root && ctx.module_path.len() == 1 && !ctx.in_block;
-                let branch_children = match policy(ctx).map(|policy| policy.kind) {
-                    Some(Branch(children)) if at_entry => Some(children),
-                    _ => None,
-                };
-                check_use(item_use, branch_children, ctx, diag);
+                let children = policy(ctx)
+                    .filter(|_| !ctx.in_block)
+                    .and_then(|policy| branch_children(policy.kind, &ctx.module_path));
+                check_use(item_use, children, ctx, diag);
             }
             Item::ExternCrate(external_crate) => {
                 let Some(policy) = policy(ctx) else {
@@ -293,8 +302,27 @@ layer_table! {
 layer_table! {
     PRICING_POLICIES {
         black L1: Leaf => &["black", OPTION], KERNEL_FORBIDDEN;
-        american L2: Branch(&["grid", "rollback", "tangent"]) =>
+        american L2: Branch(&["lattice", "tree", "tangent"]) =>
             &["black", "american", OPTION], KERNEL_FORBIDDEN;
+    }
+}
+
+// Nested branches own their orchestration. Their children follow the same
+// ordering and direct-import rules as the top-level branch.
+fn branch_children(kind: Kind, parent: &[String]) -> Option<NameList> {
+    match (kind, parent) {
+        (Branch(children), [_]) => Some(children),
+        (Branch(_), [top, child]) if top == "american" && child == "tangent" => {
+            Some(&["jet", "spot", "forward", "adjoint"])
+        }
+        _ => None,
+    }
+}
+
+fn tangent_stage(path: &[String]) -> Option<&str> {
+    match path {
+        [top, child, stage] if top == "american" && child == "tangent" => Some(stage),
+        _ => None,
     }
 }
 
@@ -350,6 +378,7 @@ fn policy_for(name: &str, module: &str) -> Option<&'static Policy> {
 fn check_registered_submodule(
     name: &str,
     policy: &Policy,
+    parent: &[String],
     submodule: &str,
     span: Span,
     diag: &mut Diagnostics,
@@ -357,10 +386,11 @@ fn check_registered_submodule(
     let children = match policy.kind {
         Facade => return,
         Leaf => &[][..],
-        Branch(list) | Library(Independent(list) | Ordered(list) | Unrestricted(list)) => list,
+        Branch(_) => branch_children(policy.kind, parent).unwrap_or_default(),
+        Library(Independent(list) | Ordered(list) | Unrestricted(list)) => list,
     };
     if !children.contains(&submodule) {
-        let module = policy.module;
+        let module = parent.join("::");
         diag.report(
             span,
             format_args!(
@@ -442,13 +472,13 @@ fn is_named_branch_export(
     ctx: &Context,
 ) -> bool {
     let named = |leaf: &UseLeaf| {
-        let [root, parent, child, name] = leaf.segments.as_slice() else {
+        let [root, parent @ .., child, name] = leaf.segments.as_slice() else {
             return false;
         };
         !leaf.is_glob
             && !leaf.is_anonymous
             && root == "crate"
-            && parent == &ctx.module_path[0]
+            && parent == ctx.module_path
             && children.contains(&child.as_str())
             && !children.contains(&leaf.rename.as_deref().unwrap_or(name))
             && !ctx.index.modules.contains(&leaf.segments[1..])
@@ -485,6 +515,7 @@ fn check_entry(policy: &Policy, item: &Item, ctx: &Context, diag: &mut Diagnosti
                 check_registered_submodule(
                     ctx.crate_name(),
                     policy,
+                    &ctx.module_path,
                     &name,
                     module.ident.span(),
                     diag,
@@ -496,6 +527,16 @@ fn check_entry(policy: &Policy, item: &Item, ctx: &Context, diag: &mut Diagnosti
             format_args!(
                 "library entry `{top}` permits only registered \
                  `pub(crate) mod name;` declarations"
+            ),
+        ),
+        // check_mod and check_use validate the declarations and export paths.
+        (Branch(_), Item::Mod(module)) if !gated || (module.ident == "tests"
+            && module.content.is_none() && matches!(module.vis, Visibility::Inherited)) => {}
+        (Branch(_), Item::Use(import)) if !gated && !matches!(import.vis, Visibility::Inherited) => {}
+        (Branch(_), _) => diag.report(
+            item.span(),
+            format_args!(
+                "branch entry `{top}` permits only private external modules and named public re-exports"
             ),
         ),
         (Facade, Item::Mod(module))
@@ -575,12 +616,25 @@ fn check_mod(module: &syn::ItemMod, ctx: &Context, diag: &mut Diagnostics) {
     match policy.kind {
         _ if ctx.is_crate_root => {}
         Leaf => diag.report(span, "leaf modules cannot declare production submodules"),
-        Branch(_) if ctx.module_path.len() == 1 => {
+        Branch(_) => {
+            if module.content.is_some() || ctx.in_block {
+                diag.report(
+                    span,
+                    "branch children must be external modules at module scope",
+                );
+            }
             if !matches!(module.vis, Visibility::Inherited) {
                 diag.report(module.vis.span(), "branch children must be private");
             }
             let name = ident_name(&module.ident);
-            check_registered_submodule(ctx.crate_name(), policy, &name, span, diag);
+            check_registered_submodule(
+                ctx.crate_name(),
+                policy,
+                &ctx.module_path,
+                &name,
+                span,
+                diag,
+            );
         }
         _ if policy.module == "ir" && ctx.module_path.len() >= 2 => {
             diag.report(span, FLAT_IR_STAGE)
@@ -616,7 +670,22 @@ fn check_impl(item: &syn::ItemImpl, ctx: &Context, diag: &mut Diagnostics) {
     let Some(policy) = policy(ctx) else { return };
     let source_layer = policy.module;
     let ty = nominal_path(&item.self_ty);
-    if ctx.is_crate_root || ty.is_some_and(|path| local_path(path, ctx, false)) {
+    if ctx.is_crate_root {
+        // Root items are checked by check_root.
+        return;
+    }
+    let exact = item.trait_.is_none() && matches!(ctx.crate_name(), MATH | PRICING);
+    let local = ty.is_some_and(|path| {
+        if exact {
+            // An unresolved name cannot establish ownership in a sibling module.
+            ctx.resolve_type(path).is_some_and(
+                |key| matches!(key.as_slice(), [module @ .., _] if module == ctx.module_path),
+            )
+        } else {
+            local_path(path, ctx, false)
+        }
+    });
+    if local {
         return;
     }
     let name = ty
@@ -624,11 +693,15 @@ fn check_impl(item: &syn::ItemImpl, ctx: &Context, diag: &mut Diagnostics) {
         .map(|segment| segment.ident.to_string())
         .unwrap_or_else(|| "non-nominal type".into());
     let Some((_, path, _)) = &item.trait_ else {
+        let (scope, source) = if exact {
+            ("module", ctx.module_path.join("::"))
+        } else {
+            ("top-level module", source_layer.to_owned())
+        };
         return diag.report(
             item.span(),
             format_args!(
-                "inherent impl for `{name}` must live in its defining top-level module, \
-                 not `{source_layer}`"
+                "inherent impl for `{name}` must live in its defining {scope}, not `{source}`"
             ),
         );
     };
@@ -800,6 +873,22 @@ fn check_internal_dependency(
         return;
     }
     let parent = policy.module;
+    if let Some(stage) = tangent_stage(&ctx.module_path) {
+        let target = relative_path.get(1).map(String::as_str);
+        if matches!(
+            (stage, top.as_str(), target),
+            ("jet", "american", Some("lattice" | "tree"))
+                | ("jet" | "spot" | "adjoint", "black", _)
+        ) {
+            let target = relative_path.join("::");
+            return layer_err(
+                ctx,
+                diag,
+                span,
+                format!("`crate::{target}` is not an allowed dependency of `{stage}`"),
+            );
+        }
+    }
     if top != parent {
         let prefix = format!("{top}::");
         let restricted = policy
@@ -828,49 +917,67 @@ fn check_internal_dependency(
     };
     let target = relative_path.get(1).map(String::as_str);
     let message = match (policy.kind, target) {
-        (Library(Unrestricted(_)), _) | (Leaf | Facade, _) => return,
-        (Branch(children), Some(name)) if !children.contains(&name) => {
-            // Parent definitions are shared, but imports must not bypass child ordering.
-            let imports = ctx.index.layer_imports.get(parent);
-            if imports.is_some_and(|imports| imports.contains(name)) {
-                diag.report(
-                    span,
-                    format_args!(
-                        "import `{name}` from its defining module instead of branch import \
-                         `crate::{parent}::{name}`"
-                    ),
-                );
-            }
-            return;
-        }
-        (_, None) if glob => format!(
+        (Branch(_), _) => branch_dependency(policy.kind, &ctx.module_path, relative_path),
+        (Library(Unrestricted(_)), _) | (Leaf | Facade, _) => None,
+        (_, None) if glob => Some(format!(
             "cannot glob-import parent module `crate::{parent}::*` across constrained submodules"
-        ),
+        )),
         (Library(Independent(children)), Some(destination))
             if children.contains(&source) && destination != source =>
         {
-            format!("independent leaf may not depend on sibling `crate::{parent}::{destination}`")
+            Some(format!(
+                "independent leaf may not depend on sibling `crate::{parent}::{destination}`"
+            ))
         }
-        (Library(Ordered(children)) | Branch(children), Some(destination)) => {
-            let Some(source_index) = children.iter().position(|&name| name == source) else {
-                return;
-            };
-            let allowed = children.join(" -> ");
-            match children.iter().position(|&name| name == destination) {
-                Some(target_index) if target_index <= source_index => return,
-                Some(_) => format!(
-                    "reverse internal dependency on `crate::{parent}::{destination}` \
-                     (allowed order: {allowed})"
-                ),
-                None => format!(
-                    "target `crate::{parent}::{destination}` is not a registered submodule \
-                     in `{parent}` (allowed order: {allowed})"
-                ),
-            }
+        (Library(Ordered(children)), Some(destination)) => {
+            ordered_dependency(children, parent, source, destination)
         }
-        _ => return,
+        _ => None,
     };
-    layer_err(ctx, diag, span, message);
+    if let Some(message) = message {
+        layer_err(ctx, diag, span, message);
+    }
+}
+
+// At the first differing segment the source and target must be ordered
+// siblings. A path ending at an ancestor or one of its exports bypasses that order.
+fn branch_dependency(kind: Kind, source: &[String], target: &[String]) -> Option<String> {
+    for depth in 1..source.len() {
+        let parent = &source[..depth];
+        let children = branch_children(kind, parent)?;
+        let destination = target.get(depth).map(String::as_str);
+        if destination == Some(&source[depth]) {
+            continue;
+        }
+        let Some(child) = destination.filter(|name| children.contains(name)) else {
+            return Some(format!(
+                "cannot depend on parent branch `crate::{}`; import items from their defining modules",
+                parent.join("::")
+            ));
+        };
+        return ordered_dependency(children, &parent.join("::"), &source[depth], child);
+    }
+    None
+}
+
+fn ordered_dependency(
+    children: NameList,
+    parent: &str,
+    source: &str,
+    target: &str,
+) -> Option<String> {
+    let source_index = children.iter().position(|&name| name == source)?;
+    let allowed = children.join(" -> ");
+    match children.iter().position(|&name| name == target) {
+        Some(target_index) if target_index <= source_index => None,
+        Some(_) => Some(format!(
+            "reverse internal dependency on `crate::{parent}::{target}` (allowed order: {allowed})"
+        )),
+        None => Some(format!(
+            "target `crate::{parent}::{target}` is not a registered submodule \
+             in `{parent}` (allowed order: {allowed})"
+        )),
+    }
 }
 
 fn check_facade_access(

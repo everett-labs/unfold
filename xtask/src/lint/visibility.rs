@@ -299,7 +299,7 @@ impl CrateIndex {
 }
 
 impl Context<'_> {
-    fn resolve_type(&self, path: &Path) -> Option<Key> {
+    pub(super) fn resolve_type(&self, path: &Path) -> Option<Key> {
         if path.leading_colon.is_some() {
             return None;
         }
