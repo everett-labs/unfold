@@ -13,19 +13,17 @@
 // limitations under the License.
 
 //! AST-based source checks routed by explicit source scope (`Production` vs `Test`).
-//!
-//! Runs before macro expansion so checks inspect user-written calls without
-//! flagging assertions generated inside `debug_assert*!` or `self_cell!`.
+
+#[macro_use]
+mod walk;
 
 mod imports;
 mod layers;
-mod layout;
-mod macros;
-mod parameters;
+mod syntax;
 mod tokens;
 mod visibility;
-mod walk;
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -34,14 +32,11 @@ use std::io;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process;
+use std::slice::from_ref;
 
 use proc_macro2::Span;
-use proc_macro2::TokenStream;
-use syn::File;
-use syn::FnArg;
 use syn::Item;
-use syn::ItemUse;
-use syn::Macro;
+use syn::Type;
 use syn::UseTree;
 use syn::Visibility;
 use syn::spanned::Spanned;
@@ -50,13 +45,14 @@ use crate::ROOT;
 use crate::lint::imports::ImportPaths;
 use crate::lint::layers::LayerBoundaries;
 use crate::lint::layers::enforces_layers;
-use crate::lint::layout::ItemLayout;
-use crate::lint::macros::ForbiddenMacros;
-use crate::lint::parameters::WideTupleParameters;
-use crate::lint::tokens::normalize_ident;
+use crate::lint::layers::is_facade;
+use crate::lint::syntax::ForbiddenMacros;
+use crate::lint::syntax::ItemLayout;
+use crate::lint::syntax::WideTupleParameters;
+use crate::lint::visibility::Production;
 use crate::lint::visibility::VisibilityHygiene;
-use crate::lint::visibility::VisibilityIndex;
-use crate::lint::walk::WalkInput;
+use crate::lint::walk::Context;
+use crate::lint::walk::Rule;
 use crate::lint::walk::is_test_only;
 use crate::lint::walk::item_attrs;
 use crate::lint::walk::walk_file;
@@ -64,29 +60,39 @@ use crate::lint::walk::walk_file;
 pub(super) fn check() -> io::Result<()> {
     // Index all libraries before walking any consumers, regardless of directory order.
     let mut scans = Vec::new();
-    let mut workspace_modules = WorkspaceModules::new();
+    let root = Path::new(ROOT);
+    let mut workspace = WorkspaceModules::new();
     for parent in ["crates", "bindings"] {
-        let dir = Path::new(ROOT).join(parent);
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let crate_name = entry.file_name();
-            let crate_name = crate_name.to_string_lossy();
-            let src = entry.path().join("src");
-            if src.is_dir() {
-                let scan = collect_crate(&crate_name, &src)?;
-                if parent == "crates" && src.join("lib.rs").is_file() {
-                    workspace_modules
-                        .insert(crate_name.replace('-', "_"), scan.crate_modules.clone());
+        for (name, path) in entries(&root.join(parent))? {
+            let source_dir = path.join("src");
+            if source_dir.is_dir() {
+                let scan = CrateScan::collect(&name, &source_dir)?;
+                if parent == "crates" && source_dir.join("lib.rs").is_file() {
+                    workspace.insert(name.replace('-', "_"), scan.index.modules.clone());
                 }
                 scans.push(scan);
             }
         }
     }
-    scans.push(collect_crate("xtask", &Path::new(ROOT).join("xtask/src"))?);
-    let mut errors = Vec::new();
-    for scan in scans {
-        errors.extend(scan.run(RULES, &workspace_modules));
+    scans.push(CrateScan::collect("xtask", &root.join("xtask/src"))?);
+    let errors = scans
+        .into_iter()
+        .flat_map(|scan| scan.run(RULES, &workspace));
+    finish(errors.collect(), "AST checks passed");
+    Ok(())
+}
+
+pub(super) fn entries(dir: &Path) -> io::Result<Vec<(String, PathBuf)>> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        entries.push((name, entry.path()));
     }
+    Ok(entries)
+}
+
+pub(super) fn finish(mut errors: Vec<String>, message: &str) {
     if !errors.is_empty() {
         errors.sort();
         for error in errors {
@@ -94,29 +100,13 @@ pub(super) fn check() -> io::Result<()> {
         }
         process::exit(1);
     }
-    println!("AST checks passed");
-    Ok(())
+    println!("{message}");
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SourceScope {
     Production,
     Test,
-}
-
-pub(super) struct FileContext<'a> {
-    crate_name: &'a str,
-    scope: SourceScope,
-    in_block: bool,
-    in_visibility: bool,
-    module_path: &'a [String],
-    is_crate_root: bool,
-    crate_modules: &'a BTreeSet<Vec<String>>,
-    workspace_modules: &'a WorkspaceModules,
-    visibility: &'a VisibilityIndex,
-    definitions: &'a BTreeMap<String, Definitions>,
-    root_reexports: &'a BTreeSet<String>,
-    source: &'a str,
 }
 
 const RULES: &[&dyn Rule] = &[
@@ -128,293 +118,270 @@ const RULES: &[&dyn Rule] = &[
     &WideTupleParameters,
 ];
 
-type WorkspaceModules = BTreeMap<String, BTreeSet<Vec<String>>>;
+type Key = Vec<String>;
+
+type WorkspaceModules = BTreeMap<String, BTreeSet<Key>>;
+
+type Names = BTreeMap<String, BTreeSet<String>>;
 
 #[derive(Default)]
-struct Definitions {
-    types: BTreeSet<String>,
-    traits: BTreeSet<String>,
-    imports: BTreeSet<String>,
-    // An explicit binding shadows same-named declarations in sibling modules.
-    // Only imports from this layer may resolve to a local nominal definition.
-    bindings: BTreeMap<Vec<String>, Option<String>>,
+struct CrateIndex {
+    crate_name: String,
+    modules: BTreeSet<Key>,
+    test_modules: BTreeSet<Key>,
+    root_reexports: BTreeSet<String>,
+    types: BTreeMap<Key, Scope>,
+    aliases: BTreeSet<Key>,
+    values: BTreeMap<Key, BTreeSet<String>>,
+    imports: BTreeMap<Key, ImportTarget>,
+    exports: BTreeMap<Key, Scope>,
+    layer_types: Names,
+    layer_traits: Names,
+    layer_imports: Names,
+    production: RefCell<Production>,
+}
+
+enum ImportTarget {
+    Crate(Key),
+    Alias(Option<Key>),
+}
+
+impl CrateIndex {
+    fn collect_items(&mut self, items: &[Item], module: &[String]) {
+        let layer = module.first().filter(|_| enforces_layers(&self.crate_name));
+        let mut values = BTreeSet::new();
+        let mut gated_modules = BTreeSet::new();
+        let mut live_modules = BTreeSet::new();
+
+        for item in items {
+            match item {
+                Item::Mod(child) if child.content.is_none() && is_test_only(&child.attrs) => {
+                    gated_modules.insert(qualified(module, &child.ident));
+                }
+                _ if is_test_only(item_attrs(item)) => continue,
+                Item::Mod(child) => {
+                    let path = qualified(module, &child.ident);
+                    if let Some((_, children)) = &child.content {
+                        self.collect_items(children, &path);
+                    }
+                    live_modules.insert(path);
+                }
+                Item::Use(item_use) => self.collect_import(item_use, module),
+                Item::Type(alias) => {
+                    let key = qualified(module, &alias.ident);
+                    let target = nominal_path(&alias.ty)
+                        .filter(|path| path.leading_colon.is_none())
+                        .map(|path| resolve_path(module, &path_segments(path)));
+                    self.aliases.insert(key.clone());
+                    self.imports.insert(key, ImportTarget::Alias(target));
+                }
+                _ => {
+                    let Some((ident, visibility, kind)) = item_decl(item) else {
+                        continue;
+                    };
+                    if kind == DeclKind::Value {
+                        values.insert(ident_name(ident));
+                        continue;
+                    }
+
+                    let scope = Scope::from_vis(visibility, module);
+                    self.types.insert(qualified(module, ident), scope);
+
+                    let Some(layer) = layer else { continue };
+                    let owners = match item {
+                        Item::Trait(_) => &mut self.layer_traits,
+                        Item::TraitAlias(_) => continue,
+                        _ => &mut self.layer_types,
+                    };
+                    owners
+                        .entry(layer.clone())
+                        .or_default()
+                        .insert(ident_name(ident));
+                }
+            }
+        }
+
+        // A production sibling can share the name of a test-only declaration.
+        self.test_modules
+            .extend(gated_modules.difference(&live_modules).cloned());
+        self.modules.extend(live_modules);
+        self.values
+            .entry(module.to_vec())
+            .or_default()
+            .extend(values);
+    }
+
+    fn collect_import(&mut self, item: &syn::ItemUse, module: &[String]) {
+        let relative = item.leading_colon.is_none();
+        let facade = match module {
+            [top] if is_facade(&self.crate_name, top) => Some(top),
+            _ => None,
+        };
+
+        for leaf in use_leaves(&item.tree) {
+            let parts = leaf.segments;
+            let Some(last) = parts.last() else { continue };
+            if leaf.is_glob || leaf.is_anonymous {
+                continue;
+            }
+
+            let name = leaf.rename.unwrap_or_else(|| last.clone());
+            if module.len() == 1 && enforces_layers(&self.crate_name) {
+                self.layer_imports
+                    .entry(module[0].clone())
+                    .or_default()
+                    .insert(name.clone());
+            }
+            if module.is_empty()
+                && !matches!(item.vis, Visibility::Inherited)
+                && !matches!(name.as_str(), "crate" | "self" | "super")
+            {
+                self.root_reexports.insert(name.clone());
+            }
+
+            let crate_rooted = relative && parts[0] == "crate";
+            if crate_rooted && facade.is_some_and(|top| parts.get(1) == Some(top)) {
+                let target = parts[1..].to_vec();
+                if matches!(item.vis, Visibility::Public(_)) {
+                    self.exports.insert(target, Scope::Public);
+                } else if is_crate_vis(&item.vis) {
+                    self.exports.entry(target).or_insert(Scope::Crate);
+                }
+            }
+
+            let mut key = module.to_vec();
+            key.push(name);
+            let target = if crate_rooted {
+                ImportTarget::Crate(parts[1..].to_vec())
+            } else {
+                ImportTarget::Alias(relative.then(|| resolve_path(module, &parts)))
+            };
+            self.imports.insert(key, target);
+        }
+    }
 }
 
 struct ParsedSource {
     relative: PathBuf,
     scope: SourceScope,
-    module_path: Vec<String>,
+    module_path: Key,
     source: String,
-    file: File,
+    file: syn::File,
 }
 
 #[derive(Default)]
 struct CrateScan {
-    crate_name: String,
+    index: CrateIndex,
     src_root: PathBuf,
-    crate_modules: BTreeSet<Vec<String>>,
-    root_reexports: BTreeSet<String>,
-    visibility: VisibilityIndex,
-    definitions: BTreeMap<String, Definitions>,
     parsed: Vec<ParsedSource>,
     errors: Vec<String>,
 }
 
 impl CrateScan {
-    fn new(crate_name: &str, src_root: &Path) -> Self {
+    fn new(name: &str, source_dir: &Path) -> Self {
         Self {
-            crate_name: crate_name.to_owned(),
-            src_root: src_root.to_owned(),
+            index: CrateIndex {
+                crate_name: name.to_owned(),
+                ..CrateIndex::default()
+            },
+            src_root: source_dir.to_owned(),
             ..Self::default()
         }
     }
 
+    fn collect(name: &str, source_dir: &Path) -> io::Result<Self> {
+        let mut scan = Self::new(name, source_dir);
+        scan.collect_dir(source_dir, SourceScope::Production)?;
+        Ok(scan)
+    }
+
     fn collect_dir(&mut self, dir: &Path, inherited: SourceScope) -> io::Result<()> {
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
+        for (name, path) in entries(dir)? {
             let scope = classify_entry(inherited, &name);
-            if entry.file_type()?.is_dir() {
+            if path.symlink_metadata()?.is_dir() {
                 self.collect_dir(&path, scope)?;
             } else if name.ends_with(".rs") {
-                self.collect_file(&path, scope)?;
+                self.collect_source(&path, scope, fs::read_to_string(&path)?);
             }
         }
         Ok(())
     }
 
-    fn collect_file(&mut self, path: &Path, scope: SourceScope) -> io::Result<()> {
-        let relative = path.strip_prefix(ROOT).unwrap_or(path).to_path_buf();
+    fn collect_source(&mut self, path: &Path, scope: SourceScope, source: String) {
+        let relative = path.strip_prefix(ROOT).unwrap_or(path).to_owned();
         let module_path = module_path_for(&self.src_root, path);
-        let source = fs::read_to_string(path)?;
-        self.collect_source(relative, scope, module_path, &source);
-        Ok(())
-    }
-
-    fn collect_source(
-        &mut self,
-        relative: PathBuf,
-        scope: SourceScope,
-        module_path: Vec<String>,
-        source: &str,
-    ) {
-        match syn::parse_file(source) {
-            Ok(file) => {
-                if scope == SourceScope::Production && !is_test_only(&file.attrs) {
-                    if module_path.is_empty() {
-                        collect_reexports(&file.items, &mut self.root_reexports);
-                    } else {
-                        self.crate_modules.insert(module_path.clone());
-                    }
-                    self.collect_modules(&file.items, &module_path);
-                    if enforces_layers(&self.crate_name) {
-                        collect_definitions(&file.items, &module_path, &mut self.definitions);
-                    }
-                }
-                self.parsed.push(ParsedSource {
-                    relative,
-                    scope,
-                    module_path,
-                    source: source.to_owned(),
-                    file,
-                });
-            }
-            Err(err) => {
-                let mut diagnostics = Diagnostics {
-                    path: &relative,
-                    errors: &mut self.errors,
-                };
-                diagnostics.report(
-                    err.span(),
-                    format_args!("failed to parse Rust source: {err}"),
+        let file = match syn::parse_file(&source) {
+            Ok(file) => file,
+            Err(error) => {
+                let mut diag = Diagnostics::new(&relative, &mut self.errors);
+                return diag.report(
+                    error.span(),
+                    format_args!("failed to parse Rust source: {error}"),
                 );
             }
-        }
-    }
-
-    fn collect_modules(&mut self, items: &[Item], prefix: &[String]) {
-        self.visibility.collect(&self.crate_name, items, prefix);
-        for item in items {
-            if let Item::Mod(module) = item {
-                if is_test_only(&module.attrs) {
-                    continue;
-                }
-                let mut path = prefix.to_vec();
-                path.push(normalize_ident(&module.ident.to_string()).to_owned());
-                self.crate_modules.insert(path.clone());
-                if let Some((_, nested)) = &module.content {
-                    self.collect_modules(nested, &path);
-                }
+        };
+        if scope == SourceScope::Production && !is_test_only(&file.attrs) {
+            if !module_path.is_empty() {
+                self.index.modules.insert(module_path.clone());
             }
+            self.index.collect_items(&file.items, &module_path);
         }
+        self.parsed.push(ParsedSource {
+            relative,
+            scope,
+            module_path,
+            source,
+            file,
+        });
     }
 
     fn run(mut self, rules: &[&dyn Rule], workspace_modules: &WorkspaceModules) -> Vec<String> {
-        self.root_reexports
-            .retain(|name| !self.crate_modules.contains(&vec![name.clone()]));
+        let index = &mut self.index;
+        index
+            .root_reexports
+            .retain(|name| !index.modules.contains(from_ref(name)));
+
         for entry in self.parsed {
-            let mut diagnostics = Diagnostics {
-                path: &entry.relative,
-                errors: &mut self.errors,
+            let mut diag = Diagnostics::new(&entry.relative, &mut self.errors);
+            let ctx = Context {
+                index,
+                workspace_modules,
+                scope: entry.scope,
+                is_crate_root: entry.module_path.is_empty(),
+                module_path: entry.module_path,
+                in_block: false,
+                in_visibility: false,
+                source: &entry.source,
             };
-            walk_file(
-                &entry.file,
-                WalkInput {
-                    crate_name: &self.crate_name,
-                    scope: entry.scope,
-                    module_path: entry.module_path,
-                    crate_modules: &self.crate_modules,
-                    workspace_modules,
-                    visibility: &self.visibility,
-                    definitions: &self.definitions,
-                    root_reexports: &self.root_reexports,
-                    source: &entry.source,
-                    rules,
-                },
-                &mut diagnostics,
-            );
+            walk_file(&entry.file, ctx, rules, &mut diag);
         }
-        self.visibility.finish(&mut self.errors);
+
+        self.index.production.into_inner().check(&mut self.errors);
         self.errors
     }
 }
 
-fn collect_crate(crate_name: &str, src: &Path) -> io::Result<CrateScan> {
-    let mut scan = CrateScan::new(crate_name, src);
-    scan.collect_dir(src, SourceScope::Production)?;
-    Ok(scan)
-}
-
-fn module_path_for(src_root: &Path, file: &Path) -> Vec<String> {
+fn module_path_for(src_root: &Path, file: &Path) -> Key {
     let rel = file.strip_prefix(src_root).unwrap_or(file);
-    let mut parts: Vec<String> = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+    let mut key: Key = rel
+        .iter()
+        .map(|component| component.to_string_lossy().into())
         .collect();
-    if let Some(last) = parts.pop() {
+    if let Some(last) = key.pop() {
         let stem = last.strip_suffix(".rs").unwrap_or(&last);
         if !matches!(stem, "lib" | "main" | "mod") {
-            parts.push(stem.to_owned());
+            key.push(stem.into());
         }
     }
-    parts
-}
-
-fn collect_reexports(items: &[Item], exports: &mut BTreeSet<String>) {
-    for item in items {
-        if let Item::Use(item_use) = item {
-            if matches!(item_use.vis, Visibility::Inherited) || is_test_only(&item_use.attrs) {
-                continue;
-            }
-            collect_reexport_names(&item_use.tree, None, exports);
-        }
-    }
-}
-
-fn collect_reexport_names(tree: &UseTree, parent: Option<&str>, exports: &mut BTreeSet<String>) {
-    match tree {
-        UseTree::Path(path) => {
-            let ident = path.ident.to_string();
-            collect_reexport_names(&path.tree, Some(normalize_ident(&ident)), exports);
-        }
-        UseTree::Group(group) => {
-            for item in &group.items {
-                collect_reexport_names(item, parent, exports);
-            }
-        }
-        UseTree::Name(name) => {
-            if name.ident != "self" {
-                exports.insert(normalize_ident(&name.ident.to_string()).to_owned());
-            } else if let Some(parent) =
-                parent.filter(|p| !matches!(*p, "crate" | "self" | "super"))
-            {
-                exports.insert(parent.to_owned());
-            }
-        }
-        UseTree::Rename(rename) => {
-            if rename.rename != "self" && rename.rename != "_" {
-                exports.insert(normalize_ident(&rename.rename.to_string()).to_owned());
-            }
-        }
-        UseTree::Glob(_) => {}
-    }
-}
-
-// Index the entire layer before checking any impl. An alias introduces no nominal type.
-fn collect_definitions(
-    items: &[Item],
-    path: &[String],
-    definitions: &mut BTreeMap<String, Definitions>,
-) {
-    for item in items {
-        if is_test_only(item_attrs(item)) {
-            continue;
-        }
-        if let Item::Mod(module) = item {
-            if let Some((_, children)) = &module.content {
-                let mut nested = path.to_vec();
-                nested.push(normalize_ident(&module.ident.to_string()).to_owned());
-                collect_definitions(children, &nested, definitions);
-            }
-            continue;
-        }
-        let Some(top) = path.first() else { continue };
-        let defs = definitions.entry(top.clone()).or_default();
-        let (set, ident) = match item {
-            Item::Struct(s) => (&mut defs.types, &s.ident),
-            Item::Enum(e) => (&mut defs.types, &e.ident),
-            Item::Union(u) => (&mut defs.types, &u.ident),
-            Item::Trait(t) => (&mut defs.traits, &t.ident),
-            Item::Type(alias) => {
-                let mut key = path.to_vec();
-                key.push(normalize_ident(&alias.ident.to_string()).to_owned());
-                defs.bindings.insert(key, None);
-                continue;
-            }
-            Item::Use(import) => {
-                collect_bindings(import, path, defs);
-                continue;
-            }
-            _ => continue,
-        };
-        set.insert(normalize_ident(&ident.to_string()).to_owned());
-    }
-}
-
-fn collect_bindings(import: &ItemUse, path: &[String], defs: &mut Definitions) {
-    let mut leaves = Vec::new();
-    flatten_use_tree(&import.tree, &mut Vec::new(), &mut leaves);
-    for leaf in leaves {
-        if leaf.is_glob || leaf.is_anonymous {
-            continue;
-        }
-        let Some(name) = leaf.segments.last().cloned() else {
-            continue;
-        };
-        let binding = leaf.rename.unwrap_or_else(|| name.clone());
-        if path.len() == 1 {
-            defs.imports.insert(binding.clone());
-        }
-        let mut key = path.to_vec();
-        key.push(binding);
-        let local = leaf.segments.first().is_some_and(|root| root == "crate")
-            && leaf.segments.get(1) == path.first();
-        defs.bindings.insert(key, local.then_some(name));
-    }
+    key
 }
 
 fn classify_entry(parent: SourceScope, name: &str) -> SourceScope {
-    if parent == SourceScope::Test || is_test_entry(name) {
-        SourceScope::Test
-    } else {
-        SourceScope::Production
+    match name {
+        "tests" | "tests.rs" | "testing.rs" => SourceScope::Test,
+        _ if name.ends_with("_tests.rs") => SourceScope::Test,
+        _ => parent,
     }
-}
-
-fn is_test_entry(name: &str) -> bool {
-    matches!(name, "tests" | "tests.rs" | "testing.rs") || name.ends_with("_tests.rs")
 }
 
 struct Diagnostics<'a> {
@@ -422,15 +389,20 @@ struct Diagnostics<'a> {
     errors: &'a mut Vec<String>,
 }
 
-impl Diagnostics<'_> {
+impl<'a> Diagnostics<'a> {
+    fn new(path: &'a Path, errors: &'a mut Vec<String>) -> Self {
+        Self { path, errors }
+    }
+
     fn report(&mut self, span: Span, message: impl fmt::Display) {
-        let pos = span.start();
-        self.errors.push(format!(
-            "{}:{}:{}: {message}",
+        let position = span.start();
+        let location = format!(
+            "{}:{}:{}",
             self.path.display(),
-            pos.line,
-            pos.column + 1,
-        ));
+            position.line,
+            position.column + 1
+        );
+        self.errors.push(format!("{location}: {message}"));
     }
 }
 
@@ -442,124 +414,164 @@ struct UseLeaf {
     rename: Option<String>,
 }
 
-fn flatten_use_tree(tree: &UseTree, prefix: &mut Vec<String>, out: &mut Vec<UseLeaf>) {
-    match tree {
-        UseTree::Path(path) => {
-            prefix.push(normalize_ident(&path.ident.to_string()).to_owned());
-            flatten_use_tree(&path.tree, prefix, out);
-            prefix.pop();
-        }
-        UseTree::Name(name) => {
-            let mut segments = prefix.clone();
-            if name.ident != "self" || segments.is_empty() {
-                segments.push(normalize_ident(&name.ident.to_string()).to_owned());
+fn use_leaves(tree: &UseTree) -> Vec<UseLeaf> {
+    fn visit(tree: &UseTree, prefix: &mut Key, leaves: &mut Vec<UseLeaf>) {
+        let (ident, rename) = match tree {
+            UseTree::Path(path) => {
+                prefix.push(ident_name(&path.ident));
+                visit(&path.tree, prefix, leaves);
+                prefix.pop();
+                return;
             }
-            out.push(UseLeaf {
-                segments,
-                span: name.span(),
-                is_glob: false,
-                is_anonymous: false,
-                rename: None,
-            });
-        }
-        UseTree::Rename(rename) => {
-            let mut segments = prefix.clone();
-            if rename.ident != "self" || segments.is_empty() {
-                segments.push(normalize_ident(&rename.ident.to_string()).to_owned());
+            UseTree::Group(group) => {
+                for child in &group.items {
+                    visit(child, prefix, leaves);
+                }
+                return;
             }
-            out.push(UseLeaf {
-                segments,
-                span: rename.span(),
-                is_glob: false,
-                is_anonymous: rename.rename == "_",
-                rename: Some(normalize_ident(&rename.rename.to_string()).to_owned()),
-            });
+            UseTree::Name(name) => (Some(&name.ident), None),
+            UseTree::Rename(rename) => (Some(&rename.ident), Some(ident_name(&rename.rename))),
+            UseTree::Glob(_) => (None, None),
+        };
+        let mut segments = prefix.clone();
+        if let Some(name) = ident.filter(|name| *name != "self" || segments.is_empty()) {
+            segments.push(ident_name(name));
         }
-        UseTree::Glob(glob) => {
-            out.push(UseLeaf {
-                segments: prefix.clone(),
-                span: glob.span(),
-                is_glob: true,
-                is_anonymous: false,
-                rename: None,
-            });
-        }
-        UseTree::Group(group) => {
-            for item in &group.items {
-                flatten_use_tree(item, prefix, out);
+        leaves.push(UseLeaf {
+            segments,
+            span: tree.span(),
+            is_glob: ident.is_none(),
+            is_anonymous: rename.as_deref() == Some("_"),
+            rename,
+        });
+    }
+
+    let mut leaves = Vec::new();
+    visit(tree, &mut Vec::new(), &mut leaves);
+    leaves
+}
+
+fn normalize_ident(raw: &str) -> &str {
+    raw.strip_prefix("r#").unwrap_or(raw)
+}
+
+fn ident_name(ident: &syn::Ident) -> String {
+    normalize_ident(&ident.to_string()).to_owned()
+}
+
+fn path_segments(path: &syn::Path) -> Key {
+    path.segments
+        .iter()
+        .map(|segment| ident_name(&segment.ident))
+        .collect()
+}
+
+fn qualified(module: &[String], ident: &syn::Ident) -> Key {
+    let mut key = module.to_vec();
+    key.push(ident_name(ident));
+    key
+}
+
+fn resolve_path(module: &[String], path: &[String]) -> Key {
+    let mut result = module.to_vec();
+    for segment in path {
+        match segment.as_str() {
+            "crate" => result.clear(),
+            "self" => {}
+            "super" => {
+                result.pop();
             }
+            _ => result.push(segment.clone()),
         }
+    }
+    result
+}
+
+// References preserve locality. A local type nested in Vec<Local> does not
+// make Vec local, nor does an associated type inherit its owner's locality.
+fn nominal_path(ty: &Type) -> Option<&syn::Path> {
+    match ty {
+        Type::Reference(reference) => nominal_path(&reference.elem),
+        Type::Group(group) => nominal_path(&group.elem),
+        Type::Paren(path) => nominal_path(&path.elem),
+        Type::Path(path) if path.qself.is_none() => Some(&path.path),
+        _ => None,
     }
 }
 
-trait Rule {
-    fn applies_to(&self, scope: SourceScope) -> bool;
-    fn check_file(&self, _file: &File, _ctx: &FileContext<'_>, _diagnostics: &mut Diagnostics<'_>) {
+fn is_crate_vis(vis: &Visibility) -> bool {
+    matches!(
+        vis,
+        Visibility::Restricted(restricted)
+            if restricted.in_token.is_none() && restricted.path.is_ident("crate")
+    )
+}
+
+#[derive(PartialEq)]
+enum DeclKind {
+    Type,
+    Trait,
+    Alias,
+    Value,
+    Mod,
+}
+
+fn item_decl(item: &Item) -> Option<(&syn::Ident, &Visibility, DeclKind)> {
+    Some(match item {
+        Item::Struct(declaration) => (&declaration.ident, &declaration.vis, DeclKind::Type),
+        Item::Union(declaration) => (&declaration.ident, &declaration.vis, DeclKind::Type),
+        Item::Enum(declaration) => (&declaration.ident, &declaration.vis, DeclKind::Type),
+        Item::Trait(declaration) => (&declaration.ident, &declaration.vis, DeclKind::Trait),
+        Item::TraitAlias(declaration) => (&declaration.ident, &declaration.vis, DeclKind::Trait),
+        Item::Type(declaration) => (&declaration.ident, &declaration.vis, DeclKind::Alias),
+        Item::Fn(declaration) => (&declaration.sig.ident, &declaration.vis, DeclKind::Value),
+        Item::Const(declaration) => (&declaration.ident, &declaration.vis, DeclKind::Value),
+        Item::Static(declaration) => (&declaration.ident, &declaration.vis, DeclKind::Value),
+        Item::Mod(declaration) => (&declaration.ident, &declaration.vis, DeclKind::Mod),
+        _ => return None,
+    })
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Scope {
+    Restricted(Key),
+    Crate,
+    Public,
+}
+
+impl Scope {
+    fn from_vis(vis: &Visibility, module: &[String]) -> Self {
+        match vis {
+            Visibility::Inherited => Self::Restricted(module.to_vec()),
+            Visibility::Public(_) => Self::Public,
+            Visibility::Restricted(restricted) if restricted.path.is_ident("crate") => Self::Crate,
+            Visibility::Restricted(restricted) => {
+                Self::Restricted(resolve_path(module, &path_segments(&restricted.path)))
+            }
+        }
     }
-    fn check_fn_arg(
-        &self,
-        _arg: &FnArg,
-        _ctx: &FileContext<'_>,
-        _diagnostics: &mut Diagnostics<'_>,
-    ) {
+
+    fn contains(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Public, _) | (Self::Crate, Self::Crate | Self::Restricted(_)) => true,
+            (Self::Restricted(owner), Self::Restricted(child)) => child.starts_with(owner),
+            _ => false,
+        }
     }
-    fn check_item(&self, _item: &Item, _ctx: &FileContext<'_>, _diagnostics: &mut Diagnostics<'_>) {
-    }
-    fn check_restricted(
-        &self,
-        _vis: &syn::VisRestricted,
-        _ctx: &FileContext<'_>,
-        _diagnostics: &mut Diagnostics<'_>,
-    ) {
-    }
-    fn check_items(
-        &self,
-        _items: &[Item],
-        _ctx: &FileContext<'_>,
-        _diagnostics: &mut Diagnostics<'_>,
-    ) {
-    }
-    fn check_impl(
-        &self,
-        _item: &syn::ItemImpl,
-        _ctx: &FileContext<'_>,
-        _diagnostics: &mut Diagnostics<'_>,
-    ) {
-    }
-    fn check_mod(
-        &self,
-        _item: &syn::ItemMod,
-        _ctx: &FileContext<'_>,
-        _diagnostics: &mut Diagnostics<'_>,
-    ) {
-    }
-    fn check_macro(
-        &self,
-        _mac: &Macro,
-        _ctx: &FileContext<'_>,
-        _diagnostics: &mut Diagnostics<'_>,
-    ) {
-    }
-    fn check_verbatim(
-        &self,
-        _tokens: &TokenStream,
-        _ctx: &FileContext<'_>,
-        _diagnostics: &mut Diagnostics<'_>,
-    ) {
-    }
-    fn check_use(
-        &self,
-        _item: &ItemUse,
-        _ctx: &FileContext<'_>,
-        _diagnostics: &mut Diagnostics<'_>,
-    ) {
-    }
-    fn check_path(
-        &self,
-        _path: &syn::Path,
-        _ctx: &FileContext<'_>,
-        _diagnostics: &mut Diagnostics<'_>,
-    ) {
+
+    fn join(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::Public, _) | (_, Self::Public) => Self::Public,
+            (Self::Restricted(left), Self::Restricted(right)) => {
+                let common = left.iter().zip(right).take_while(|(a, b)| a == b).count();
+                if common == 0 {
+                    Self::Crate
+                } else {
+                    Self::Restricted(left[..common].to_vec())
+                }
+            }
+            _ => Self::Crate,
+        }
     }
 }
 

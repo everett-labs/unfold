@@ -15,20 +15,34 @@
 //! Shared token-stream scanner for macro bodies and verbatim AST fragments.
 
 use proc_macro2::Delimiter;
+use proc_macro2::Group;
+use proc_macro2::Ident;
 use proc_macro2::Spacing;
 use proc_macro2::Span;
 use proc_macro2::TokenStream;
 use proc_macro2::TokenTree;
+use proc_macro2::TokenTree::Group as Delimited;
+use proc_macro2::TokenTree::Ident as Word;
+use proc_macro2::TokenTree::Punct;
 use syn::Attribute;
-use syn::ItemImpl;
-use syn::ItemUse;
 use syn::parse::Parser;
 
+use crate::lint::SourceScope;
+use crate::lint::ident_name;
 use crate::lint::walk::is_test_only;
 
 pub(super) struct ScannedSegment {
     pub(super) name: String,
     pub(super) span: Span,
+}
+
+impl From<&Ident> for ScannedSegment {
+    fn from(ident: &Ident) -> Self {
+        Self {
+            name: ident_name(ident),
+            span: ident.span(),
+        }
+    }
 }
 
 pub(super) struct ScannedPath {
@@ -38,274 +52,221 @@ pub(super) struct ScannedPath {
     pub(super) segments: Vec<ScannedSegment>,
 }
 
-pub(super) enum ScannedItem<'a> {
-    Impl(&'a ItemImpl),
-    Use(&'a ItemUse),
+pub(super) enum TokenEvent<'a> {
+    Impl(&'a syn::ItemImpl),
+    MacroCall(&'a Ident),
+    Use {
+        item: &'a syn::ItemUse,
+        dollar_crate: bool,
+    },
     UnparsedExport(Span),
     Ident(&'a ScannedSegment),
     Path(&'a ScannedPath),
 }
 
-pub(super) fn normalize_ident(raw: &str) -> &str {
-    raw.strip_prefix("r#").unwrap_or(raw)
+pub(super) fn scan_tokens(tokens: &TokenStream, scope: SourceScope, emit: &mut Emit) {
+    scan_group(tokens, scope, false, emit);
 }
 
-/// Scans a macro or verbatim token stream for `use` items, identifiers and qualified paths,
-/// recursing into every delimited group.
-pub(super) fn scan_tokens(tokens: &TokenStream, on_item: &mut impl FnMut(ScannedItem<'_>)) {
-    scan_group(tokens, false, on_item);
-}
+type Emit<'a> = dyn FnMut(TokenEvent<'_>, SourceScope) + 'a;
 
-// Macro templates may include test-only imports or entire gated blocks.
-// Skip those subtrees without interpreting the rest of the template as Rust.
-pub(super) fn scan_production_uses(tokens: &TokenStream, on_use: &mut impl FnMut(&ItemUse)) {
-    // Treat the hygienic $crate root as a local path for syn.
-    let mut tokens = tokens.clone().into_iter().peekable();
-    let mut trees = Vec::new();
-    while let Some(token) = tokens.next() {
-        if matches!(&token, TokenTree::Punct(p) if p.as_char() == '$')
-            && matches!(tokens.peek(), Some(TokenTree::Ident(id)) if id == "crate")
-        {
-            continue;
-        }
-        trees.push(token);
-    }
-    let mut i = 0;
-    while i < trees.len() {
-        if matches!(&trees[i..], [TokenTree::Punct(hash), TokenTree::Group(attr), ..]
-            if hash.as_char() == '#' && attr.delimiter() == Delimiter::Bracket)
-        {
-            let attribute = trees[i..i + 2].iter().cloned().collect();
-            i += 2;
-            if Attribute::parse_outer
-                .parse2(attribute)
-                .is_ok_and(|attrs| is_test_only(&attrs))
+fn scan_group(tokens: &TokenStream, scope: SourceScope, in_visibility: bool, emit: &mut Emit) {
+    let trees: Vec<_> = tokens.clone().into_iter().collect();
+    let mut cursor = 0;
+
+    while cursor < trees.len() {
+        let (before, rest) = trees.split_at(cursor);
+        cursor += 1;
+
+        // A path may already have consumed the macro's name. Recognize the call at the bang.
+        match (before, rest) {
+            ([.., Word(ident)], [Punct(bang), Delimited(_), ..])
+                if bang.as_char() == '!' && bang.spacing() == Spacing::Alone =>
             {
-                while let Some(token) = trees.get(i) {
-                    i += 1;
-                    if matches!(token, TokenTree::Punct(p) if p.as_char() == ';')
-                        || matches!(token, TokenTree::Group(g) if g.delimiter() == Delimiter::Brace)
-                    {
-                        break;
-                    }
-                }
+                emit(TokenEvent::MacroCall(ident), scope);
             }
-            continue;
+            _ => {}
         }
-        if let Some((item, next)) =
-            use_prefix(&trees, i).and_then(|(idx, _)| try_parse_use_item(&trees, i, idx))
-        {
-            on_use(&item);
-            i = next;
-            continue;
-        }
-        if let TokenTree::Group(group) = &trees[i] {
-            scan_production_uses(&group.stream(), on_use);
-        }
-        i += 1;
-    }
-}
 
-fn scan_group(
-    tokens: &TokenStream,
-    in_visibility: bool,
-    on_item: &mut impl FnMut(ScannedItem<'_>),
-) {
-    let trees: Vec<TokenTree> = tokens.clone().into_iter().collect();
-    let mut i = 0;
-    while i < trees.len() {
-        let previous = trees[..i].last();
-        if let TokenTree::Group(group) = &trees[i] {
-            // Restricted visibility on non-use items, e.g. pub(in crate::parent) fn.
+        if let Delimited(group) = &rest[0] {
             let nested = group.stream();
-            let visibility = group.delimiter() == Delimiter::Parenthesis
-                && matches!(previous, Some(TokenTree::Ident(ident)) if ident == "pub")
-                && matches!(nested.clone().into_iter().next(), Some(TokenTree::Ident(ident)) if ident == "in");
-            scan_group(&nested, visibility, on_item);
-            i += 1;
+            let restricted = group.delimiter() == Delimiter::Parenthesis
+                && matches!(before, [.., Word(ident)] if ident == "pub")
+                && matches!(nested.clone().into_iter().next(), Some(Word(ident)) if ident == "in");
+            let nested_scope = group_scope(scope, before, group);
+            scan_group(&nested, nested_scope, restricted, emit);
+            continue;
+        }
+        if single_dot(before) {
             continue;
         }
 
-        if is_preceded_by_single_dot(&trees, i) {
-            i += 1;
-            continue;
-        }
-
-        let preceded_by_dollar = matches!(
-            previous,
-            Some(TokenTree::Punct(p)) if p.as_char() == '$'
-        );
-
-        if let Some((use_idx, vis_tokens)) = (!preceded_by_dollar)
-            .then(|| use_prefix(&trees, i))
-            .flatten()
-        {
-            if let Some((item, next)) = try_parse_use_item(&trees, i, use_idx) {
-                if let Some(tokens) = vis_tokens {
-                    scan_group(&tokens, true, on_item);
+        let preceded_by_dollar = before.last().is_some_and(|token| punct(token, '$'));
+        if let Some(prefix) = use_prefix(rest).filter(|_| !preceded_by_dollar) {
+            if let Some((item, dollar_crate, consumed)) = parse_use(before, rest, prefix) {
+                let item_scope = attributed_scope(scope, &item.attrs);
+                if let [_, Delimited(visibility)] = &rest[..prefix] {
+                    scan_group(&visibility.stream(), item_scope, true, emit);
                 }
-                on_item(ScannedItem::Use(&item));
-                i = next;
+                emit(
+                    TokenEvent::Use {
+                        item: &item,
+                        dollar_crate,
+                    },
+                    item_scope,
+                );
+                cursor = before.len() + consumed;
                 continue;
             }
-            // Metavariables in the path can prevent parsing the use tree.
-            // Report the literal export prefix and keep scanning its contents.
-            if use_idx != i {
-                on_item(ScannedItem::UnparsedExport(trees[i].span()));
+            // A metavariable can prevent parsing a literal export prefix.
+            if prefix > 0 {
+                emit(TokenEvent::UnparsedExport(rest[0].span()), scope);
             }
         }
 
-        if let Some(item) = try_parse_impl(&trees, i) {
-            on_item(ScannedItem::Impl(&item));
+        if let Some(item) = parse_impl(before, rest) {
+            emit(
+                TokenEvent::Impl(&item),
+                attributed_scope(scope, &item.attrs),
+            );
         }
 
-        let leading_colon = is_double_colon(&trees, i);
-        let start = if leading_colon { i + 2 } else { i };
-
-        if let Some(TokenTree::Ident(first)) = trees.get(start) {
-            let mut segments = vec![ScannedSegment {
-                name: normalize_ident(&first.to_string()).to_owned(),
-                span: first.span(),
-            }];
-            let mut cursor = start + 1;
-            while is_double_colon(&trees, cursor) {
-                if let Some(TokenTree::Ident(next)) = trees.get(cursor + 2) {
-                    segments.push(ScannedSegment {
-                        name: normalize_ident(&next.to_string()).to_owned(),
-                        span: next.span(),
-                    });
-                    cursor += 3;
-                } else {
-                    break;
-                }
-            }
-            let has_trailing_colon = is_double_colon(&trees, cursor);
-            if segments.len() >= 2 || has_trailing_colon {
-                let path = ScannedPath {
-                    in_visibility,
-                    leading_colon,
-                    preceded_by_dollar,
-                    segments,
-                };
-                on_item(ScannedItem::Path(&path));
-            } else if !preceded_by_dollar {
-                on_item(ScannedItem::Ident(&segments[0]));
-            }
-            i = cursor;
+        let leading_colon = double_colon(rest);
+        let start = if leading_colon { 2 } else { 0 };
+        let (segments, consumed) = scan_segments(rest, start);
+        if segments.is_empty() {
             continue;
         }
-
-        i += 1;
+        cursor = before.len() + consumed;
+        if segments.len() > 1 || double_colon(&rest[consumed..]) {
+            let path = ScannedPath {
+                segments,
+                in_visibility,
+                leading_colon,
+                preceded_by_dollar,
+            };
+            emit(TokenEvent::Path(&path), scope);
+        } else if !preceded_by_dollar {
+            emit(TokenEvent::Ident(&segments[0]), scope);
+        }
     }
 }
 
-// Parse just the header. A macro template's method bodies need not be valid Rust
-// until expansion. Continue scanning the original tokens for paths and nested impls.
-fn try_parse_impl(trees: &[TokenTree], start: usize) -> Option<ItemImpl> {
-    if !matches!(&trees[start], TokenTree::Ident(ident) if ident == "impl") {
-        return None;
+fn attributed_scope(scope: SourceScope, attrs: &[Attribute]) -> SourceScope {
+    if is_test_only(attrs) {
+        SourceScope::Test
+    } else {
+        scope
     }
-    // An opaque return type can also be immediately followed by a body.
-    if matches!(trees[..start].last(), Some(TokenTree::Punct(p)) if p.as_char()=='>') {
-        return None;
+}
+
+// A cfg predicate belongs to the immediately following block. Siblings inherit
+// the enclosing scope even in comma-separated lists and macro templates.
+fn group_scope(scope: SourceScope, before: &[TokenTree], group: &Group) -> SourceScope {
+    if group.delimiter() != Delimiter::Brace {
+        return scope;
     }
-    // Preserve outer attributes so test-only templates follow the AST scope rule.
-    let mut begin = start;
-    if matches!(trees[..begin].last(), Some(TokenTree::Ident(id)) if id == "unsafe") {
-        begin -= 1;
+    let attrs = rewind_attrs(before, before.len());
+    if attrs.is_empty() {
+        return scope;
     }
-    while let [.., TokenTree::Punct(hash), TokenTree::Group(attr)] = &trees[..begin] {
-        if hash.as_char() != '#' || attr.delimiter() != Delimiter::Bracket {
+    Attribute::parse_outer
+        .parse2(attrs)
+        .map_or(scope, |attrs| attributed_scope(scope, &attrs))
+}
+
+fn scan_segments(rest: &[TokenTree], mut cursor: usize) -> (Vec<ScannedSegment>, usize) {
+    let mut segments = Vec::new();
+    while let Some(Word(ident)) = rest.get(cursor) {
+        segments.push(ident.into());
+        cursor += 1;
+        if !double_colon(&rest[cursor..]) || !matches!(rest.get(cursor + 2), Some(Word(_))) {
             break;
         }
-        begin -= 2;
+        cursor += 2;
     }
-    let mut header: TokenStream = trees[begin..start].iter().cloned().collect();
-    for token in &trees[start..] {
+    (segments, cursor)
+}
+
+fn use_prefix(rest: &[TokenTree]) -> Option<usize> {
+    match rest {
+        [Word(ident), ..] if ident == "use" => Some(0),
+        [Word(ident), Word(next), ..] if ident == "pub" && next == "use" => Some(1),
+        [Word(ident), Delimited(group), Word(next), ..] if ident == "pub" && next == "use" => {
+            (group.delimiter() == Delimiter::Parenthesis).then_some(2)
+        }
+        _ => None,
+    }
+}
+
+fn parse_use(
+    before: &[TokenTree],
+    rest: &[TokenTree],
+    prefix: usize,
+) -> Option<(syn::ItemUse, bool, usize)> {
+    let len = rest.iter().position(|token| punct(token, ';'))? + 1;
+    let tail = &rest[prefix + 1..len];
+    // Only the import root can be hygienic. Leave grouped imports intact for recursive scanning.
+    let dollar_crate =
+        matches!(tail, [token, Word(ident), ..] if punct(token, '$') && ident == "crate");
+    let mut tokens = rewind_attrs(before, before.len());
+    tokens.extend(rest[..=prefix].iter().cloned());
+    tokens.extend(tail[usize::from(dollar_crate)..].iter().cloned());
+    Some((syn::parse2(tokens).ok()?, dollar_crate, len))
+}
+
+// Only parse the header. The method bodies may still contain metavariables.
+fn parse_impl(before: &[TokenTree], rest: &[TokenTree]) -> Option<syn::ItemImpl> {
+    if !matches!(&rest[0], Word(ident) if ident == "impl")
+        || before.last().is_some_and(|token| punct(token, '>'))
+    {
+        return None;
+    }
+    let start = match before {
+        [.., Word(ident)] if ident == "unsafe" => before.len() - 1,
+        _ => before.len(),
+    };
+    let mut header = rewind_attrs(before, start);
+    for token in rest {
         match token {
-            TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => {
-                header.extend([TokenTree::Group(proc_macro2::Group::new(
-                    Delimiter::Brace,
-                    TokenStream::new(),
-                ))]);
+            Delimited(group) if group.delimiter() == Delimiter::Brace => {
+                header.extend([Delimited(Group::new(Delimiter::Brace, TokenStream::new()))]);
                 return syn::parse2(header).ok();
             }
-            TokenTree::Punct(p) if p.as_char() == ';' => return None,
-            TokenTree::Punct(p) if p.as_char() == '$' => continue,
+            _ if punct(token, ';') => return None,
+            _ if punct(token, '$') => continue,
             _ => header.extend([token.clone()]),
         }
     }
     None
 }
 
-fn use_prefix(trees: &[TokenTree], start: usize) -> Option<(usize, Option<TokenStream>)> {
-    Some(match trees.get(start) {
-        Some(TokenTree::Ident(ident)) if ident == "use" => (start, None),
-        Some(TokenTree::Ident(ident)) if ident == "pub" => match trees.get(start + 1) {
-            Some(TokenTree::Ident(next)) if next == "use" => (start + 1, None),
-            Some(TokenTree::Group(group))
-                if group.delimiter() == Delimiter::Parenthesis
-                    && matches!(
-                        trees.get(start + 2),
-                        Some(TokenTree::Ident(next)) if next == "use"
-                    ) =>
-            {
-                (start + 2, Some(group.stream()))
-            }
-            _ => return None,
-        },
-        _ => return None,
-    })
-}
-
-fn try_parse_use_item(
-    trees: &[TokenTree],
-    start: usize,
-    use_idx: usize,
-) -> Option<(ItemUse, usize)> {
-    // Skip precise-capturing `use<...>` and other non-`ItemUse` forms quickly.
-    match trees.get(use_idx + 1) {
-        Some(TokenTree::Ident(_)) => {}
-        Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Brace => {}
-        Some(TokenTree::Punct(p)) if matches!(p.as_char(), ':' | '*') => {}
-        _ => return None,
+fn rewind_attrs(before: &[TokenTree], mut start: usize) -> TokenStream {
+    while let [.., hash, Delimited(group)] = &before[..start] {
+        if !punct(hash, '#') || group.delimiter() != Delimiter::Bracket {
+            break;
+        }
+        start -= 2;
     }
-
-    let semi_idx = trees
-        .iter()
-        .enumerate()
-        .skip(use_idx + 1)
-        .find_map(|(idx, tree)| {
-            matches!(tree, TokenTree::Punct(p) if p.as_char() == ';').then_some(idx)
-        })?;
-
-    let stream: TokenStream = trees[start..=semi_idx].iter().cloned().collect();
-    let item = syn::parse2::<ItemUse>(stream).ok()?;
-    Some((item, semi_idx + 1))
+    before[start..].iter().cloned().collect()
 }
 
-fn is_preceded_by_single_dot(trees: &[TokenTree], idx: usize) -> bool {
-    let Some(prev_idx) = idx.checked_sub(1) else {
-        return false;
-    };
-    let is_dot = matches!(
-        trees.get(prev_idx),
-        Some(TokenTree::Punct(p)) if p.as_char() == '.'
-    );
-    if !is_dot {
-        return false;
-    }
-    let is_range_dot = matches!(
-        prev_idx.checked_sub(1).and_then(|pp| trees.get(pp)),
-        Some(TokenTree::Punct(p)) if p.as_char() == '.' && p.spacing() == Spacing::Joint
-    );
-    !is_range_dot
+fn punct(token: &TokenTree, ch: char) -> bool {
+    matches!(token, Punct(punctuation) if punctuation.as_char() == ch)
 }
 
-fn is_double_colon(trees: &[TokenTree], idx: usize) -> bool {
+fn double_colon(rest: &[TokenTree]) -> bool {
     matches!(
-        (trees.get(idx), trees.get(idx + 1)),
-        (Some(TokenTree::Punct(a)), Some(TokenTree::Punct(b)))
-            if a.as_char() == ':' && a.spacing() == Spacing::Joint && b.as_char() == ':'
+        rest,
+        [Punct(first), second, ..]
+            if first.as_char() == ':' && first.spacing() == Spacing::Joint && punct(second, ':')
     )
+}
+
+fn single_dot(before: &[TokenTree]) -> bool {
+    matches!(before, [.., last] if punct(last, '.'))
+        && !matches!(
+            before,
+            [.., Punct(first), _] if first.as_char() == '.' && first.spacing() == Spacing::Joint
+        )
 }

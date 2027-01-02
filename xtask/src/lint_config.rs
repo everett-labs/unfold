@@ -20,384 +20,219 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::process;
 
-use syn::AttrStyle;
 use syn::Meta;
-use syn::Token;
 use syn::punctuated::Punctuated;
 
 use crate::ROOT;
+use crate::lint::entries;
+use crate::lint::finish;
 
 pub(super) fn check() -> io::Result<()> {
     let root = Path::new(ROOT);
     let mut errors = Vec::new();
-    collect_errors(root, &mut errors)?;
-    if !errors.is_empty() {
-        errors.sort();
-        for error in errors {
-            eprintln!("{error}");
-        }
-        process::exit(1);
-    }
-    println!("Lint config checks passed");
-    Ok(())
-}
-
-const CORE_LIB: &str = "crates/unfold-core/src/lib.rs";
-
-#[derive(Clone, Copy)]
-struct TableDelta {
-    overrides: &'static [(&'static str, &'static str)],
-    omitted: &'static [&'static str],
-    extra: &'static [(&'static str, &'static str)],
-}
-
-const EMPTY_DELTA: TableDelta = TableDelta {
-    overrides: &[],
-    omitted: &[],
-    extra: &[],
-};
-
-const BINDING_CLIPPY_DELTA: TableDelta = TableDelta {
-    overrides: &[],
-    omitted: &[],
-    // Root omits `tests_outside_test_module` because `tests-integration` is a member crate.
-    extra: &[("tests_outside_test_module", "\"deny\"")],
-};
-
-fn rust_delta(binding: &str) -> TableDelta {
-    match binding {
-        "shared" => TableDelta {
-            // `bindings/shared` has no FFI boundary and strengthens `deny` to `forbid`.
-            overrides: &[("unsafe_code", "\"forbid\"")],
-            omitted: &[],
-            extra: &[],
-        },
-        "wasm" => TableDelta {
-            // `bindings/wasm` exposes raw pointer FFI exports guarded by `unsafe_op_in_unsafe_fn`.
-            overrides: &[],
-            omitted: &["unsafe_code"],
-            extra: &[],
-        },
-        _ => EMPTY_DELTA,
-    }
-}
-
-fn collect_errors(root: &Path, errors: &mut Vec<String>) -> io::Result<()> {
-    let bindings = discover_crates(&root.join("bindings"))?;
-    if bindings.is_empty() {
-        errors.push("bindings/: no binding crates with Cargo.toml found".to_owned());
-        return Ok(());
-    }
-
-    let root_manifest = fs::read_to_string(root.join("Cargo.toml"))?;
-    let core_lib = fs::read_to_string(root.join(CORE_LIB))?;
-
-    let mut binding_manifests = Vec::with_capacity(bindings.len());
+    let read = |path: &str| fs::read_to_string(root.join(path));
     let mut libs = Vec::new();
-    for name in &bindings {
-        let manifest_rel = format!("bindings/{name}/Cargo.toml");
-        binding_manifests.push((
-            name.as_str(),
-            manifest_rel.clone(),
-            fs::read_to_string(root.join(&manifest_rel))?,
-        ));
-        let lib_rel = format!("bindings/{name}/src/lib.rs");
-        let lib_path = root.join(&lib_rel);
-        if lib_path.is_file() {
-            libs.push((lib_rel, fs::read_to_string(lib_path)?));
-        } else {
-            errors.push(format!("{lib_rel}: missing crate root"));
-        }
-    }
+    let mut bindings = Vec::new();
 
-    for name in discover_crates(&root.join("crates"))? {
-        let lib_rel = format!("crates/{name}/src/lib.rs");
-        let lib_path = root.join(&lib_rel);
-        if lib_rel != CORE_LIB && lib_path.is_file() {
-            libs.push((lib_rel, fs::read_to_string(lib_path)?));
-        }
-    }
-
-    check_manifest_sync(&root_manifest, &binding_manifests, errors);
-    check_crate_guard_sync(&core_lib, &libs, errors);
-    Ok(())
-}
-
-fn discover_crates(dir: &Path) -> io::Result<Vec<String>> {
-    let mut names = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() && path.join("Cargo.toml").is_file() {
-            names.push(entry.file_name().to_string_lossy().into_owned());
-        }
-    }
-    names.sort();
-    Ok(names)
-}
-
-fn check_manifest_sync(
-    root_manifest: &str,
-    bindings: &[(&str, String, String)],
-    errors: &mut Vec<String>,
-) {
-    let root_rust = parse_lint_table("Cargo.toml", root_manifest, "workspace.lints.rust", errors);
-    let root_clippy = parse_lint_table(
-        "Cargo.toml",
-        root_manifest,
-        "workspace.lints.clippy",
-        errors,
-    );
-    let (Some(root_rust), Some(root_clippy)) = (root_rust, root_clippy) else {
-        return;
-    };
-
-    for (name, path, content) in bindings {
-        compare_section(
-            path,
-            content,
-            "lints.rust",
-            &root_rust,
-            rust_delta(name),
-            errors,
-        );
-        compare_section(
-            path,
-            content,
-            "lints.clippy",
-            &root_clippy,
-            BINDING_CLIPPY_DELTA,
-            errors,
-        );
-    }
-}
-
-fn compare_section(
-    path: &str,
-    content: &str,
-    section: &str,
-    root_table: &BTreeMap<String, String>,
-    delta: TableDelta,
-    errors: &mut Vec<String>,
-) {
-    let Some(actual) = parse_lint_table(path, content, section, errors) else {
-        return;
-    };
-    let mut expected = root_table.clone();
-    for &(key, value) in delta.overrides {
-        if expected.insert(key.to_owned(), value.to_owned()).is_none() {
-            errors.push(format!(
-                "{path}: [{section}] override `{key}` is not present in root Cargo.toml"
-            ));
-        }
-    }
-    for &key in delta.omitted {
-        if expected.remove(key).is_none() {
-            errors.push(format!(
-                "{path}: [{section}] omitted lint `{key}` is not present in root Cargo.toml"
-            ));
-        }
-    }
-    for &(key, value) in delta.extra {
-        if expected.insert(key.to_owned(), value.to_owned()).is_some() {
-            errors.push(format!(
-                "{path}: [{section}] extra lint `{key}` is already present in root Cargo.toml"
-            ));
-        }
-    }
-
-    for (key, expected_val) in &expected {
-        match actual.get(key) {
-            None => errors.push(format!(
-                "{path}: [{section}] missing `{key} = {expected_val}`"
-            )),
-            Some(actual_val) if actual_val != expected_val => errors.push(format!(
-                "{path}: [{section}] `{key}` is {actual_val}, expected {expected_val}"
-            )),
-            Some(_) => {}
-        }
-    }
-    for (key, actual_val) in &actual {
-        if !expected.contains_key(key) {
-            errors.push(format!(
-                "{path}: [{section}] unexpected `{key} = {actual_val}` not in Cargo.toml"
-            ));
-        }
-    }
-}
-
-fn parse_lint_table(
-    path: &str,
-    source: &str,
-    target_section: &str,
-    errors: &mut Vec<String>,
-) -> Option<BTreeMap<String, String>> {
-    let mut entries = BTreeMap::new();
-    let mut in_section = false;
-    let mut found = false;
-    let mut pending_key: Option<(usize, String, String)> = None;
-
-    for (idx, raw_line) in source.lines().enumerate() {
-        let line_no = idx + 1;
-        let line = strip_toml_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some((start_line, key, mut value)) = pending_key.take() {
-            value.push(' ');
-            value.push_str(line);
-            if brace_balance(&value) > 0 {
-                pending_key = Some((start_line, key, value));
+    for parent in ["bindings", "crates"] {
+        for (name, dir) in entries(&root.join(parent))? {
+            if !dir.join("Cargo.toml").is_file() {
                 continue;
             }
-            insert_entry(
-                path,
-                target_section,
-                start_line,
-                key,
-                value,
-                &mut entries,
-                errors,
-            );
-            continue;
+            let path = format!("{parent}/{name}/src/lib.rs");
+            if parent == "bindings" {
+                let manifest = format!("{parent}/{name}/Cargo.toml");
+                let source = read(&manifest)?;
+                bindings.push((name, manifest, source));
+            }
+            if path != CORE_LIB && root.join(&path).is_file() {
+                libs.push((path.clone(), read(&path)?));
+            } else if parent == "bindings" {
+                errors.push(format!("{path}: missing crate root"));
+            }
         }
-        if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            let header = header.trim();
-            if header == target_section {
-                if found {
+    }
+
+    if bindings.is_empty() {
+        errors.push("bindings/: no binding crates with Cargo.toml found".into());
+    } else {
+        check_manifest_sync(&read("Cargo.toml")?, &bindings, &mut errors);
+        check_crate_guard_sync(&read(CORE_LIB)?, &libs, &mut errors);
+    }
+    finish(errors, "Lint config checks passed");
+    Ok(())
+}
+
+pub(super) fn meta_list_args(meta: &Meta) -> Option<Punctuated<Meta, syn::Token![,]>> {
+    let list = meta.require_list().ok()?;
+    list.parse_args_with(Punctuated::parse_terminated).ok()
+}
+
+const GUARD: &str = "`#![cfg_attr(not(test), deny(...))]`";
+const CORE_LIB: &str = "crates/unfold-core/src/lib.rs";
+
+type Table = BTreeMap<String, String>;
+
+type Manifest = (String, String, String);
+
+fn check_manifest_sync(root: &str, bindings: &[Manifest], errors: &mut Vec<String>) {
+    let mut table = |section| parse_table("Cargo.toml", root, section, errors);
+    let rust = table("workspace.lints.rust");
+    let clippy = table("workspace.lints.clippy");
+    let (Some(rust), Some(clippy)) = (rust, clippy) else {
+        return;
+    };
+
+    for (name, path, source) in bindings {
+        for (section, root) in [("lints.rust", &rust), ("lints.clippy", &clippy)] {
+            let Some(actual) = parse_table(path, source, section, errors) else {
+                continue;
+            };
+            let prefix = format!("{path}: [{section}]");
+            let expected = binding_lints(root, name, section, &prefix, errors);
+
+            for (key, expected_value) in &expected {
+                match actual.get(key) {
+                    None => errors.push(format!("{prefix} missing `{key} = {expected_value}`")),
+                    Some(actual_value) if actual_value != expected_value => errors.push(format!(
+                        "{prefix} `{key}` is {actual_value}, expected {expected_value}"
+                    )),
+                    _ => {}
+                }
+            }
+            for (key, value) in actual {
+                if !expected.contains_key(&key) {
                     errors.push(format!(
-                        "{path}:{line_no}: duplicate [{target_section}] section"
+                        "{prefix} unexpected `{key} = {value}` not in Cargo.toml"
                     ));
                 }
-                in_section = true;
-                found = true;
-            } else if header
-                .strip_prefix(target_section)
-                .is_some_and(|rest| rest.trim_start().starts_with('.'))
+            }
+        }
+    }
+}
+
+// Standalone bindings mirror the workspace except for these deliberate differences.
+// Report stale exceptions when the corresponding workspace lint changes.
+fn binding_lints(
+    root: &Table,
+    binding: &str,
+    section: &str,
+    prefix: &str,
+    errors: &mut Vec<String>,
+) -> Table {
+    let mut expected = root.clone();
+    match (section, binding) {
+        ("lints.clippy", _) => {
+            let extra = "tests_outside_test_module";
+            if expected.insert(extra.into(), "\"deny\"".into()).is_some() {
+                errors.push(format!(
+                    "{prefix} extra lint `{extra}` is already present in root Cargo.toml"
+                ));
+            }
+        }
+        ("lints.rust", "shared") => {
+            if expected
+                .insert("unsafe_code".into(), "\"forbid\"".into())
+                .is_none()
             {
                 errors.push(format!(
-                    "{path}:{line_no}: declare lints directly inside [{target_section}] instead of subtable [{header}]"
+                    "{prefix} override `unsafe_code` is not present in root Cargo.toml"
                 ));
-                in_section = false;
-            } else {
-                in_section = false;
+            }
+        }
+        ("lints.rust", "wasm") => {
+            if expected.remove("unsafe_code").is_none() {
+                errors.push(format!(
+                    "{prefix} omitted lint `unsafe_code` is not present in root Cargo.toml"
+                ));
+            }
+        }
+        _ => {}
+    }
+    expected
+}
+
+fn parse_table(path: &str, source: &str, section: &str, errors: &mut Vec<String>) -> Option<Table> {
+    let mut entries = Table::new();
+    let mut active = false;
+    let mut found = false;
+    let mut lines = source
+        .lines()
+        .enumerate()
+        .map(|(i, line)| (i + 1, scan_toml_code(line).0.trim()))
+        .filter(|(_, line)| !line.is_empty());
+
+    while let Some((line_number, line)) = lines.next() {
+        let location = format!("{path}:{line_number}");
+        if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let header = header.trim();
+            active = header == section;
+            if active && found {
+                errors.push(format!("{location}: duplicate [{section}] section"));
+            }
+            found |= active;
+            let suffix = header.strip_prefix(section).unwrap_or_default();
+            if suffix.trim_start().starts_with('.') {
+                errors.push(format!(
+                    "{location}: declare lints directly inside [{section}] \
+                     instead of subtable [{header}]"
+                ));
             }
             continue;
         }
-        if !in_section {
+        if !active {
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
-            errors.push(format!(
-                "{path}:{line_no}: expected `key = value` in [{target_section}]"
-            ));
+            errors.push(format!("{location}: expected `key = value` in [{section}]"));
             continue;
         };
-        let key = key.trim().to_owned();
-        let value = value.trim().to_owned();
-        if brace_balance(&value) > 0 {
-            pending_key = Some((line_no, key, value));
-            continue;
+
+        let key = key.trim();
+        let mut value = value.trim().to_owned();
+        while scan_toml_code(&value).1 > 0 {
+            let Some((_, tail)) = lines.next() else {
+                errors.push(format!(
+                    "{location}: unterminated inline table for `{key}` in [{section}]"
+                ));
+                return Some(entries);
+            };
+            value.push(' ');
+            value.push_str(tail);
         }
-        insert_entry(
-            path,
-            target_section,
-            line_no,
-            key,
-            value,
-            &mut entries,
-            errors,
-        );
+        let normalized = value.split_whitespace().collect::<Vec<_>>().join(" ");
+        if entries.insert(key.into(), normalized).is_some() {
+            errors.push(format!("{location}: duplicate lint `{key}` in [{section}]"));
+        }
     }
-    if let Some((start_line, key, _)) = pending_key {
-        errors.push(format!(
-            "{path}:{start_line}: unterminated inline table for `{key}` in [{target_section}]"
-        ));
-    }
+
     if !found {
-        errors.push(format!("{path}: missing [{target_section}] section"));
-        return None;
+        errors.push(format!("{path}: missing [{section}] section"));
     }
-    Some(entries)
+    found.then_some(entries)
 }
 
-fn insert_entry(
-    path: &str,
-    section: &str,
-    line_no: usize,
-    key: String,
-    value: String,
-    entries: &mut BTreeMap<String, String>,
-    errors: &mut Vec<String>,
-) {
-    let normalized = value.split_whitespace().collect::<Vec<_>>().join(" ");
-    if entries.insert(key.clone(), normalized).is_some() {
-        errors.push(format!(
-            "{path}:{line_no}: duplicate lint `{key}` in [{section}]"
-        ));
-    }
-}
-
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
+// Ignore comments and count inline-table delimiters outside quoted text.
+fn scan_toml_code(line: &str) -> (&str, isize) {
+    let mut depth = 0;
+    let mut quote = None;
+    let mut chars = line.char_indices();
+    while let Some((i, ch)) = chars.next() {
+        match (quote, ch) {
+            (Some('"'), '\\') => {
+                chars.next();
             }
-        } else if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-        } else {
-            match ch {
-                '"' => in_double = true,
-                '\'' => in_single = true,
-                '#' => return &line[..idx],
-                _ => {}
-            }
+            (Some(q), c) if q == c => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(ch),
+            (None, '#') => return (&line[..i], depth),
+            (None, '{') => depth += 1,
+            (None, '}') => depth -= 1,
+            _ => {}
         }
     }
-    line
-}
-
-fn brace_balance(text: &str) -> isize {
-    let mut depth = 0isize;
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for ch in text.chars() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-        } else {
-            match ch {
-                '"' => in_double = true,
-                '\'' => in_single = true,
-                '{' => depth += 1,
-                '}' => depth -= 1,
-                _ => {}
-            }
-        }
-    }
-    depth
+    (line, depth)
 }
 
 fn check_crate_guard_sync(core_lib: &str, libs: &[(String, String)], errors: &mut Vec<String>) {
@@ -405,9 +240,7 @@ fn check_crate_guard_sync(core_lib: &str, libs: &[(String, String)], errors: &mu
         return;
     };
     if expected.is_empty() {
-        errors.push(format!(
-            "{CORE_LIB}: expected non-empty `#![cfg_attr(not(test), deny(...))]` guard"
-        ));
+        errors.push(format!("{CORE_LIB}: expected non-empty {GUARD} guard"));
         return;
     }
     for (path, source) in libs {
@@ -416,55 +249,48 @@ fn check_crate_guard_sync(core_lib: &str, libs: &[(String, String)], errors: &mu
         };
         for lint in expected.difference(&actual) {
             errors.push(format!(
-                "{path}: missing `{lint}` in `#![cfg_attr(not(test), deny(...))]` (present in {CORE_LIB})"
+                "{path}: missing `{lint}` in {GUARD} (present in {CORE_LIB})"
             ));
         }
         for lint in actual.difference(&expected) {
             errors.push(format!(
-                "{path}: unexpected `{lint}` in `#![cfg_attr(not(test), deny(...))]` (missing from {CORE_LIB})"
+                "{path}: unexpected `{lint}` in {GUARD} (missing from {CORE_LIB})"
             ));
         }
     }
 }
 
-fn production_guards(
-    path: &str,
-    source: &str,
-    errors: &mut Vec<String>,
-) -> Option<BTreeSet<String>> {
-    let file = match syn::parse_file(source) {
-        Ok(file) => file,
-        Err(err) => {
-            errors.push(format!("{path}: failed to parse Rust source: {err}"));
-            return None;
-        }
-    };
+fn is_not_test(meta: &Meta) -> bool {
+    meta.path().is_ident("not")
+        && meta_list_args(meta).is_some_and(|args| {
+            args.len() == 1 && matches!(&args[0], Meta::Path(path) if path.is_ident("test"))
+        })
+}
+
+type Guards = BTreeSet<String>;
+
+fn production_guards(path: &str, source: &str, errors: &mut Vec<String>) -> Option<Guards> {
+    let file = syn::parse_file(source)
+        .map_err(|error| errors.push(format!("{path}: failed to parse Rust source: {error}")))
+        .ok()?;
+
     let mut denies = BTreeSet::new();
     let mut unconditional = BTreeSet::new();
-    for attr in &file.attrs {
-        if !matches!(attr.style, AttrStyle::Inner(_)) {
-            continue;
-        }
-        if attr.path().is_ident("deny") {
+    for attr in file.attrs {
+        if attr.path().is_ident("cfg_attr") {
+            let Some(args) = meta_list_args(&attr.meta) else {
+                continue;
+            };
+            if args.first().is_some_and(is_not_test) {
+                for meta in args.iter().skip(1) {
+                    collect_denies(meta, path, &mut denies, errors)?;
+                }
+            }
+        } else {
             collect_denies(&attr.meta, path, &mut unconditional, errors)?;
-            continue;
-        }
-        if !attr.path().is_ident("cfg_attr") {
-            continue;
-        }
-        let Ok(nested) = attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-        else {
-            continue;
-        };
-        let mut iter = nested.iter();
-        if !iter.next().is_some_and(is_not_test) {
-            continue;
-        }
-        for meta in iter {
-            collect_denies(meta, path, &mut denies, errors)?;
         }
     }
-    // Standalone bindings enforce this lint in their manifests instead.
+
     if path.starts_with("crates/") && !unconditional.contains("clippy::tests_outside_test_module") {
         errors.push(format!(
             "{path}: missing `#![deny(clippy::tests_outside_test_module)]`"
@@ -476,126 +302,100 @@ fn production_guards(
 fn collect_denies(
     meta: &Meta,
     path: &str,
-    denies: &mut BTreeSet<String>,
+    denies: &mut Guards,
     errors: &mut Vec<String>,
 ) -> Option<()> {
-    let Meta::List(list) = meta else {
-        return Some(());
-    };
-    if !list.path.is_ident("deny") {
+    if !matches!(meta, Meta::List(list) if list.path.is_ident("deny")) {
         return Some(());
     }
-    let Ok(lints) = list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated) else {
+    let Some(args) = meta_list_args(meta) else {
         errors.push(format!("{path}: failed to parse `deny(...)` lint list"));
         return None;
     };
-    for lint in lints {
-        if let Meta::Path(lint_path) = lint {
-            let canonical = lint_path
+
+    for arg in args {
+        if let Meta::Path(lint) = arg {
+            let segments: Vec<_> = lint
                 .segments
                 .iter()
-                .map(|seg| seg.ident.to_string())
-                .collect::<Vec<_>>()
-                .join("::");
-            denies.insert(canonical);
+                .map(|segment| segment.ident.to_string())
+                .collect();
+            denies.insert(segments.join("::"));
         }
     }
     Some(())
-}
-
-fn is_not_test(meta: &Meta) -> bool {
-    let Meta::List(list) = meta else {
-        return false;
-    };
-    if !list.path.is_ident("not") {
-        return false;
-    }
-    let Ok(inner) = list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated) else {
-        return false;
-    };
-    inner.len() == 1
-        && inner
-            .first()
-            .is_some_and(|item| matches!(item, Meta::Path(p) if p.is_ident("test")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const SAMPLE_ROOT: &str = r#"
-[workspace.lints.rust]
-unknown_lints = "deny"
-unsafe_code = "deny"
-unused_must_use = "deny"
+    const ROOT_TABLE: &str = r#"
+        [workspace.lints.rust]
+        unknown_lints = "deny"
+        unsafe_code = "deny"
+        unused_must_use = "deny"
 
-[workspace.lints.clippy]
-dbg_macro = "deny"
-excessive_nesting = "deny"
-"#;
+        [workspace.lints.clippy]
+        dbg_macro = "deny"
+        excessive_nesting = "deny"
+    "#;
 
-    #[track_caller]
+    const EXTRA: &str = "tests_outside_test_module = \"deny\"\n";
+    const GUARD: &str = "#![cfg_attr(not(test), deny(clippy::panic))]";
+    const TESTS: &str = "#![deny(clippy::tests_outside_test_module)]";
+
+    fn manifest() -> String {
+        ROOT_TABLE.replace("workspace.", "") + EXTRA
+    }
+
+    fn binding(name: &str, source: String) -> Manifest {
+        (name.into(), format!("bindings/{name}/Cargo.toml"), source)
+    }
+
     fn assert_diagnostics(errors: &[String], expected: &[&str]) {
         for message in expected {
             assert!(
-                errors.iter().any(|e| e.contains(message)),
-                "missing {message:?} in {errors:?}"
+                errors.iter().any(|error| error.contains(message)),
+                "missing {message}: {errors:?}"
             );
         }
     }
 
     #[test]
-    fn manifest_sync_accepts_expected_binding_deltas() {
-        let shared = r#"
-[lints.rust]
-unknown_lints = "deny"
-unsafe_code = "forbid"
-unused_must_use = "deny"
+    fn toml_scanner_ignores_escaped_quotes_braces_and_comment_markers() {
+        let code = r##"{ reason = "say \"#}\"", level = 'deny' } "##;
+        assert_eq!(scan_toml_code(&format!("{code}# trailing")), (code, 0));
+    }
 
-[lints.clippy]
-dbg_macro = "deny"
-excessive_nesting = "deny"
-tests_outside_test_module = "deny"
-"#;
-        let wasm = r#"
-[lints.rust]
-unknown_lints = "deny" # inline comment
-unused_must_use = "deny"
-
-[lints.clippy]
-dbg_macro = "deny"
-excessive_nesting = "deny"
-tests_outside_test_module = "deny"
-"#;
-        let bindings = [
-            ("shared", "bindings/shared/Cargo.toml".into(), shared.into()),
-            ("wasm", "bindings/wasm/Cargo.toml".into(), wasm.into()),
-        ];
+    #[test]
+    fn bindings_can_override_or_omit_unsafe_code() {
+        let shared = manifest().replace("unsafe_code = \"deny\"", "unsafe_code = \"forbid\"");
+        let wasm = manifest().replace(r#"unsafe_code = "deny""#, "").replace(
+            r#"unknown_lints = "deny""#,
+            r#"unknown_lints = "deny" # inline comment"#,
+        );
         let mut errors = Vec::new();
-        check_manifest_sync(SAMPLE_ROOT, &bindings, &mut errors);
+        let manifests = [binding("shared", shared), binding("wasm", wasm)];
+        check_manifest_sync(ROOT_TABLE, &manifests, &mut errors);
         assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[test]
-    fn manifest_sync_reports_missing_mismatched_extra_and_duplicate_entries() {
-        let drifted = r#"
-[lints.rust]
-unknown_lints = "warn"
-unsafe_code = "deny"
-unsafe_code = "deny"
-extra_rust = "deny"
+    fn manifest_reports_duplicate_missing_extra_and_changed_lints() {
+        let drift = r#"
+            [lints.rust]
+            unknown_lints = "warn"
+            unsafe_code = "deny"
+            unsafe_code = "deny"
+            extra_rust = "deny"
 
-[lints.clippy]
-dbg_macro = "deny"
-tests_outside_test_module = "deny"
-"#;
-        let bindings = [(
-            "python",
-            "bindings/python/Cargo.toml".into(),
-            drifted.into(),
-        )];
+            [lints.clippy]
+            dbg_macro = "deny"
+            tests_outside_test_module = "deny"
+        "#;
         let mut errors = Vec::new();
-        check_manifest_sync(SAMPLE_ROOT, &bindings, &mut errors);
+        check_manifest_sync(ROOT_TABLE, &[binding("python", drift.into())], &mut errors);
         assert_diagnostics(
             &errors,
             &[
@@ -609,30 +409,19 @@ tests_outside_test_module = "deny"
     }
 
     #[test]
-    fn manifest_sync_rejects_lint_subtables_duplicate_sections_and_stale_extras() {
-        let root_with_extra = format!("{SAMPLE_ROOT}tests_outside_test_module = \"forbid\"\n");
-        let binding = r#"
-[lints.rust]
-unknown_lints = "deny"
-unsafe_code = "deny"
-unused_must_use = "deny"
-
-[lints.rust]
-[lints.rust.unsafe_code]
-level = "allow"
-
-[lints.clippy]
-dbg_macro = "deny"
-excessive_nesting = "deny"
-tests_outside_test_module = "deny"
-"#;
-        let bindings = [(
-            "python",
-            "bindings/python/Cargo.toml".into(),
-            binding.into(),
-        )];
+    fn manifest_rejects_duplicate_sections_subtables_and_stale_exceptions() {
+        let root = format!("{ROOT_TABLE}tests_outside_test_module = \"forbid\"\n");
+        let source = manifest().replace(
+            "[lints.clippy]",
+            r#"
+                [lints.rust]
+                [lints.rust.unsafe_code]
+                level = "allow"
+                [lints.clippy]
+            "#,
+        );
         let mut errors = Vec::new();
-        check_manifest_sync(&root_with_extra, &bindings, &mut errors);
+        check_manifest_sync(&root, &[binding("python", source)], &mut errors);
         assert_diagnostics(
             &errors,
             &[
@@ -644,64 +433,49 @@ tests_outside_test_module = "deny"
     }
 
     #[test]
-    fn kernel_crates_require_both_production_and_test_module_guards() {
-        let production = "#![cfg_attr(not(test), deny(clippy::panic))]";
-        let tests = "#![deny(clippy::tests_outside_test_module)]";
-        let core = format!("{production}\n{tests}");
-        for path in [
-            "crates/unfold-math/src/lib.rs",
-            "crates/unfold-pricing/src/lib.rs",
-        ] {
-            for (source, missing) in [
-                (production, "tests_outside_test_module"),
-                (tests, "clippy::panic"),
-            ] {
-                let mut errors = Vec::new();
-                check_crate_guard_sync(&core, &[(path.into(), source.into())], &mut errors);
-                assert!(
-                    matches!(&errors[..], [error] if error.starts_with(path) && error.contains(missing)),
-                    "{errors:?}"
-                );
+    fn kernel_libraries_require_production_and_unconditional_guards() {
+        let core = format!("{GUARD}\n{TESTS}");
+        let lint = "tests_outside_test_module";
+        for name in ["unfold-math", "unfold-pricing"] {
+            let path = &format!("crates/{name}/src/lib.rs");
+            for (source, missing) in [(GUARD, lint), (TESTS, "clippy::panic")] {
+                let errors = guards(&core, path, source);
+                assert_eq!(errors.len(), 1, "{errors:?}");
+                assert!(errors[0].starts_with(path) && errors[0].contains(missing));
             }
-
-            let mut errors = Vec::new();
-            check_crate_guard_sync(&core, &[(path.into(), core.clone())], &mut errors);
-            assert!(errors.is_empty(), "{errors:?}");
+            assert!(guards(&core, path, &core).is_empty());
         }
     }
 
-    #[test]
-    fn crate_guard_sync_accepts_split_attributes_and_flags_drift() {
-        let core = r#"
-#![cfg_attr(
-    not(test),
-    deny(clippy::panic, clippy::unwrap_used)
-)]
-#![deny(clippy::tests_outside_test_module)]
-"#;
-        let split_ok = r#"
-#![cfg_attr(not(test), deny(clippy::unwrap_used))]
-#![cfg_attr(not(test), deny(clippy::panic))]
-"#;
-        let drifted = r#"
-#![cfg_attr(not(test), deny(clippy::panic, clippy::expect_used))]
-"#;
-        let mut ok_errors = Vec::new();
-        check_crate_guard_sync(
-            core,
-            &[("bindings/python/src/lib.rs".into(), split_ok.into())],
-            &mut ok_errors,
-        );
-        assert!(ok_errors.is_empty(), "{ok_errors:?}");
+    fn guards(core: &str, path: &str, source: &str) -> Vec<String> {
+        let mut errors = Vec::new();
+        check_crate_guard_sync(core, &[(path.into(), source.into())], &mut errors);
+        errors
+    }
 
-        let mut drift_errors = Vec::new();
-        check_crate_guard_sync(
-            core,
-            &[("bindings/wasm/src/lib.rs".into(), drifted.into())],
-            &mut drift_errors,
-        );
+    const CORE_GUARDS: &str = r#"
+        #![cfg_attr(
+            not(test),
+            deny(clippy::panic, clippy::unwrap_used)
+        )]
+        #![deny(clippy::tests_outside_test_module)]
+    "#;
+
+    #[test]
+    fn bindings_can_split_denies_across_attributes() {
+        let split = r#"
+            #![cfg_attr(not(test), deny(clippy::unwrap_used))]
+            #![cfg_attr(not(test), deny(clippy::panic))]
+        "#;
+        assert!(guards(CORE_GUARDS, "bindings/python/src/lib.rs", split).is_empty());
+    }
+
+    #[test]
+    fn binding_guards_report_missing_and_unexpected_denies() {
+        let drift = "#![cfg_attr(not(test), deny(clippy::panic, clippy::expect_used))]";
+        let errors = guards(CORE_GUARDS, "bindings/wasm/src/lib.rs", drift);
         assert_diagnostics(
-            &drift_errors,
+            &errors,
             &[
                 "missing `clippy::unwrap_used`",
                 "unexpected `clippy::expect_used`",
