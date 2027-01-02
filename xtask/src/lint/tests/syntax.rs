@@ -875,3 +875,38 @@ fn inherent_impls_order_their_own_methods_and_trail_test_items() {
     "#;
     accepts(&layout(source));
 }
+
+#[test]
+fn dynamic_two_arg_clamp_is_rejected_in_production_and_allowed_for_static_bounds_and_tests() {
+    for source in [
+        "fn f(x: f64, lo: f64, hi: f64) -> f64 { x.clamp(lo, hi) }",
+        "fn f(x: f64, hi: f64) -> f64 { x.clamp(0.0, hi) }",
+        "fn f(x: f64, lo: f64) -> f64 { x.clamp(lo, 1.0) }",
+        "fn f(x: f64, cfg: Cfg) -> f64 { x.clamp(0.0, cfg.max_rate) }",
+        "fn f(x: f64) -> f64 { x.clamp(f64::NAN, 1.0) }",
+        "fn f(x: f64) -> f64 { x.clamp(-f64::NAN, 1.0) }",
+        "fn f(x: f64, a: f64, b: f64) -> f64 { x.clamp(a.min(b), a.max(b)) }",
+        "fn f(x: f64, lo: f64, hi: f64) -> f64 { f64::clamp(x, lo, hi) }",
+        "fn f(x: f64, lo: f64, hi: f64) -> f64 { <f64>::clamp(x, lo, hi) }",
+        "fn f(x: f64) -> f64 { x.clamp(Foo::from(0.0), 1.0) }",
+    ] {
+        assert_one(&scan_one(source), "avoid dynamic two-argument `.clamp");
+    }
+
+    for source in [
+        "fn f(x: f64) -> f64 { x.clamp(0.0, 1.0) }",
+        "fn f(x: f64) -> f64 { f64::clamp(x, 0.0, 1.0) }",
+        "fn f(x: f64) -> f64 { x.clamp(-1.0, 1.0) }",
+        "fn f(x: f64) -> f64 { x.clamp(MIN_VOL, MAX_VOL) }",
+        "fn f(x: f64) -> f64 { x.clamp(MIN_PROB, 1.0 - MIN_PROB) }",
+        "fn f(x: i64) -> i64 { x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) }",
+        "fn f(s: Section) -> Section { s.clamp(Section::Public, Section::Private) }",
+        "fn f(bounds: Bounds, x: f64) -> f64 { bounds.clamp(x) }",
+    ] {
+        accepts(&scan_one(source));
+    }
+
+    let dynamic = "fn f(x: f64, lo: f64, hi: f64) -> f64 { x.clamp(lo, hi) }";
+    accepts(&scan_files(SAMPLE, &[("src/tests.rs", dynamic)]));
+    accepts(&scan_one(&format!("#[cfg(test)] {dynamic}")));
+}

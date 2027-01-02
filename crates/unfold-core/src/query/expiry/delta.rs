@@ -20,6 +20,7 @@ use std::f64::consts::PI;
 use std::result;
 
 use exn::bail;
+use unfold_math::clamp_to;
 use unfold_math::erfcx;
 use unfold_math::log_ratio;
 use unfold_math::norm_cdf_inv;
@@ -697,7 +698,7 @@ impl Query<'_> {
     // A join ratio marks the first float after a join, even if another cut coincides.
     fn cuts(&self, a: f64, b: f64, hint: f64) -> Vec<(f64, Option<f64>)> {
         let z = self.z;
-        let turn = z.clamp(a, b);
+        let turn = clamp_to(z, a, b);
         let mut cuts = Vec::from([a, turn, 2. * z, hint, b].map(|s| (s, None)));
         // Bracket each ratio on the actual s grid, including near s = z where
         // inverting the quadratic via ln(x) can lose the discriminant.

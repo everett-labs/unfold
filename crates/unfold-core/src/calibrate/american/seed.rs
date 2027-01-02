@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use unfold_math::clamp_to;
 use unfold_math::log_ratio;
 use unfold_math::median;
 use unfold_pricing::american::ExerciseTree;
@@ -273,7 +274,7 @@ pub(super) fn spot_seed(
         );
         let mut rate = -discount.ln() / t_ex;
         if !cfg.allow_negative_rates {
-            rate = rate.clamp(0., cfg.max_rate);
+            rate = clamp_to(rate, 0., cfg.max_rate);
         }
         let end = if windows.peek().is_some() { j + 1 } else { n };
         for (v, &t) in d[start..end].iter_mut().zip(&pilot.times[start..end]) {
@@ -306,9 +307,9 @@ pub(super) fn spot_seed(
         .map(|k| log_ratio(a_now(k), a_now(k - 1)) / elapsed(&pilot.times, k))
         .collect();
     let clean_yield_rate = if clean_a_slopes.is_empty() {
-        yield_rate.clamp(min_growth, 0.)
+        clamp_to(yield_rate, min_growth, 0.)
     } else {
-        median(&mut clean_a_slopes).clamp(min_growth, 0.)
+        clamp_to(median(&mut clean_a_slopes), min_growth, 0.)
     };
     let mut total = 0.;
     for (v, &t) in h.iter_mut().zip(&pilot.times) {
@@ -487,7 +488,7 @@ fn crossing_rate(
         let mut rate = if growth.is_empty() {
             0.
         } else {
-            median(&mut growth).clamp(0., cfg.max_rate)
+            clamp_to(median(&mut growth), 0., cfg.max_rate)
         };
         let high = growth
             .get(growth.len().saturating_sub(2))
@@ -1226,7 +1227,7 @@ impl DeclaredRefutation<'_> {
         if ref_growths.is_empty() {
             return self.base.a[j - 1] - self.base.a[j];
         }
-        let g = median(&mut ref_growths).clamp(self.min_growth, self.max_rate);
+        let g = clamp_to(median(&mut ref_growths), self.min_growth, self.max_rate);
         let d1 = self.base.d[j]
             * (self.base.f[j - 1] * (g * elapsed(&self.base.times, j)).exp() - self.base.f[j]);
         let d2 = if j + 1 < n
@@ -1309,7 +1310,7 @@ fn zero_rate_drift(
     if anchor == SpotAnchor::Unanchored && support[0] && (0. ..=cfg.max_rate).contains(&growth) {
         Some(ZeroRateDrift::Reanchor(growth))
     } else {
-        Some(ZeroRateDrift::Rescale(growth.clamp(0., cfg.max_rate)))
+        Some(ZeroRateDrift::Rescale(clamp_to(growth, 0., cfg.max_rate)))
     }
 }
 

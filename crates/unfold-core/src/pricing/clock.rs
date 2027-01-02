@@ -20,6 +20,7 @@ use std::ops::Deref;
 use std::sync::OnceLock;
 
 use unfold_math::Pchip;
+use unfold_math::clamp_to;
 use unfold_math::median;
 use unfold_pricing::implied_s_from_normalized_call;
 use unfold_pricing::usable_iv;
@@ -54,7 +55,7 @@ impl TreeClock {
             let start = self.variances[i];
             let increment = self.variances[i + 1] - start;
             self.variances[i + 1] =
-                start + increment.clamp(0.25 * reference * dt, 3.5 * reference * dt);
+                start + clamp_to(increment, 0.25 * reference * dt, 3.5 * reference * dt);
         }
     }
 }

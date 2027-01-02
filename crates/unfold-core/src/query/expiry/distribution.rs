@@ -27,6 +27,7 @@ use std::ops::Bound::Unbounded;
 use std::ops::RangeBounds;
 
 use exn::bail;
+use unfold_math::clamp_to;
 use unfold_math::log_ratio;
 use unfold_math::scaled_product;
 
@@ -241,7 +242,7 @@ impl<'a> DistributionView<'a> {
 
     fn clamp(&self, value: f64) -> f64 {
         let (lo, hi) = self.displayed_bounds();
-        value.clamp(lo, hi)
+        clamp_to(value, lo, hi)
     }
 
     fn projected_bound(&self, bound: Bound<Endpoint>) -> Bound<Endpoint> {

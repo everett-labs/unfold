@@ -18,6 +18,7 @@ use std::ops::Bound;
 use std::ops::RangeBounds;
 
 use exn::bail;
+use unfold_math::clamp_to;
 use unfold_math::log_ratio;
 
 use crate::query::expiry::Contraction;
@@ -302,7 +303,7 @@ impl<'a> DistributionView<'a> {
                     } else {
                         power / (1. + power) * (a.0 + width * (l / (l - r)))
                     };
-                    let x = Ratio(vertex.clamp(a.0.max(start.0), b.0.min(end.0)));
+                    let x = Ratio(clamp_to(vertex, a.0.max(start.0), b.0.min(end.0)));
                     if x != a && a == first {
                         consider(a, project(a, l), true);
                     }
@@ -326,7 +327,7 @@ impl<'a> DistributionView<'a> {
                 }
                 Shape::Exponential(k, w) => {
                     // The reciprocal rate may exceed every finite ratio.
-                    let x = Ratio((power / k).clamp(a.0, b.0));
+                    let x = Ratio(clamp_to(power / k, a.0, b.0));
                     let height = |x| segment.piece.exponential_height(x, k, w, power, scale);
                     if x != a && a == last {
                         consider(a, height(a), true);
@@ -1093,10 +1094,10 @@ fn visit_stationary_points(
                 // distance is at least u, but can be less than half an
                 // ULP of v. Sample the rising side before the slow peak.
                 let distance = u / offset;
-                cuts[1] = (u + distance).clamp(start, end);
+                cuts[1] = clamp_to(u + distance, start, end);
                 if v.is_finite() && v > 0. {
                     let before_peak = f64::from_bits(v.to_bits() - 1);
-                    cuts[2] = (v - distance).min(before_peak).clamp(cuts[1], end);
+                    cuts[2] = clamp_to((v - distance).min(before_peak), cuts[1], end);
                 }
             }
         }
@@ -1125,15 +1126,15 @@ fn visit_stationary_points(
                 let lo = f64::from_bits(x.to_bits() - 1);
                 let hi = f64::from_bits(x.to_bits() + 1);
                 if lo < b && hi > a {
-                    cuts[1] = lo.clamp(a, b);
-                    cuts[2] = x.clamp(a, b);
-                    cuts[3] = hi.clamp(a, b);
+                    cuts[1] = clamp_to(lo, a, b);
+                    cuts[2] = clamp_to(x, a, b);
+                    cuts[3] = clamp_to(hi, a, b);
                 }
             }
         }
         (Exponential(k, _), Line(..)) if log => {
             // The exponential's curvature turns once at 3/k.
-            let split = (3. / k).clamp(a, b);
+            let split = clamp_to(3. / k, a, b);
             cuts[1] = crossing(a, split, |x| terms(x)[2]).map_or(a, |[_, hi]| hi);
             cuts[2] = crossing(split, b, |x| terms(x)[2]).map_or(b, |[_, hi]| hi);
         }

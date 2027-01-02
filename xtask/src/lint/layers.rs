@@ -136,7 +136,7 @@ impl Rule for LayerBoundaries {
                          instead of `extern crate self`",
                     );
                 }
-                check_external_crate(policy, ctx, &name, external_crate.ident.span(), diag);
+                check_external_crate(policy, ctx, &name, None, external_crate.ident.span(), diag);
             }
             _ => {}
         }
@@ -217,6 +217,30 @@ enum Kind {
     Branch(NameList),
     Library(Order),
 }
+
+struct ExternalConfinement {
+    crate_name: &'static str,
+    submodule: Option<&'static str>,
+    allowed_modules: NameList,
+}
+
+const CORE_EXTERNAL_CONFINEMENT: &[ExternalConfinement] = &[
+    ExternalConfinement {
+        crate_name: "clarabel",
+        submodule: None,
+        allowed_modules: &["parity::qp", "parity::sparse", "calibrate::qp"],
+    },
+    ExternalConfinement {
+        crate_name: "ricemath_quad",
+        submodule: None,
+        allowed_modules: &["query::expiry::distribution"],
+    },
+    ExternalConfinement {
+        crate_name: "unfold_pricing",
+        submodule: Some("american"),
+        allowed_modules: &["pricing", "calibrate::american::seed"],
+    },
+];
 
 struct Policy {
     module: &'static str,
@@ -754,7 +778,7 @@ fn check_dependency(
         parts
     } else {
         if import.is_some() || absolute || parts.len() > 1 {
-            check_external_crate(policy, ctx, first, span, diag);
+            check_external_crate(policy, ctx, first, submodule, span, diag);
         }
         return;
     };
@@ -885,6 +909,7 @@ fn check_external_crate(
     policy: &Policy,
     ctx: &Context,
     name: &str,
+    submodule: Option<&str>,
     span: Span,
     diag: &mut Diagnostics,
 ) {
@@ -894,7 +919,44 @@ fn check_external_crate(
             policy.module
         );
         layer_err(ctx, diag, span, message);
+        return;
     }
+    if ctx.crate_name() != CORE {
+        return;
+    }
+    for rule in CORE_EXTERNAL_CONFINEMENT {
+        if rule.crate_name != name {
+            continue;
+        }
+        if rule
+            .submodule
+            .is_some_and(|required_sub| submodule.is_some_and(|sub| sub != required_sub))
+        {
+            continue;
+        }
+        if !rule
+            .allowed_modules
+            .iter()
+            .any(|prefix| module_within(&ctx.module_path, prefix))
+        {
+            let target = match rule.submodule {
+                Some(sub) => format!("{name}::{sub}"),
+                None => name.to_owned(),
+            };
+            let allowed = rule.allowed_modules.join(", ");
+            let message = format!("external dependency `{target}` is confined to [{allowed}]");
+            layer_err(ctx, diag, span, message);
+        }
+    }
+}
+
+fn module_within(module_path: &[String], prefix: &str) -> bool {
+    let expected: Vec<&str> = prefix.split("::").collect();
+    module_path.len() >= expected.len()
+        && module_path
+            .iter()
+            .zip(expected)
+            .all(|(actual, want)| actual == want)
 }
 
 fn check_ir_name(ctx: &Context, name: &str) -> Option<String> {

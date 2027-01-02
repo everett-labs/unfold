@@ -19,6 +19,7 @@ use std::sync::LazyLock;
 use std::sync::OnceLock;
 
 use exn::bail;
+use unfold_math::clamp_to;
 use unfold_math::log_ratio;
 use unfold_math::median;
 use unfold_math::norm_cdf;
@@ -273,7 +274,7 @@ impl<'a> Step<'a> {
                 let movement = w[0].carry_move.clone() - w[1].carry_move.clone();
                 for (gap, wt) in [
                     (err, PairModel::CENTER),
-                    (err - err.clamp(-pair.half, pair.half), 1.),
+                    (err - clamp_to(err, -pair.half, pair.half), 1.),
                 ] {
                     if gap != 0. || wt == PairModel::CENTER {
                         let row = (movement.clone() + Row::constant(gap)) * (1. / pair.noise);
@@ -2363,7 +2364,7 @@ impl DecodedCarry {
             {
                 bail!(UnfoldError::solver_failure("dividend outside bounds"));
             }
-            *h = h.clamp(0., (max_h - total).max(0.));
+            *h = clamp_to(*h, 0., (max_h - total).max(0.));
             total += *h;
             if monotone {
                 // The QP constrains the linearized prepaid forward A + D*df + F*dd;

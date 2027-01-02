@@ -132,7 +132,8 @@ impl Span {
         // A rounded endpoint can reach the next expiry, but never goes beyond it.
         let right = times
             .partition_point(|&t| t <= time)
-            .clamp(1, (schedule.expiry + 2).min(times.len() - 1));
+            .min((schedule.expiry + 2).min(times.len() - 1))
+            .max(1);
         let left = right - 1;
         Self {
             left,

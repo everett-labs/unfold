@@ -33,6 +33,7 @@ mod interp;
 mod stats;
 
 pub use crate::arithmetic::BinaryScale;
+pub use crate::arithmetic::clamp_to;
 pub use crate::arithmetic::log_ratio;
 pub use crate::arithmetic::scaled_product;
 pub use crate::gaussian::erfcx;

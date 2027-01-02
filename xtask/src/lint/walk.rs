@@ -63,6 +63,8 @@ pub(super) trait Rule {
 
     fn check_item(&self, _: &Item, _: &Context, _: &mut Diagnostics) {}
 
+    fn check_expr(&self, _: &Expr, _: &Context, _: &mut Diagnostics) {}
+
     fn check_path(&self, _: &Path, _: &Context, _: &mut Diagnostics) {}
 
     fn check_token(&self, _: &TokenEvent, _: &Context, _: &mut Diagnostics) {}
@@ -185,7 +187,7 @@ impl<'ast> Visit<'ast> for AstWalker<'_, '_> {
         visit_generic_param(GenericParam, param) =>
             enum_attrs!(param, GenericParam::{Lifetime, Type, Const}).is_some_and(is_test_only);
         visit_item(Item, item)::Verbatim => is_test_only(item_attrs(item)), check_item;
-        visit_expr(Expr, expr)::Verbatim => expr_attrs(expr).is_some_and(is_test_only);
+        visit_expr(Expr, expr)::Verbatim => expr_attrs(expr).is_some_and(is_test_only), check_expr;
         visit_impl_item(ImplItem, item)::Verbatim =>
             enum_attrs!(item, ImplItem::{Const, Fn, Type, Macro}).is_some_and(is_test_only);
         visit_trait_item(TraitItem, item)::Verbatim =>
