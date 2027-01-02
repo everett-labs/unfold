@@ -27,12 +27,93 @@ use unfold_math::scaled_product;
 use crate::OptionKind;
 
 /// At or below this total variance the normalized price is intrinsic.
-pub const MIN_VARIANCE: f64 = 1e-16;
+pub(crate) const MIN_VARIANCE: f64 = 1e-16;
 
-/// Signed forward delta before discounting.
-pub fn black_forward_delta(kind: OptionKind, x: f64, s: f64) -> f64 {
-    let sign = if kind == OptionKind::Call { 1. } else { -1. };
-    black_slopes(sign, x, s).0
+/// Standardized Black coordinates for log-moneyness `k` and standard deviation `s`.
+pub struct BlackTerms {
+    pub d1: f64,
+    pub d2: f64,
+}
+
+impl BlackTerms {
+    #[inline]
+    pub fn new(k: f64, s: f64) -> Self {
+        let d1 = -k / s + 0.5 * s;
+        Self { d1, d2: d1 - s }
+    }
+
+    /// Time value for the out-of-the-money side, in forward units.
+    #[inline]
+    pub fn otm_price(&self, x: f64, side: OptionKind) -> f64 {
+        self.otm_price_with_s(x, side, self.d1 - self.d2)
+    }
+
+    // Pass the original width when available: d1 - d2 can lose significant digits.
+    #[inline]
+    fn otm_price_with_s(&self, x: f64, side: OptionKind, s: f64) -> f64 {
+        if x == 1. {
+            // CDF(d1) - CDF(-d1) loses the entire ATM premium when the
+            // standard deviation is smaller than machine precision.
+            return libm::erf(self.d1 * FRAC_1_SQRT_2);
+        }
+        // Subtracting two rounded tail probabilities magnifies their relative errors.
+        let a = match side {
+            OptionKind::Call => -self.d1,
+            OptionKind::Put => self.d2,
+        };
+        if a >= 4. || s < 0.1 {
+            let density = norm_pdf(self.d1);
+            if density == 0. {
+                return 0.;
+            }
+            return density * mills_difference(a, s);
+        }
+        match side {
+            OptionKind::Call => norm_cdf(self.d1) - x * norm_cdf(self.d2),
+            OptionKind::Put => x * norm_cdf(-self.d2) - norm_cdf(-self.d1),
+        }
+    }
+
+    fn next_s(&self, s: f64, price: f64, target: f64) -> Option<f64> {
+        let vega = norm_pdf(self.d1);
+        if vega > 1e-14 && price > 1e-12 {
+            // Halley's correction uses price'' / price' = d₁ d₂ / s.
+            let newton = (price - target) / vega;
+            let correction = 1.0 - 0.5 * newton * (self.d1 * self.d2 / s);
+            let step = if correction.abs() > 0.2 {
+                newton / correction
+            } else {
+                newton
+            };
+            Some(s - step)
+        } else if price > 1e-300 && vega > 1e-300 {
+            // For tiny premiums, apply Newton to the log of the time value.
+            let step = (price.ln() - target.ln()) * (price / vega);
+            Some(s - step)
+        } else {
+            None
+        }
+    }
+}
+
+/// Black-76 price in contract units.
+#[inline]
+pub fn black_price(
+    kind: OptionKind,
+    forward: f64,
+    strike: f64,
+    t: f64,
+    sigma: f64,
+    discount: f64,
+) -> f64 {
+    let normalized = normalized_price(kind, strike / forward, total_variance(sigma, t));
+    discount * forward * normalized
+}
+
+/// Call premium divided by the discounted forward for total variance `w`.
+#[inline]
+pub fn normalized_call_from_w(x: f64, w: f64) -> f64 {
+    normalized_price(OptionKind::Call, x, w)
 }
 
 /// OTM premium at fixed d1 = z and standard deviation s >= 0.
@@ -60,16 +141,16 @@ pub fn black_otm_price_at_fixed_d1(z: f64, s: f64) -> f64 {
     }
 }
 
-/// Call premium divided by the discounted forward for total variance `w`.
+/// Compute σ²T even when σ² alone overflows or underflows.
 #[inline]
-pub fn normalized_call_from_w(x: f64, w: f64) -> f64 {
-    normalized_price(OptionKind::Call, x, w)
+pub fn total_variance(sigma: f64, t: f64) -> f64 {
+    scaled_product(&[sigma, sigma, t], &[])
 }
 
-/// Undiscounted forward delta and standard deviation sensitivity per unit forward.
-pub fn black_slopes(sign: f64, x: f64, s: f64) -> (f64, f64) {
-    let terms = BlackTerms::new(x.ln(), s);
-    (sign * norm_cdf(sign * terms.d1), norm_pdf(terms.d1))
+/// Signed forward delta before discounting.
+pub fn black_forward_delta(kind: OptionKind, x: f64, s: f64) -> f64 {
+    let sign = if kind == OptionKind::Call { 1. } else { -1. };
+    black_slopes(sign, x, s).0
 }
 
 /// ∂c/∂σ = √T φ(d₁) for c = C / (D F).
@@ -83,34 +164,10 @@ pub fn normalized_vega_sigma(x: f64, w: f64, t: f64) -> f64 {
     t.sqrt() * norm_pdf(terms.d1)
 }
 
-/// Compute σ²T even when σ² alone overflows or underflows.
-#[inline]
-pub fn total_variance(sigma: f64, t: f64) -> f64 {
-    scaled_product(&[sigma, sigma, t], &[])
-}
-
-/// Black-76 price in contract units.
-#[inline]
-pub fn black_price(
-    kind: OptionKind,
-    forward: f64,
-    strike: f64,
-    t: f64,
-    sigma: f64,
-    discount: f64,
-) -> f64 {
-    let normalized = normalized_price(kind, strike / forward, total_variance(sigma, t));
-    discount * forward * normalized
-}
-
-/// Invert a normalized call to s = σ√T. Allow rounding at intrinsic value.
-/// Return NaN outside the usable price range or too close to the upper bound.
-pub fn implied_s_from_normalized_call(x: f64, c: f64) -> f64 {
-    if !(x.is_finite() && c.is_finite()) || x <= 0.0 {
-        return f64::NAN;
-    }
-
-    implied_s_from_time_value(x, c - (1.0 - x).max(0.0))
+/// Undiscounted forward delta and standard deviation sensitivity per unit forward.
+pub(crate) fn black_slopes(sign: f64, x: f64, s: f64) -> (f64, f64) {
+    let terms = BlackTerms::new(x.ln(), s);
+    (sign * norm_cdf(sign * terms.d1), norm_pdf(terms.d1))
 }
 
 /// Use the OTM price directly when the quote is available on that side.
@@ -193,6 +250,16 @@ pub fn implied_s_from_time_value(x: f64, target: f64) -> f64 {
     }
 }
 
+/// Invert a normalized call to s = σ√T. Allow rounding at intrinsic value.
+/// Return NaN outside the usable price range or too close to the upper bound.
+pub fn implied_s_from_normalized_call(x: f64, c: f64) -> f64 {
+    if !(x.is_finite() && c.is_finite()) || x <= 0.0 {
+        return f64::NAN;
+    }
+
+    implied_s_from_time_value(x, c - (1.0 - x).max(0.0))
+}
+
 /// Invert normalized call price `c(x, sigma^2 T) -> annualized implied volatility sigma`.
 #[inline]
 pub fn implied_vol_from_normalized_call(x: f64, c: f64, t: f64) -> f64 {
@@ -214,102 +281,7 @@ pub fn filter_iv(strict_iv: f64) -> Option<f64> {
     (strict_iv.is_finite() && strict_iv > 1e-4).then_some(strict_iv)
 }
 
-/// Standardized Black coordinates for log-moneyness `k` and standard deviation `s`.
-pub struct BlackTerms {
-    pub d1: f64,
-    pub d2: f64,
-}
-
-impl BlackTerms {
-    #[inline]
-    pub fn new(k: f64, s: f64) -> Self {
-        let d1 = -k / s + 0.5 * s;
-        Self { d1, d2: d1 - s }
-    }
-
-    /// Time value for the out-of-the-money side, in forward units.
-    #[inline]
-    pub fn otm_price(&self, x: f64, side: OptionKind) -> f64 {
-        self.otm_price_with_s(x, side, self.d1 - self.d2)
-    }
-
-    // Pass the original width when available: d1 - d2 can lose significant digits.
-    #[inline]
-    fn otm_price_with_s(&self, x: f64, side: OptionKind, s: f64) -> f64 {
-        if x == 1. {
-            // CDF(d1) - CDF(-d1) loses the entire ATM premium when the
-            // standard deviation is smaller than machine precision.
-            return libm::erf(self.d1 * FRAC_1_SQRT_2);
-        }
-        // Subtracting two rounded tail probabilities magnifies their relative errors.
-        let a = match side {
-            OptionKind::Call => -self.d1,
-            OptionKind::Put => self.d2,
-        };
-        if a >= 4. || s < 0.1 {
-            let density = norm_pdf(self.d1);
-            if density == 0. {
-                return 0.;
-            }
-            return density * mills_difference(a, s);
-        }
-        match side {
-            OptionKind::Call => norm_cdf(self.d1) - x * norm_cdf(self.d2),
-            OptionKind::Put => x * norm_cdf(-self.d2) - norm_cdf(-self.d1),
-        }
-    }
-
-    fn next_s(&self, s: f64, price: f64, target: f64) -> Option<f64> {
-        let vega = norm_pdf(self.d1);
-        if vega > 1e-14 && price > 1e-12 {
-            // Halley's correction uses price'' / price' = d₁ d₂ / s.
-            let newton = (price - target) / vega;
-            let correction = 1.0 - 0.5 * newton * (self.d1 * self.d2 / s);
-            let step = if correction.abs() > 0.2 {
-                newton / correction
-            } else {
-                newton
-            };
-            Some(s - step)
-        } else if price > 1e-300 && vega > 1e-300 {
-            // For tiny premiums, apply Newton to the log of the time value.
-            let step = (price.ln() - target.ln()) * (price / vega);
-            Some(s - step)
-        } else {
-            None
-        }
-    }
-}
-
 const INVERSION_MARGIN: f64 = 1e-14;
-
-/// R(a) - R(a+s) for small s or large a, where R(a) = Phi(-a) / phi(a).
-fn mills_difference(a: f64, s: f64) -> f64 {
-    if a >= 4. {
-        // Difference the two continued fractions before rounding their values.
-        // Each level has the form 1 / (a + n * next).
-        let (mut left, mut right, mut diff) = (0., 0., 0.);
-        for n in (1..=48).rev() {
-            let n = f64::from(n);
-            left = 1. / (a + n * left);
-            right = 1. / (a + s + n * right);
-            diff = (s - n * diff) * left * right;
-        }
-        return diff;
-    }
-
-    // Taylor coefficients from R' = a R - 1. Here -s/2 <= a < 4.
-    let mut prev = norm_cdf(-a) / norm_pdf(a);
-    let mut term = s * a.mul_add(prev, -1.);
-    let mut sum = term;
-    for n in 2..=14 {
-        let next = s * (a * term + s * prev) / f64::from(n);
-        (prev, term) = (term, next);
-        sum += term;
-    }
-
-    -sum
-}
 
 /// C / (D F) or P / (D F). At the forward, evaluate the requested side directly.
 #[inline]
@@ -339,6 +311,34 @@ fn normalized_price(kind: OptionKind, x: f64, w: f64) -> f64 {
     let s = w.sqrt();
     let time_value = BlackTerms::new(x.ln(), s).otm_price_with_s(x, side, s);
     (intrinsic + time_value).max(intrinsic)
+}
+
+/// R(a) - R(a+s) for small s or large a, where R(a) = Phi(-a) / phi(a).
+fn mills_difference(a: f64, s: f64) -> f64 {
+    if a >= 4. {
+        // Difference the two continued fractions before rounding their values.
+        // Each level has the form 1 / (a + n * next).
+        let (mut left, mut right, mut diff) = (0., 0., 0.);
+        for n in (1..=48).rev() {
+            let n = f64::from(n);
+            left = 1. / (a + n * left);
+            right = 1. / (a + s + n * right);
+            diff = (s - n * diff) * left * right;
+        }
+        return diff;
+    }
+
+    // Taylor coefficients from R' = a R - 1. Here -s/2 <= a < 4.
+    let mut prev = norm_cdf(-a) / norm_pdf(a);
+    let mut term = s * a.mul_add(prev, -1.);
+    let mut sum = term;
+    for n in 2..=14 {
+        let next = s * (a * term + s * prev) / f64::from(n);
+        (prev, term) = (term, next);
+        sum += term;
+    }
+
+    -sum
 }
 
 #[cfg(test)]

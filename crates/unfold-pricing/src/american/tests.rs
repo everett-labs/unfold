@@ -28,6 +28,54 @@ use crate::black::black_price;
 const TREE_SPOT: f64 = 100.0;
 
 #[test]
+fn two_year_trees_raise_the_step_count_only_for_valid_spot_grids() {
+    let maturity = 2.0;
+    let rate = 0.05;
+    let times = [0.0, maturity];
+    let schedule =
+        TreeSchedule::zero_yield_for_test(&times, vec![0.0, -rate * maturity], TREE_SPOT);
+    let discount = schedule.discount(maturity);
+    let forward = TREE_SPOT / discount;
+    let kind = OptionKind::Put;
+    let strike = 105.0;
+    let sigma = 0.25;
+    let price = |drift, min_steps| {
+        let futures = matches!(drift, DriftModel::Futures { .. });
+        TreeInputs {
+            underlying: if futures { forward } else { TREE_SPOT },
+            forward,
+            maturity,
+            rate,
+            yield_rate: if futures { rate } else { 0.0 },
+            dividends: Vec::new(),
+            drift,
+            variance_clock: None,
+            min_steps,
+        }
+        .prepare()
+        .price(kind, strike, sigma)
+        .american
+    };
+
+    let european = black_price(kind, forward, strike, maturity, sigma, discount);
+    let fallback = european.max(kind.intrinsic(TREE_SPOT, strike));
+    for drift in [DriftModel::ContinuousSpot, DriftModel::Spot(&schedule)] {
+        for min_steps in [0, 1] {
+            assert_eq!(price(drift, min_steps), fallback);
+        }
+        let full = price(drift, 150);
+        assert!(full > fallback, "full={full}, fallback={fallback}");
+        for min_steps in [2, 4] {
+            assert_eq!(price(drift, min_steps).to_bits(), full.to_bits());
+        }
+    }
+    let futures = DriftModel::Futures {
+        discount_schedule: None,
+    };
+    assert_ne!(price(futures, 4), price(futures, 150));
+}
+
+#[test]
 fn escrow_and_exercise_use_the_same_cash_flows() {
     let tree = dividend_tree(&[(0.25, 2.0), (0.60, 3.0)], 0.05, None);
     let discount = |t: f64| (-0.05 * t).exp();
@@ -47,7 +95,7 @@ fn equal_variance_steps_need_not_take_equal_calendar_time() {
     let put = |tree: ExerciseTree| tree.price(OptionKind::Put, 100.0, 0.2);
     let uniform = put(dividend_tree(&[], 0.05, None));
     let early = put(dividend_tree(&[], 0.05, Some((&times, &variances))));
-    assert!(early.premium().value() > uniform.premium().value() + 0.01);
+    assert!(early.premium() > uniform.premium() + 0.01);
 
     // Move the half-variance date to midyear, carrying the discount curve
     // with it. Even the shorter final interval must spend one step's variance.
@@ -92,7 +140,7 @@ fn spot_tree(
             .collect(),
         drift: DriftModel::Spot(schedule),
         variance_clock,
-        steps,
+        min_steps: steps,
     }
     .prepare()
 }
@@ -190,7 +238,7 @@ fn late_dividend_prices_respect_parity_and_converge() {
                 let european = black_price(kind, forward, strike, 1.0, 0.3, discount(1.0));
                 assert!(p.american + 1e-10 >= european);
                 assert!(p.american >= kind.intrinsic(TREE_SPOT, strike));
-                (p.american, p.american - p.premium().value())
+                (p.american, p.american - p.premium())
             };
             let (call, european_call) = price(OptionKind::Call);
             let (put, european_put) = price(OptionKind::Put);
@@ -237,7 +285,7 @@ fn ordinary_off_grid_exercise_uses_partial_step_carry() {
     assert_abs_diff_eq!(put, 150.0 * discount - 100.0, epsilon = 1e-8);
 
     let plain = dividend_tree(&[], 0.1, None);
-    assert!(plain.price(OptionKind::Call, 100.0, 0.2).premium().value() < 1e-10);
+    assert!(plain.price(OptionKind::Call, 100.0, 0.2).premium() < 1e-10);
 }
 
 #[test]

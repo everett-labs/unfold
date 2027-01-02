@@ -51,13 +51,17 @@ fn black_price() -> [f64; 3] {
 }
 
 #[library_benchmark]
-fn black_slopes() -> [(f64, f64); 3] {
+fn black_forward_delta() -> [f64; 3] {
     let s = black_box(0.2);
-    let cases = black_box([(1.0, 1.0), (-1.0, 0.75), (1.0, 1.35)]);
-    let mut out = [(0.0, 0.0); 3];
+    let cases = black_box([
+        (OptionKind::Call, 1.0),
+        (OptionKind::Put, 0.75),
+        (OptionKind::Call, 1.35),
+    ]);
+    let mut out = [0.0; 3];
     for i in 0..cases.len() {
-        let (sign, x) = cases[i];
-        out[i] = unfold_pricing::black_slopes(sign, x, s);
+        let (kind, x) = cases[i];
+        out[i] = unfold_pricing::black_forward_delta(kind, x, s);
     }
     out
 }
@@ -119,7 +123,7 @@ fn spot_tree(curve: &TreeSchedule<'_>, refined: bool) -> ExerciseTree {
             .collect(),
         drift: DriftModel::Spot(curve),
         variance_clock: None,
-        steps: STEPS,
+        min_steps: STEPS,
     };
     let tree = if refined {
         inputs.prepare_refined()
@@ -168,7 +172,7 @@ fn futures_tangent_inputs() -> (ExerciseTree, TreeSchedule<'static>) {
             discount_schedule: Some(&curve),
         },
         variance_clock: None,
-        steps: STEPS,
+        min_steps: STEPS,
     }
     .prepare()
     .with_floor(ExerciseFloor {
@@ -230,7 +234,7 @@ fn tangent_price(quote: &(Tangent, f64)) -> TangentPrice {
 
 library_benchmark_group!(
     name = black,
-    benchmarks = [black_price, black_slopes, implied_s_from_time_value]
+    benchmarks = [black_price, black_forward_delta, implied_s_from_time_value]
 );
 library_benchmark_group!(
     name = american,

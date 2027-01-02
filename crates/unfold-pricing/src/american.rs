@@ -27,10 +27,10 @@ use unfold_math::monotone_lerp;
 
 use crate::OptionKind;
 use crate::american::grid::Lattice;
-use crate::american::grid::prepare;
-use crate::american::rollback::price;
 use crate::black::black_price;
 
+pub use crate::american::grid::DriftModel;
+pub use crate::american::grid::TreeInputs;
 pub use crate::american::rollback::TreePrices;
 pub use crate::american::tangent::DividendSpec;
 pub use crate::american::tangent::ExerciseGradient;
@@ -38,7 +38,6 @@ pub use crate::american::tangent::SpotKnot;
 pub use crate::american::tangent::Tangent;
 pub use crate::american::tangent::TangentPrice;
 pub use crate::american::tangent::TraceUnavailable;
-pub use crate::american::tangent::trace_fits;
 
 /// Strike-independent data for one expiry and one choice of tree size.
 pub struct ExerciseTree {
@@ -68,7 +67,7 @@ impl ExerciseTree {
             dividends: Vec::new(),
             drift: DriftModel::ContinuousSpot,
             variance_clock: None,
-            steps: spot_tree_steps(steps, maturity),
+            min_steps: steps,
         }
         .prepare()
     }
@@ -83,11 +82,11 @@ impl ExerciseTree {
     }
 
     pub fn price(&self, kind: OptionKind, strike: f64, sigma: f64) -> TreePrices {
-        price(self, kind, strike, sigma)
+        TreePrices::evaluate(self, kind, strike, sigma)
     }
 
     pub fn exercise_premium(&self, kind: OptionKind, strike: f64, sigma: f64) -> f64 {
-        self.price(kind, strike, sigma).premium().value()
+        self.price(kind, strike, sigma).premium()
     }
 
     // Stopping on one listed date is admissible even when grid spacing or a
@@ -141,22 +140,6 @@ impl ExerciseFloor {
     }
 }
 
-#[derive(Clone, Copy)]
-pub struct ExercisePremium(f64);
-
-impl ExercisePremium {
-    pub fn value(self) -> f64 {
-        self.0
-    }
-}
-
-/// Discrete cash payment at its ex-dividend time in years.
-#[derive(Debug, PartialEq)]
-pub struct CashDividend<T = f64> {
-    pub time: f64,
-    pub amount: T,
-}
-
 /// Log-linear interpolation knots including time zero. Spot schedules also
 /// carry log prepaid ratios relative to spot and the maximum prepaid value.
 pub struct TreeSchedule<'a> {
@@ -193,47 +176,11 @@ impl TreeSchedule<'_> {
     }
 }
 
-pub fn spot_tree_steps(min_steps: usize, maturity: f64) -> usize {
-    if maturity > 1.0 {
-        min_steps.max((75.0 * maturity).round().min(150.0) as usize)
-    } else {
-        min_steps
-    }
-}
-
-/// Source of per-step discounts and underlying growth.
-#[derive(Clone, Copy)]
-pub enum DriftModel<'a> {
-    Spot(&'a TreeSchedule<'a>),
-    // Standalone continuous-yield pricing has no fitted carry curve.
-    ContinuousSpot,
-    Futures {
-        discount_schedule: Option<&'a TreeSchedule<'a>>,
-    },
-}
-
-/// Tree parameters for one maturity. Supply at least two steps. A variance
-/// clock pairs calendar times with cumulative variances, both starting at zero.
-pub struct TreeInputs<'a> {
-    pub underlying: f64,
-    pub forward: f64,
-    pub maturity: f64,
-    pub rate: f64,
-    pub yield_rate: f64,
-    pub dividends: Vec<CashDividend>,
-    pub drift: DriftModel<'a>,
-    pub variance_clock: Option<(&'a [f64], &'a [f64])>,
-    pub steps: usize,
-}
-
-impl TreeInputs<'_> {
-    pub fn prepare(self) -> ExerciseTree {
-        prepare(self, false)
-    }
-
-    pub fn prepare_refined(self) -> ExerciseTree {
-        prepare(self, true)
-    }
+/// Discrete cash payment at its ex-dividend time in years.
+#[derive(Debug, PartialEq)]
+pub struct CashDividend<T = f64> {
+    pub time: f64,
+    pub amount: T,
 }
 
 #[cfg(test)]

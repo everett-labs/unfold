@@ -26,8 +26,6 @@ use unfold_pricing::american::Tangent as KernelTangent;
 use unfold_pricing::american::TangentPrice;
 use unfold_pricing::american::TreeInputs;
 use unfold_pricing::american::TreeSchedule;
-use unfold_pricing::american::spot_tree_steps;
-use unfold_pricing::american::trace_fits;
 
 use crate::contract::OptionKind;
 use crate::ir::carry::Carry;
@@ -55,7 +53,7 @@ pub(crate) fn validate_tree_steps(steps: usize) -> Result<()> {
 // European surfaces can carry this setting through a snapshot without
 // ever allocating a tree. Check the triangular layout before calibration.
 pub(crate) fn validate_trace(steps: usize) -> Result<()> {
-    if !trace_fits(steps) {
+    if !KernelTangent::trace_fits(steps) {
         bail!(UnfoldError::invalid_input(format!(
             "american.min_tree_steps is too large for the adjoint trace, got {steps}"
         )));
@@ -256,7 +254,7 @@ fn build_tree(
                 dividends,
                 drift: DriftModel::Spot(curve),
                 variance_clock,
-                steps: spot_tree_steps(min_steps, maturity),
+                min_steps,
             }
         }
         DeliverySchedule::Futures(curve) => TreeInputs {
@@ -270,7 +268,7 @@ fn build_tree(
                 discount_schedule: curve.as_ref(),
             },
             variance_clock,
-            steps: min_steps,
+            min_steps,
         },
     };
     let floor = exercise_floor(carry, j);

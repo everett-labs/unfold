@@ -18,7 +18,6 @@
 use unfold_math::norm_cdf;
 
 use crate::OptionKind;
-use crate::american::ExercisePremium;
 use crate::american::ExerciseTree;
 use crate::american::grid::ExerciseEvent;
 use crate::american::grid::FINE;
@@ -28,9 +27,56 @@ use crate::american::grid::TerminalKnot;
 use crate::black::MIN_VARIANCE;
 use crate::black::black_price;
 
-pub(super) const MIN_VOL: f64 = 1e-3;
-pub(super) const MAX_VOL: f64 = 5.0;
-pub(super) const MIN_PROB: f64 = 1e-6;
+pub struct TreePrices {
+    pub american: f64,
+    european: f64,
+}
+
+impl TreePrices {
+    const INVALID: Self = Self {
+        american: f64::NAN,
+        european: f64::NAN,
+    };
+
+    pub fn premium(&self) -> f64 {
+        finite_max(self.american - self.european, 0.0)
+    }
+
+    pub(super) fn evaluate(tree: &ExerciseTree, kind: OptionKind, strike: f64, sigma: f64) -> Self {
+        let european = black_price(
+            kind,
+            tree.forward,
+            strike,
+            tree.maturity,
+            sigma,
+            tree.discount,
+        );
+        let intrinsic = payoff(kind, tree.floor.underlying, strike);
+        let american = match &tree.lattice {
+            Some(lattice) => lattice
+                .rollback(kind, strike, sigma.clamp(MIN_VOL, MAX_VOL))
+                .corrected(european, intrinsic, strike),
+            None => finite_max(european, intrinsic),
+        };
+        let american = tree
+            .earlier_exercises(kind, strike, sigma)
+            .fold(american, |value, (_, exercise)| finite_max(value, exercise));
+        let american = finite_max(american, tree.exercise_floor(kind, strike));
+        Self { american, european }
+    }
+
+    /// Correct the lattice's European pricing error. Taper the correction
+    /// as immediate exercise becomes optimal.
+    fn corrected(&self, black: f64, intrinsic: f64, strike: f64) -> f64 {
+        let weight = match Taper::new(strike, self.american, self.european, intrinsic) {
+            Taper::Weighted { excess, sum } => excess / sum,
+            Taper::Full => 1.0,
+            Taper::Invalid => return f64::NAN,
+        };
+        let corrected = self.american + weight * (black - self.european);
+        finite_max(corrected, finite_max(intrinsic, black))
+    }
+}
 
 pub(super) enum Taper {
     Weighted { excess: f64, sum: f64 },
@@ -55,85 +101,9 @@ impl Taper {
     }
 }
 
-pub struct TreePrices {
-    pub american: f64,
-    european: f64,
-}
-
-impl TreePrices {
-    const INVALID: Self = Self {
-        american: f64::NAN,
-        european: f64::NAN,
-    };
-
-    pub fn premium(&self) -> ExercisePremium {
-        ExercisePremium(finite_max(self.american - self.european, 0.0))
-    }
-
-    /// Correct the lattice's European pricing error. Taper the correction
-    /// as immediate exercise becomes optimal.
-    fn corrected(&self, black: f64, intrinsic: f64, strike: f64) -> f64 {
-        let weight = match Taper::new(strike, self.american, self.european, intrinsic) {
-            Taper::Weighted { excess, sum } => excess / sum,
-            Taper::Full => 1.0,
-            Taper::Invalid => return f64::NAN,
-        };
-        let corrected = self.american + weight * (black - self.european);
-        finite_max(corrected, finite_max(intrinsic, black))
-    }
-}
-
-pub(super) fn price(tree: &ExerciseTree, kind: OptionKind, strike: f64, sigma: f64) -> TreePrices {
-    let european = black_price(
-        kind,
-        tree.forward,
-        strike,
-        tree.maturity,
-        sigma,
-        tree.discount,
-    );
-    let intrinsic = payoff(kind, tree.floor.underlying, strike);
-    let american = match &tree.lattice {
-        Some(lattice) => lattice
-            .rollback(kind, strike, sigma.clamp(MIN_VOL, MAX_VOL))
-            .corrected(european, intrinsic, strike),
-        None => finite_max(european, intrinsic),
-    };
-    let american = tree
-        .earlier_exercises(kind, strike, sigma)
-        .fold(american, |value, (_, exercise)| finite_max(value, exercise));
-    let american = finite_max(american, tree.exercise_floor(kind, strike));
-    TreePrices { american, european }
-}
-
-impl Step {
-    fn exercise_cash(&self, kind: OptionKind) -> f64 {
-        match kind {
-            OptionKind::Call => self.remaining_pv + self.node_dividend,
-            OptionKind::Put => self.remaining_pv,
-        }
-    }
-}
-
-impl ExerciseEvent {
-    fn exercise_cash(&self, kind: OptionKind) -> f64 {
-        match kind {
-            OptionKind::Call => self.pv_before,
-            OptionKind::Put => self.pv_after,
-        }
-    }
-}
-
-impl TerminalKnot {
-    pub(super) fn value(&self, kind: OptionKind, strike: f64, spot: f64, s: f64) -> f64 {
-        let payoff = if s * s <= MIN_VARIANCE {
-            payoff(kind, spot, strike)
-        } else {
-            black_price(kind, spot, strike, 1.0, s, 1.0)
-        };
-        self.discount * payoff
-    }
-}
+pub(super) const MIN_VOL: f64 = 1e-3;
+pub(super) const MAX_VOL: f64 = 5.0;
+pub(super) const MIN_PROB: f64 = 1e-6;
 
 impl Lattice {
     /// Black–Scholes over the last calendar interval, with volatility
@@ -170,21 +140,6 @@ impl Lattice {
                 strike * discount * norm_cdf(-d2) - spot * yield_discount * norm_cdf(-d1)
             }
         }
-    }
-
-    // Exercising at a listed expiry is available only to the American leg.
-    fn with_terminal_exercise(
-        &self,
-        kind: OptionKind,
-        strike: f64,
-        spot: f64,
-        sigma: f64,
-        continuation: f64,
-    ) -> f64 {
-        self.last_knots.iter().fold(continuation, |value, knot| {
-            let s = sigma * (knot.var_fraction * self.variance_dt).sqrt();
-            finite_max(value, knot.value(kind, strike, spot, s))
-        })
     }
 
     fn rollback(&self, kind: OptionKind, strike: f64, sigma: f64) -> TreePrices {
@@ -329,6 +284,50 @@ impl Lattice {
             american: american[0],
             european: european[0],
         }
+    }
+
+    // Exercising at a listed expiry is available only to the American leg.
+    fn with_terminal_exercise(
+        &self,
+        kind: OptionKind,
+        strike: f64,
+        spot: f64,
+        sigma: f64,
+        continuation: f64,
+    ) -> f64 {
+        self.last_knots.iter().fold(continuation, |value, knot| {
+            let s = sigma * (knot.var_fraction * self.variance_dt).sqrt();
+            finite_max(value, knot.value(kind, strike, spot, s))
+        })
+    }
+}
+
+impl Step {
+    fn exercise_cash(&self, kind: OptionKind) -> f64 {
+        match kind {
+            OptionKind::Call => self.remaining_pv + self.node_dividend,
+            OptionKind::Put => self.remaining_pv,
+        }
+    }
+}
+
+impl ExerciseEvent {
+    fn exercise_cash(&self, kind: OptionKind) -> f64 {
+        match kind {
+            OptionKind::Call => self.pv_before,
+            OptionKind::Put => self.pv_after,
+        }
+    }
+}
+
+impl TerminalKnot {
+    pub(super) fn value(&self, kind: OptionKind, strike: f64, spot: f64, s: f64) -> f64 {
+        let payoff = if s * s <= MIN_VARIANCE {
+            payoff(kind, spot, strike)
+        } else {
+            black_price(kind, spot, strike, 1.0, s, 1.0)
+        };
+        self.discount * payoff
     }
 }
 
