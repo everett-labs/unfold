@@ -134,6 +134,7 @@ type WorkspaceModules = BTreeMap<String, BTreeSet<Vec<String>>>;
 struct Definitions {
     types: BTreeSet<String>,
     traits: BTreeSet<String>,
+    imports: BTreeSet<String>,
     // An explicit binding shadows same-named declarations in sibling modules.
     // Only imports from this layer may resolve to a local nominal definition.
     bindings: BTreeMap<Vec<String>, Option<String>>,
@@ -392,8 +393,12 @@ fn collect_bindings(import: &ItemUse, path: &[String], defs: &mut Definitions) {
         let Some(name) = leaf.segments.last().cloned() else {
             continue;
         };
+        let binding = leaf.rename.unwrap_or_else(|| name.clone());
+        if path.len() == 1 {
+            defs.imports.insert(binding.clone());
+        }
         let mut key = path.to_vec();
-        key.push(leaf.rename.unwrap_or_else(|| name.clone()));
+        key.push(binding);
         let local = leaf.segments.first().is_some_and(|root| root == "crate")
             && leaf.segments.get(1) == path.first();
         defs.bindings.insert(key, local.then_some(name));

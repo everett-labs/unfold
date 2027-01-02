@@ -14,8 +14,8 @@
 
 use std::iter;
 
-use unfold_pricing::american::tangent::ExerciseGradient;
-use unfold_pricing::american::tangent::TangentPrice;
+use unfold_pricing::american::ExerciseGradient;
+use unfold_pricing::american::TangentPrice;
 
 use super::*;
 use crate::PremiumStyle;

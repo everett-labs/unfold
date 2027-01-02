@@ -488,6 +488,59 @@ fn kernel_crates_reject_heavy_dependencies() {
 }
 
 #[test]
+fn american_entry_exports_only_named_items_from_private_direct_children() {
+    let entry = &["american"];
+    let errors = scan_pricing(
+        entry,
+        "mod rollback; mod tangent; use crate::black::black_price;
+         pub use crate::american::{rollback::TreePrices, tangent::{Tangent, trace_fits}};",
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    for source in ["pub mod tangent;", "pub(crate) mod rollback;"] {
+        let errors = scan_pricing(entry, source);
+        assert_error_counts(&errors, &[("branch children must be private", 1)]);
+    }
+    for source in [
+        "pub(crate) use crate::american::tangent::Tangent;",
+        "pub use crate::american::tangent::{Tangent, trace_fits as _};",
+        "pub use crate::american::tangent::trace_fits as grid;",
+        "pub use crate::american::tangent::rollback;",
+        "pub use crate::american::tangent::*;",
+        "pub use crate::american::tangent::Decision::*;",
+        "pub use crate::american::tangent::{self, Tangent};",
+        "mod tangent { pub mod adjoint; } pub use crate::american::tangent::adjoint;",
+        "pub use crate::american::tangent::adjoint::Trace;",
+        "pub use crate::american::unknown::Item;",
+        "pub use crate::black::black_price;",
+        "pub use crate::black::tangent::Tangent;",
+        "pub use other::american::tangent::Tangent;",
+        "pub use self::tangent::Tangent;",
+    ] {
+        let errors = scan_pricing(entry, source);
+        assert!(
+            matches!(&errors[..], [e] if e.contains("named public re-exports")),
+            "{source}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn american_exports_require_an_explicit_use_at_the_branch_root() {
+    for source in [
+        "pub extern crate unfold_math;",
+        "wrap!(pub use crate::american::tangent::Tangent;);",
+        "fn f() { pub use crate::american::tangent::Tangent; }",
+        "mod tangent { pub use crate::american::rollback::TreePrices; }",
+    ] {
+        let errors = scan_pricing(&["american"], source);
+        assert!(
+            matches!(&errors[..], [e] if e.contains("re-exports are only allowed")),
+            "{source}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn american_children_can_use_parent_items_and_earlier_stages() {
     for module in [
         &["american", "grid"][..],
@@ -515,6 +568,36 @@ fn american_children_can_use_parent_items_and_earlier_stages() {
             "use crate::american::{grid::Lattice, rollback::MAX_VOL, tangent::Jet, tangent::adjoint::Trace};",
         );
         assert!(errors.is_empty(), "{module:?}: {errors:?}");
+    }
+}
+
+#[test]
+fn american_children_import_items_from_their_defining_modules() {
+    let scan = |child: &str| {
+        scan_pricing(
+            &["american"],
+            &format!(
+                "pub struct ExerciseTree;
+                 use crate::american::rollback::price;
+                 use crate::american::tangent as t;
+                 pub use crate::american::grid::Lattice;
+                 pub use crate::american::tangent::{{Tangent as Sensitivities, trace_fits}};
+                 {child}"
+            ),
+        )
+    };
+    let errors = scan("mod rollback { use crate::american::{ExerciseTree, grid::Lattice}; }");
+    assert!(errors.is_empty(), "{errors:?}");
+    for child in [
+        "mod rollback { use crate::american::Lattice; }",
+        "mod grid { use crate::american::price; }",
+        "mod grid { use crate::american::t::Tangent; }",
+        "mod grid { fn f() { crate::american::price(); } }",
+        "mod grid { use crate::american::Sensitivities; }",
+        "mod rollback { fn f() { crate::american::trace_fits(2); } }",
+    ] {
+        let errors = scan(child);
+        assert_error_counts(&errors, &[("from its defining module", 1)]);
     }
 }
 

@@ -19,16 +19,16 @@ use gungraun::library_benchmark_group;
 use gungraun::main;
 use unfold_pricing::OptionKind;
 use unfold_pricing::american::CashDividend;
+use unfold_pricing::american::DividendSpec;
 use unfold_pricing::american::DriftModel;
 use unfold_pricing::american::ExerciseFloor;
 use unfold_pricing::american::ExerciseTree;
+use unfold_pricing::american::SpotKnot;
+use unfold_pricing::american::Tangent;
+use unfold_pricing::american::TangentPrice;
 use unfold_pricing::american::TreeInputs;
+use unfold_pricing::american::TreePrices;
 use unfold_pricing::american::TreeSchedule;
-use unfold_pricing::american::rollback::TreePrices;
-use unfold_pricing::american::tangent::DividendSpec;
-use unfold_pricing::american::tangent::SpotKnot;
-use unfold_pricing::american::tangent::Tangent;
-use unfold_pricing::american::tangent::TangentPrice;
 
 // Avoid closures inside `#[library_benchmark]` bodies: an uninlined closure's
 // symbol contains `___gungraun_wrapper_mod`, which triggers Callgrind's

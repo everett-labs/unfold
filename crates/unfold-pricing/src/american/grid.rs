@@ -87,68 +87,61 @@ impl<'a> DriftModel<'a> {
     }
 }
 
+pub(super) fn prepare(mut inputs: TreeInputs<'_>, refine: bool) -> ExerciseTree {
+    let t = inputs.maturity;
+    let discount = if t <= 1e-10 {
+        (-inputs.rate * t).exp()
+    } else {
+        inputs.discount(t)
+    };
+    inputs
+        .dividends
+        .retain(|d| d.time > 0.0 && d.time < t && d.amount > 0.0);
+    let mut pv: f64 = inputs
+        .dividends
+        .iter()
+        .map(|d| d.amount * inputs.discount(d.time))
+        .sum();
+    // Escrow only plausible cash flows. Otherwise keep the continuous yield.
+    if !(pv > 0.0 && pv < 0.8 * inputs.underlying) {
+        inputs.dividends.clear();
+        pv = 0.0;
+    }
+    let escrowed_spot = inputs.underlying - pv;
+    if inputs.forward <= 0.0 || inputs.forward.is_nan() {
+        inputs.forward = escrowed_spot * ((inputs.rate - inputs.yield_rate) * t).exp();
+    }
+    if pv > 0.0 {
+        inputs.yield_rate =
+            inputs.rate - (inputs.forward / escrowed_spot).max(1e-12).ln() / t.max(1e-8);
+    }
+    let earlier_variance_times = match inputs.drift {
+        DriftModel::Futures {
+            discount_schedule: Some(curve),
+        } => match VarianceClock::usable(inputs.variance_clock) {
+            Some(clock) => clock.variances[1..clock.variances.len() - 1]
+                .iter()
+                .map(|v| t * (v / clock.total))
+                .collect(),
+            None => {
+                let times = curve.times;
+                let last = times.partition_point(|&time| time < t);
+                times[1..last].to_vec()
+            }
+        },
+        _ => Vec::new(),
+    };
+    ExerciseTree {
+        earlier_variance_times,
+        floor: ExerciseFloor::immediate(inputs.underlying),
+        forward: inputs.forward,
+        maturity: t,
+        discount,
+        lattice: (t > 1e-10).then(|| inputs.lattice(escrowed_spot, pv, refine)),
+    }
+}
+
 impl TreeInputs<'_> {
-    pub fn prepare(self) -> ExerciseTree {
-        self.build(false)
-    }
-
-    pub fn prepare_refined(self) -> ExerciseTree {
-        self.build(true)
-    }
-
-    fn build(mut self, refine: bool) -> ExerciseTree {
-        let t = self.maturity;
-        let discount = if t <= 1e-10 {
-            (-self.rate * t).exp()
-        } else {
-            self.discount(t)
-        };
-        self.dividends
-            .retain(|d| d.time > 0.0 && d.time < t && d.amount > 0.0);
-        let mut pv: f64 = self
-            .dividends
-            .iter()
-            .map(|d| d.amount * self.discount(d.time))
-            .sum();
-        // Escrow only plausible cash flows. Otherwise keep the continuous yield.
-        if !(pv > 0.0 && pv < 0.8 * self.underlying) {
-            self.dividends.clear();
-            pv = 0.0;
-        }
-        let escrowed_spot = self.underlying - pv;
-        if self.forward <= 0.0 || self.forward.is_nan() {
-            self.forward = escrowed_spot * ((self.rate - self.yield_rate) * t).exp();
-        }
-        if pv > 0.0 {
-            self.yield_rate =
-                self.rate - (self.forward / escrowed_spot).max(1e-12).ln() / t.max(1e-8);
-        }
-        let earlier_variance_times = match self.drift {
-            DriftModel::Futures {
-                discount_schedule: Some(curve),
-            } => match VarianceClock::usable(self.variance_clock) {
-                Some(clock) => clock.variances[1..clock.variances.len() - 1]
-                    .iter()
-                    .map(|v| t * (v / clock.total))
-                    .collect(),
-                None => {
-                    let times = curve.times;
-                    let last = times.partition_point(|&time| time < t);
-                    times[1..last].to_vec()
-                }
-            },
-            _ => Vec::new(),
-        };
-        ExerciseTree {
-            earlier_variance_times,
-            floor: ExerciseFloor::immediate(self.underlying),
-            forward: self.forward,
-            maturity: t,
-            discount,
-            lattice: (t > 1e-10).then(|| self.lattice(escrowed_spot, pv, refine)),
-        }
-    }
-
     fn discount(&self, time: f64) -> f64 {
         match self.drift.discount_schedule() {
             Some(curve) => curve.discount(time),
