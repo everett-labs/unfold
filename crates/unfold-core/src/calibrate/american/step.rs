@@ -23,7 +23,7 @@ use unfold_math::BinaryScale;
 use unfold_math::clamp_to;
 use unfold_math::log_ratio;
 use unfold_math::median;
-use unfold_math::norm_cdf;
+use unfold_pricing::black_forward_delta;
 use unfold_pricing::normalized_vega;
 
 use crate::calibrate::american::DIVIDEND_FLOOR_TOL;
@@ -1225,11 +1225,15 @@ impl<'a> Step<'a> {
             let k = chain.rows[group[0]].strike;
             let x = k / f;
             let (sigma, inverted) = exercise_iv_status(self.current.data.as_ref(), j, k);
-            let vega = normalized_vega(x, sigma * t.sqrt(), t) * at.a[j];
+            let width = sigma * t.sqrt();
+            let vega = normalized_vega(x, width, t) * at.a[j];
             let call = curve.call(x);
-            let delta = call - x * curve.slope(x);
-            let v = (sigma * t.sqrt()).max(1e-12);
-            let black_delta = norm_cdf(-x.ln() / v + v / 2.);
+            let call_delta = call - x * curve.slope(x);
+            // The put adjustment cancels in the difference between the two deltas.
+            let delta_gap = (inverted && vega > 1e-10 * f).then(|| {
+                let black = black_forward_delta(OptionKind::Call.pricing(), x, width);
+                at.d[j] * (call_delta - black)
+            });
             for &i in group {
                 let r = &chain.rows[i];
                 let eu = pricer.european_price(r.kind, k)?;
@@ -1239,15 +1243,13 @@ impl<'a> Step<'a> {
                 let (slope, df, dd) = if price.floor_active {
                     (0., g.forward, g.discount)
                 } else {
-                    let ratio = if inverted && vega > 1e-10 * f {
-                        g.volatility / vega
-                    } else {
-                        0.
-                    };
                     let put = if r.kind == OptionKind::Put { 1. } else { 0. };
-                    let delta = at.d[j] * (delta - put);
-                    let black_delta = at.d[j] * (black_delta - put);
-                    let df = delta + g.forward + ratio * (delta - black_delta);
+                    let delta = at.d[j] * (call_delta - put);
+                    let (ratio, correction) = delta_gap.map_or((0., 0.), |gap| {
+                        let ratio = g.volatility / vega;
+                        (ratio, ratio * gap)
+                    });
+                    let df = delta + g.forward + correction;
                     ((1. + ratio).clamp(0., 2.), df, eu / at.d[j] + g.discount)
                 };
                 // Spot verifies listed rights independently. Futures only verify selected rows.
