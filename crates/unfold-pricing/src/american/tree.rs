@@ -15,29 +15,102 @@
 //! Build the recombining grid for S* = spot minus the value of remaining
 //! cash dividends. Restore those dividends whenever exercise is considered.
 
-use crate::american::CashDividend;
-use crate::american::ExerciseFloor;
-use crate::american::ExerciseTree;
-use crate::american::TreeSchedule;
+use unfold_math::interp_clamped;
+use unfold_math::interp_clamped_by;
+use unfold_math::log_ratio;
+use unfold_math::monotone_lerp;
 
-/// Source of per-step discounts and underlying growth.
-#[derive(Clone, Copy)]
-pub enum DriftModel<'a> {
-    Spot(&'a TreeSchedule<'a>),
-    // Standalone continuous-yield pricing has no fitted carry curve.
-    ContinuousSpot,
-    Futures {
-        discount_schedule: Option<&'a TreeSchedule<'a>>,
-    },
+use crate::OptionKind;
+use crate::american::lattice::ExerciseEvent;
+use crate::american::lattice::FINE;
+use crate::american::lattice::FRONT;
+use crate::american::lattice::Lattice;
+use crate::american::lattice::Step;
+use crate::american::lattice::TerminalKnot;
+use crate::american::lattice::TreePrices;
+use crate::american::lattice::finite_max;
+use crate::american::lattice::payoff;
+use crate::black::black_price;
+
+/// Strike-independent data for one expiry and one choice of tree size.
+pub struct ExerciseTree {
+    pub(super) floor: ExerciseFloor,
+    pub forward: f64,
+    pub maturity: f64,
+    pub discount: f64,
+    // Time accumulated on the target expiry's variance clock at each earlier futures expiry.
+    pub(super) earlier_variance_times: Vec<f64>,
+    pub(super) lattice: Option<Lattice>,
 }
 
-impl<'a> DriftModel<'a> {
-    fn discount_schedule(self) -> Option<&'a TreeSchedule<'a>> {
-        match self {
-            Self::Spot(curve) => Some(curve),
-            Self::ContinuousSpot => None,
-            Self::Futures { discount_schedule } => discount_schedule,
+impl ExerciseTree {
+    pub fn continuous_spot(
+        spot: f64,
+        forward: f64,
+        maturity: f64,
+        rate: f64,
+        steps: usize,
+    ) -> Self {
+        TreeInputs {
+            underlying: spot,
+            forward,
+            maturity,
+            rate,
+            yield_rate: rate - log_ratio(forward, spot) / maturity,
+            dividends: Vec::new(),
+            drift: DriftModel::ContinuousSpot,
+            variance_clock: None,
+            min_steps: steps,
         }
+        .prepare()
+    }
+
+    /// Include earlier listed exercise dates in addition to immediate exercise.
+    pub fn with_floor(self, floor: ExerciseFloor) -> Self {
+        Self { floor, ..self }
+    }
+
+    pub fn exercise_floor(&self, kind: OptionKind, strike: f64) -> f64 {
+        self.floor.value(kind, strike)
+    }
+
+    pub fn price(&self, kind: OptionKind, strike: f64, sigma: f64) -> TreePrices {
+        let european = black_price(
+            kind,
+            self.forward,
+            strike,
+            self.maturity,
+            sigma,
+            self.discount,
+        );
+        let intrinsic = payoff(kind, self.floor.underlying, strike);
+        let american = self.lattice.as_ref().map_or_else(
+            || finite_max(european, intrinsic),
+            |lattice| lattice.price(kind, strike, sigma, european, intrinsic),
+        );
+        let american = self
+            .earlier_exercises(kind, strike, sigma)
+            .fold(american, |value, (_, exercise)| finite_max(value, exercise));
+        let american = finite_max(american, self.exercise_floor(kind, strike));
+        TreePrices::new(american, european)
+    }
+
+    pub fn exercise_premium(&self, kind: OptionKind, strike: f64, sigma: f64) -> f64 {
+        self.price(kind, strike, sigma).premium()
+    }
+
+    // Stopping on one listed date is admissible even when grid spacing or a
+    // step discount bound hides the peak. Use the same variance clock as the tree.
+    pub(super) fn earlier_exercises(
+        &self,
+        kind: OptionKind,
+        strike: f64,
+        sigma: f64,
+    ) -> impl Iterator<Item = (f64, f64)> {
+        self.earlier_variance_times
+            .iter()
+            .zip(&self.floor.earlier)
+            .map(move |(&t, &(f, d))| (t, black_price(kind, f, strike, t, sigma, d)))
     }
 }
 
@@ -137,10 +210,13 @@ impl TreeInputs<'_> {
     fn lattice(mut self, escrowed_spot: f64, pv: f64, n_coarse: usize, refine: bool) -> Lattice {
         let variance_dt = self.maturity / n_coarse as f64;
         // The front patch should fit within the requested grid budget.
-        let fine_steps = if refine && n_coarse >= FINE { FINE } else { 0 };
+        let (fine_steps, start) = if refine && n_coarse >= FINE {
+            (FINE, FRONT)
+        } else {
+            (0, 0)
+        };
         // Map each point through the variance clock before assigning events.
         // A carry knot or dividend can land exactly on a refined date.
-        let start = fine_steps / 4;
         let times: Vec<_> = (0..fine_steps)
             .map(|i| self.node_time(i, 4 * n_coarse, variance_dt * 0.25))
             .chain((start..=n_coarse).map(|i| self.node_time(i, n_coarse, variance_dt)))
@@ -435,60 +511,105 @@ impl TreeInputs<'_> {
     }
 }
 
-pub(super) struct Lattice {
-    pub(super) fine_steps: usize,
-    pub(super) escrowed_spot: f64,
-    pub(super) escrow_pv: f64,
-    pub(super) variance_dt: f64,
-    pub(super) min_log_jump: f64,
-    pub(super) steps: Vec<Step>,
-    pub(super) end_time: f64,
-    pub(super) last_dt: f64,
-    pub(super) last_rate: f64,
-    pub(super) last_yield: f64,
-    pub(super) last_knots: Vec<TerminalKnot>,
+/// Source of per-step discounts and underlying growth.
+#[derive(Clone, Copy)]
+pub enum DriftModel<'a> {
+    Spot(&'a TreeSchedule<'a>),
+    // Standalone continuous-yield pricing has no fitted carry curve.
+    ContinuousSpot,
+    Futures {
+        discount_schedule: Option<&'a TreeSchedule<'a>>,
+    },
 }
 
-/// Discount and expected growth over a single calendar interval.
-pub(super) struct Step {
-    pub(super) time: f64,
-    pub(super) dt: f64,
-    pub(super) discount: f64,
-    pub(super) growth: f64,
-    /// Cash still escrowed immediately after this node.
-    pub(super) remaining_pv: f64,
-    /// Cash paid at this node, available only before the drop.
-    pub(super) node_dividend: f64,
-    pub(super) events: Vec<ExerciseEvent>,
+impl<'a> DriftModel<'a> {
+    fn discount_schedule(self) -> Option<&'a TreeSchedule<'a>> {
+        match self {
+            Self::Spot(curve) => Some(curve),
+            Self::ContinuousSpot => None,
+            Self::Futures { discount_schedule } => discount_schedule,
+        }
+    }
 }
 
-/// Exercise at an off-grid date (ex-dividend or carry knot) between nodes.
-/// Discount and growth run only from the preceding node to the event.
-pub(super) struct ExerciseEvent {
-    pub(super) time: f64,
-    pub(super) discount: f64,
-    pub(super) growth: f64,
-    pub(super) pv_before: f64,
-    pub(super) pv_after: f64,
+/// Log-linear interpolation knots including time zero. Spot schedules also
+/// carry log prepaid ratios relative to spot and the maximum prepaid value.
+pub struct TreeSchedule<'a> {
+    pub times: &'a [f64],
+    pub spot: f64,
+    pub max_prepaid: f64,
+    pub log_discounts: Vec<f64>,
+    pub log_prepaid: Vec<f64>,
 }
 
-/// An earlier futures expiry inside the analytic final interval.
-pub(super) struct TerminalKnot {
-    pub(super) time: f64,
-    pub(super) discount: f64,
-    pub(super) var_fraction: f64,
+impl TreeSchedule<'_> {
+    pub fn discount(&self, time: f64) -> f64 {
+        interp_clamped_by(time, self.times, &self.log_discounts, monotone_lerp).exp()
+    }
+
+    pub fn prepaid_with_dividends(&self, time: f64) -> f64 {
+        let log_ratio = interp_clamped(time, self.times, &self.log_prepaid);
+        let ratio = log_ratio.exp();
+        let price = if ratio.is_finite() {
+            self.spot * ratio
+        } else {
+            // Even the largest finite price divided by the smallest positive
+            // spot fits in three factors when multiplied from spot.
+            let factor = (log_ratio / 3.).exp();
+            self.spot * factor * factor * factor
+        };
+        // Log-linear interpolation cannot exceed the largest knot, but
+        // rounding the reconstructed price near f64::MAX can overflow.
+        if price > self.max_prepaid {
+            self.max_prepaid
+        } else {
+            price
+        }
+    }
 }
 
-// Shared bounds for the scalar grid and its tangent.
-pub(super) const MIN_STEP_DISCOUNT: f64 = 1e-6;
-pub(super) const MAX_STEP_DISCOUNT: f64 = 1.05;
-pub(super) const MIN_STEP_GROWTH: f64 = 0.5;
-pub(super) const MAX_STEP_GROWTH: f64 = 2.0;
-pub(super) const MIN_ESCROW_RATIO: f64 = 1e-6;
-pub(super) const MIN_SCALE: f64 = 1e-12;
-pub(super) const JUMP_DRIFT_MARGIN: f64 = 1.25;
+/// Discrete cash payment at its ex-dividend time in years.
+#[derive(Debug, PartialEq)]
+pub struct CashDividend<T = f64> {
+    pub time: f64,
+    pub amount: T,
+}
 
-pub(super) const FINE: usize = 4 * FRONT;
+/// Exercise today or at any earlier listed maturity, independent of volatility.
+pub struct ExerciseFloor {
+    pub underlying: f64,
+    pub earlier: Vec<(f64, f64)>,
+}
+
+impl ExerciseFloor {
+    pub fn immediate(underlying: f64) -> Self {
+        Self {
+            underlying,
+            earlier: Vec::new(),
+        }
+    }
+
+    // A variance-spaced tree can skip an earlier maturity where carry
+    // changes direction. Exercising only on that date is admissible.
+    // Convexity bounds its discounted payoff from below even without
+    // knowing the distribution at that date.
+    pub fn value(&self, kind: OptionKind, strike: f64) -> f64 {
+        self.maximum(kind, strike).0
+    }
+
+    pub(super) fn maximum(&self, kind: OptionKind, strike: f64) -> (f64, Option<usize>) {
+        let mut value = kind.intrinsic(self.underlying, strike);
+        let mut source = None;
+        for (i, &(forward, discount)) in self.earlier.iter().enumerate() {
+            let exercise = discount * kind.intrinsic(forward, strike);
+            if exercise > value {
+                value = exercise;
+                source = Some(i);
+            }
+        }
+        (value, source)
+    }
+}
 
 /// Escrow uses original dates. Move jumps out of the analytic last interval
 /// for exercise, then snap from either side using the actual calendar grid.
@@ -523,11 +644,14 @@ pub(super) fn group_dividends<T>(
     });
 }
 
-const EX_DATE_TOL: f64 = 1e-12;
-
-// Four quarter-steps have the variance of one coarse step with half
-// its log jump. Keep the analytic final interval on the coarse mesh.
-const FRONT: usize = 8;
+// Shared bounds for the scalar grid and its tangent.
+pub(super) const MIN_STEP_DISCOUNT: f64 = 1e-6;
+pub(super) const MAX_STEP_DISCOUNT: f64 = 1.05;
+pub(super) const MIN_STEP_GROWTH: f64 = 0.5;
+pub(super) const MAX_STEP_GROWTH: f64 = 2.0;
+pub(super) const MIN_ESCROW_RATIO: f64 = 1e-6;
+pub(super) const MIN_SCALE: f64 = 1e-12;
+pub(super) const JUMP_DRIFT_MARGIN: f64 = 1.25;
 
 struct Level {
     time: f64,
@@ -582,5 +706,24 @@ impl<'a> VarianceClock<'a> {
         let dt = self.times[left + 1] - self.times[left];
         let u = (target - self.variances[left]) / dv;
         self.times[left] + u * dt
+    }
+}
+
+const EX_DATE_TOL: f64 = 1e-12;
+
+#[cfg(test)]
+impl<'a> TreeSchedule<'a> {
+    pub(super) fn zero_yield_for_test(
+        times: &'a [f64],
+        log_discounts: Vec<f64>,
+        spot: f64,
+    ) -> Self {
+        Self {
+            times,
+            spot,
+            max_prepaid: spot,
+            log_discounts,
+            log_prepaid: vec![0.; times.len()],
+        }
     }
 }

@@ -144,7 +144,6 @@ struct CrateIndex {
     exports: BTreeMap<Key, Scope>,
     layer_types: Names,
     layer_traits: Names,
-    layer_imports: Names,
     production: RefCell<Production>,
 }
 
@@ -228,12 +227,6 @@ impl CrateIndex {
             }
 
             let name = leaf.rename.unwrap_or_else(|| last.clone());
-            if module.len() == 1 && enforces_layers(&self.crate_name) {
-                self.layer_imports
-                    .entry(module[0].clone())
-                    .or_default()
-                    .insert(name.clone());
-            }
             if module.is_empty()
                 && !matches!(item.vis, Visibility::Inherited)
                 && !matches!(name.as_str(), "crate" | "self" | "super")

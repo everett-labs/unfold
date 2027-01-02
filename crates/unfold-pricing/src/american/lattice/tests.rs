@@ -23,12 +23,12 @@ use crate::american::ExerciseTree;
 use crate::american::Tangent;
 use crate::american::TreePrices;
 use crate::american::TreeSchedule;
-use crate::american::grid::DriftModel;
-use crate::american::grid::FINE;
-use crate::american::grid::TreeInputs;
-use crate::american::rollback::Taper;
-use crate::american::rollback::exercise;
-use crate::american::rollback::refine;
+use crate::american::lattice::FINE;
+use crate::american::lattice::Taper;
+use crate::american::lattice::exercise;
+use crate::american::lattice::refine;
+use crate::american::tree::DriftModel;
+use crate::american::tree::TreeInputs;
 use crate::black::black_price;
 
 #[test]

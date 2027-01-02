@@ -300,7 +300,13 @@ fn stage_dependency_matrices_enforce_order_and_independence() {
         (CORE, "ir/", "chain carry spline surface", reverse),
         (CORE, "pricing/", pricing, reverse),
         (MATH, "", "arithmetic gaussian interp stats", DENIED),
-        (PRICING, "", "black american", DENIED),
+        (PRICING, "american/", "lattice tree tangent", reverse),
+        (
+            PRICING,
+            "american/tangent/",
+            "jet spot forward adjoint",
+            reverse,
+        ),
     ] {
         let prefix = parent.replace('/', "::");
         for (source_index, source) in children.split_whitespace().enumerate() {
@@ -423,27 +429,27 @@ fn kernel_dependencies_are_checked_in_imports_types_macros_and_attributes() {
 #[test]
 fn american_entry_exports_only_named_items_from_private_direct_children() {
     let entry = r#"
-        mod rollback;
+        mod lattice;
+        mod tree;
         mod tangent;
-        use crate::black::black_price;
-        pub use crate::american::{rollback::TreePrices, tangent::{Tangent, trace_fits}};
+        pub use crate::american::{lattice::TreePrices, tree::ExerciseTree, tangent::Tangent};
+        #[cfg(test)] mod tests;
     "#;
     accepts(&scan_pricing("american", entry));
 
-    for source in ["pub mod tangent;", "pub(crate) mod rollback;"] {
+    for source in ["pub mod tangent;", "pub(crate) mod lattice;"] {
         let errors = scan_pricing("american", source);
         assert_counts(&errors, &[("branch children must be private", 1)]);
     }
     for source in [
         "pub(crate) use crate::american::tangent::Tangent;",
         "pub use crate::american::tangent::{Tangent, trace_fits as _};",
-        "pub use crate::american::tangent::trace_fits as grid;",
-        "pub use crate::american::tangent::rollback;",
+        "pub use crate::american::tangent::trace_fits as tree;",
+        "pub use crate::american::tangent::tree;",
         "pub use crate::american::tangent::*;",
         "pub use crate::american::tangent::Decision::*;",
         "pub use crate::american::tangent::{self, Tangent};",
-        "mod tangent { pub mod adjoint; } pub use crate::american::tangent::adjoint;",
-        "pub use crate::american::tangent::adjoint::Trace;",
+        "pub use crate::american::tangent::forward::TraceUnavailable;",
         "pub use crate::american::unknown::Item;",
         "pub use crate::black::black_price;",
         "pub use crate::black::tangent::Tangent;",
@@ -458,103 +464,280 @@ fn american_entry_exports_only_named_items_from_private_direct_children() {
 }
 
 #[test]
-fn american_exports_require_an_explicit_use_at_the_branch_root() {
+fn american_entry_cannot_be_test_only() {
+    let source = "#![cfg(test)] pub mod hack {} pub(crate) use crate::black::black_price;";
+    assert_one(&scan_pricing("american", source), "cannot be test-only");
+}
+
+#[test]
+fn american_entry_cannot_reexport_a_nested_module() {
+    let entry = "mod tangent; pub use crate::american::tangent::adjoint;";
+    let files = [
+        ("src/american.rs", entry),
+        ("src/american/tangent.rs", "mod adjoint;"),
+        ("src/american/tangent/adjoint.rs", ""),
+    ];
+    assert_one(&scan_files(PRICING, &files), "named public re-exports");
+}
+
+#[test]
+fn american_entry_is_a_pure_branch() {
     for source in [
+        "pub struct ExerciseTree;",
+        "fn price() {}",
+        "type Price = f64;",
+        "impl ExerciseTree {}",
+        "use crate::black::black_price;",
         "pub extern crate unfold_math;",
         "wrap!(pub use crate::american::tangent::Tangent;);",
         "fn f() { pub use crate::american::tangent::Tangent; }",
-        "mod tangent { pub use crate::american::rollback::TreePrices; }",
     ] {
-        let errors = scan_pricing("american", source);
-        let message = "re-exports are only allowed in lib.rs, facade entries \
-                       and explicit branch entry imports";
-        assert_one(&errors, message);
+        rejects(&scan_pricing("american", source), "branch entry `american`");
+    }
+    assert_one(&scan_pricing("american", "mod tree {}"), "external modules");
+}
+
+#[test]
+fn tangent_orchestrates_and_reexports_direct_children() {
+    let entry = r#"
+        mod jet;
+        mod spot;
+        mod forward;
+        mod adjoint;
+
+        use crate::american::tangent::adjoint::SpotAdjoint;
+
+        pub use crate::american::tangent::forward::TraceUnavailable;
+        pub use crate::american::tangent::jet::ExerciseGradient;
+        pub use crate::american::tangent::spot::DividendSpec;
+        pub use crate::american::tangent::spot::SpotKnot;
+
+        pub struct Tangent { adjoint: SpotAdjoint }
+        impl Tangent { pub fn trace_fits() -> bool { true } }
+        pub struct TangentPrice { pub gradient: ExerciseGradient }
+    "#;
+    accepts(&scan_files(
+        PRICING,
+        &[
+            (
+                "src/american.rs",
+                "mod tangent; pub use crate::american::tangent::ExerciseGradient;",
+            ),
+            ("src/american/tangent.rs", entry),
+            (
+                "src/american/tangent/jet.rs",
+                "pub struct ExerciseGradient;",
+            ),
+            (
+                "src/american/tangent/spot.rs",
+                "pub struct SpotKnot; pub struct DividendSpec;",
+            ),
+            (
+                "src/american/tangent/forward.rs",
+                "pub struct TraceUnavailable;",
+            ),
+            (
+                "src/american/tangent/adjoint.rs",
+                "pub(super) struct SpotAdjoint;",
+            ),
+        ],
+    ));
+    for source in [
+        "pub use crate::american::tangent::jet::*;",
+        "pub use crate::american::tangent::jet::ExerciseGradient as spot;",
+        "pub use crate::american::tangent::spot::inner::SpotKnot;",
+        "pub use crate::american::tree::ExerciseTree;",
+        "pub use crate::american::tangent::other::Item;",
+        "pub(crate) use crate::american::tangent::jet::Jet;",
+    ] {
+        assert_one(
+            &scan_pricing("american/tangent", source),
+            "named public re-exports",
+        );
+    }
+    for source in [
+        "pub extern crate unfold_math;",
+        "wrap!(pub use crate::american::tangent::spot::SpotKnot;);",
+        "fn f() { pub use crate::american::tangent::jet::Jet; }",
+    ] {
+        assert_one(
+            &scan_pricing("american/tangent", source),
+            "re-exports are only allowed",
+        );
     }
 }
 
 #[test]
-fn american_children_import_items_from_their_defining_modules() {
-    let entry = r#"
-        pub struct ExerciseTree;
-        use crate::american::rollback::price;
-        use crate::american::tangent as t;
-        pub use crate::american::grid::Lattice;
-        pub use crate::american::tangent::{Tangent as Sensitivities, trace_fits};
-    "#;
-    let scan = |child: &str| scan_pricing("american", &format!("{entry}\n{child}"));
-    let direct = "mod rollback { use crate::american::{ExerciseTree, grid::Lattice}; }";
-    accepts(&scan(direct));
-
-    for child in [
-        "mod rollback { use crate::american::Lattice; }",
-        "mod grid { use crate::american::price; }",
-        "mod grid { use crate::american::t::Tangent; }",
-        "mod grid { fn f() { crate::american::price(); } }",
-        "mod grid { use crate::american::Sensitivities; }",
-        "mod rollback { fn f() { crate::american::trace_fits(2); } }",
+fn only_registered_external_children_are_allowed_in_branches() {
+    for (parent, child) in [
+        ("american", "extra"),
+        ("american/tree", "extra"),
+        ("american/tangent", "extra"),
+        ("american/tangent/spot", "extra"),
+        ("american/tangent/forward", "extra"),
     ] {
-        let errors = scan(child);
-        assert_one(&errors, "from its defining module");
-        assert!(!errors[0].contains("layer violation"), "{errors:?}");
+        let declaration = format!("mod {child};");
+        assert_one(
+            &scan_pricing(parent, &declaration),
+            "unregistered submodule",
+        );
+        assert_one(
+            &scan_pricing(&format!("{parent}/{child}"), ""),
+            "unregistered submodule",
+        );
     }
+    assert_one(
+        &scan_pricing("american/tangent", "pub mod jet;"),
+        "branch children must be private",
+    );
+    assert_one(
+        &scan_pricing("american/tangent", "mod jet {}"),
+        "external modules",
+    );
 }
 
 #[test]
-fn american_children_distinguish_parent_aliases_from_imports_across_files() {
-    let entry = r#"
-        mod grid;
-        type Price = f64;
-        use crate::american::rollback::price;
-    "#;
-    let files = [
+fn branch_children_cannot_depend_on_ancestor_items_or_reexports() {
+    for (module, source) in [
+        ("american/tree", "use crate::american::TreePrices;"),
+        ("american/lattice", "use crate::american as tree;"),
+        ("american/tangent", "use crate::american::ExerciseTree;"),
         (
-            "src/american/grid.rs",
-            "use crate::american::{Price, price};",
+            "american/tangent/jet",
+            "use crate::american::tangent::Tangent;",
         ),
-        ("src/american.rs", entry),
-    ];
-    let errors = scan_rule(&LayerBoundaries, PRICING, &files);
-    let message =
-        "import `price` from its defining module instead of branch import `crate::american::price`";
-    assert_eq!(errors, [format!("src/american/grid.rs:1:30: {message}")]);
+        (
+            "american/tangent/spot",
+            "use crate::american::tangent::ExerciseGradient;",
+        ),
+        (
+            "american/tangent/forward",
+            "use crate::american::tangent::SpotKnot;",
+        ),
+        (
+            "american/tangent/adjoint",
+            "type T = crate::american::tangent::TangentPrice;",
+        ),
+        (
+            "american/tangent/adjoint",
+            "use crate::american::tangent::*;",
+        ),
+        (
+            "american/tangent/adjoint",
+            "wrap!(crate::american::SpotKnot);",
+        ),
+    ] {
+        assert_one(
+            &scan_pricing(module, source),
+            "cannot depend on parent branch",
+        );
+    }
 }
 
 #[test]
-fn american_stages_can_use_shared_items_and_preceding_stages() {
+fn american_stages_can_use_preceding_stages() {
+    assert_one(
+        &scan_pricing("black", "use crate::american::Tangent;"),
+        DENIED,
+    );
     let shared = r#"
-        use crate::american::ExerciseTree;
+        use crate::OptionKind;
         use crate::black::black_price;
         use unfold_math::log_ratio;
     "#;
-    for stage in ["grid", "rollback", "tangent", "tangent/adjoint"] {
+    for stage in ["lattice", "tree", "tangent", "tangent/forward"] {
         accepts(&scan_pricing(&format!("american/{stage}"), shared));
     }
-    let grid = "use crate::american::grid::Lattice;";
-    accepts(&scan_pricing("american/rollback", grid));
-    let stages = r#"
-        use crate::american::{
-            grid::Lattice, rollback::MAX_VOL, tangent::Jet, tangent::adjoint::Trace,
-        };
-    "#;
-    for module in ["american/tangent", "american/tangent/adjoint"] {
+    for target in ["lattice::Lattice", "tree::ExerciseTree"] {
+        let import = format!("use crate::american::{target};");
+        assert_one(&scan_pricing("american/tangent/jet", &import), DENIED);
+    }
+    for module in [
+        "american/tangent/jet",
+        "american/tangent/spot",
+        "american/tangent/adjoint",
+    ] {
+        assert_one(
+            &scan_pricing(module, "use crate::black::black_price;"),
+            DENIED,
+        );
+    }
+    let stages = "use crate::american::{lattice::Lattice, tree::ExerciseTree};";
+    for module in [
+        "american/tangent",
+        "american/tangent/spot",
+        "american/tangent/forward",
+        "american/tangent/adjoint",
+    ] {
         accepts(&scan_pricing(module, stages));
     }
+    for source in [
+        "type T = crate::american::tangent::adjoint::SpotAdjoint;",
+        "wrap!(crate::american::tangent::adjoint::SpotAdjoint);",
+    ] {
+        assert_one(
+            &scan_pricing("american/tangent/forward", source),
+            "jet -> spot -> forward -> adjoint",
+        );
+        assert_one(
+            &scan_pricing("american/tree", source),
+            "lattice -> tree -> tangent",
+        );
+    }
+}
 
-    let rollback = "use crate::american::rollback::MAX_VOL;";
-    let errors = scan_pricing("american/grid", rollback);
-    let reverse = "reverse internal dependency on `crate::american::rollback`";
-    assert_one(&errors, reverse);
+#[test]
+fn kernel_inherent_impls_must_resolve_to_the_defining_module() {
+    for (name, module) in [(MATH, "stats"), (PRICING, "american/tree")] {
+        let local =
+            "struct Local; impl Local {} impl Display for Local {} #[cfg(test)] impl Other {}";
+        accepts(&layer(name, module, local));
+    }
 
-    let reverse = "reverse internal dependency on `crate::american::tangent`";
-    for module in ["american/grid", "american/rollback"] {
-        for source in [
-            "use crate::american::tangent::Jet;",
-            "use crate::american::tangent::adjoint::Trace;",
-            "type T = crate::american::tangent::Jet;",
-            "wrap!(crate::american::tangent::adjoint::Trace);",
-        ] {
-            assert_one(&scan_pricing(module, source), reverse);
-        }
+    let tree = |source: &str| {
+        scan_rule(
+            &LayerBoundaries,
+            PRICING,
+            &[
+                ("src/american/tree.rs", source),
+                ("src/american/lattice.rs", "pub(super) struct Step;"),
+            ],
+        )
+    };
+    let import = "use crate::american::lattice::Step as Imported;";
+    accepts(&tree(&format!("{import} impl Display for Imported {{}}")));
+    for block in [
+        "impl Imported {}",
+        "type Alias = Imported; impl Alias {}",
+        "impl crate::american::lattice::Step {}",
+        "wrap!(impl Imported {});",
+    ] {
+        assert_one(
+            &tree(&format!("{import} {block}")),
+            "must live in its defining module, not `american::tree`",
+        );
+    }
+
+    for (name, owner, other) in [
+        (MATH, "stats", "interp"),
+        (PRICING, "american/tree", "american/lattice"),
+    ] {
+        let import = format!(
+            "use crate::{}::Data; impl Data {{}}",
+            owner.replace('/', "::")
+        );
+        let errors = scan_rule(
+            &LayerBoundaries,
+            name,
+            &[
+                (&format!("src/{owner}.rs"), "pub struct Data;"),
+                (&format!("src/{other}.rs"), &import),
+            ],
+        );
+        rejects(
+            &errors,
+            "inherent impl for `Data` must live in its defining module",
+        );
     }
 }
 

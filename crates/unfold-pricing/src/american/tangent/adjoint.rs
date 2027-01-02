@@ -15,192 +15,27 @@
 //! Reverse the two value trees once, then project the resulting interval
 //! sensitivities onto the sparse log-linear spot schedule.
 
-use std::alloc::Layout;
 use std::iter;
 
 use crate::OptionKind;
-use crate::american::grid::JUMP_DRIFT_MARGIN;
-use crate::american::grid::MAX_STEP_DISCOUNT;
-use crate::american::grid::MAX_STEP_GROWTH;
-use crate::american::grid::MIN_ESCROW_RATIO;
-use crate::american::grid::MIN_SCALE;
-use crate::american::grid::MIN_STEP_DISCOUNT;
-use crate::american::grid::MIN_STEP_GROWTH;
-use crate::american::rollback::MIN_PROB;
-use crate::american::tangent::DividendSpec;
-use crate::american::tangent::SpotKnot;
-use crate::american::tangent::TraceUnavailable;
-use crate::american::tangent::jet::Jet;
-use crate::american::tangent::lattice::Earlier;
-use crate::american::tangent::lattice::Node;
-use crate::american::tangent::lattice::Payment;
-use crate::american::tangent::lattice::SpotSchedule;
-use crate::american::tangent::lattice::TangentLattice;
-use crate::american::tangent::lattice::TangentStep;
-
-pub(super) struct Trace {
-    // Appended in rollback order, starting with the longest row.
-    visits: Vec<Visit>,
-    pub(super) terminal_delta: Vec<f64>,
-    up: f64,
-    down: f64,
-    drift_bound: bool,
-    exercised: bool,
-}
-
-impl Trace {
-    pub(super) fn capacity(rows: usize) -> Option<usize> {
-        let count = rows.checked_mul(rows.checked_add(1)?)? / 2;
-        Layout::array::<Visit>(count).ok()?;
-        Some(count)
-    }
-
-    pub(super) fn new(
-        last: usize,
-        up: f64,
-        down: f64,
-        drift_bound: bool,
-    ) -> Result<Self, TraceUnavailable> {
-        let rows = last.checked_add(1).ok_or(TraceUnavailable)?;
-        let count = Self::capacity(rows).ok_or(TraceUnavailable)?;
-        let mut visits = Vec::new();
-        let mut terminal_delta = Vec::new();
-        visits
-            .try_reserve_exact(count)
-            .map_err(|_| TraceUnavailable)?;
-        terminal_delta
-            .try_reserve_exact(rows)
-            .map_err(|_| TraceUnavailable)?;
-        Ok(Self {
-            visits,
-            terminal_delta,
-            up,
-            down,
-            drift_bound,
-            exercised: false,
-        })
-    }
-
-    pub(super) fn exercised(&self) -> bool {
-        self.exercised
-    }
-
-    pub(super) fn len(&self) -> usize {
-        self.visits.len()
-    }
-
-    pub(super) fn record(&mut self, node: Node, exercised: bool) {
-        self.exercised |= exercised;
-        self.visits.push(Visit {
-            spot: node.spot.value,
-            american: node.american.value,
-            european: node.european.value,
-            decision: if exercised {
-                Decision::Exercise
-            } else {
-                Decision::Continue
-            },
-        });
-    }
-
-    pub(super) fn event(&mut self, index: usize, value: f64, exercised: bool, e: usize) {
-        let visit = &mut self.visits[index];
-        visit.american = value;
-        if exercised {
-            self.exercised = true;
-            visit.decision = Decision::Event(e);
-        }
-    }
-
-    fn row(&self, level: usize) -> &[Visit] {
-        let start = self.len() - (level + 1) * (level + 2) / 2;
-        &self.visits[start..=start + level]
-    }
-}
-
-// The schedule includes the fixed origin. Only the two adjacent knots
-// receive a derivative, even at a rounded endpoint beyond maturity.
-#[derive(Clone, Copy)]
-pub(super) struct Span {
-    left: usize,
-    right_weight: f64,
-}
-
-impl Span {
-    pub(super) fn new(schedule: &SpotSchedule<'_>, time: f64) -> Self {
-        let times = schedule.schedule.times;
-        // A rounded endpoint can reach the next expiry, but never goes beyond it.
-        let right = times
-            .partition_point(|&t| t <= time)
-            .min((schedule.expiry + 2).min(times.len() - 1))
-            .max(1);
-        let left = right - 1;
-        Self {
-            left,
-            right_weight: ((time - times[left]) / (times[right] - times[left])).clamp(0., 1.),
-        }
-    }
-
-    pub(super) fn weights(self) -> [(usize, f64); 2] {
-        [
-            (self.left, 1. - self.right_weight),
-            (self.left + 1, self.right_weight),
-        ]
-    }
-
-    fn add(self, bars: &mut [f64], value: f64) {
-        for (k, weight) in self.weights() {
-            bars[k] += weight * value;
-        }
-    }
-}
-
-pub(super) struct Original {
-    window: usize,
-    span: Span,
-    discount: f64,
-    cash: f64,
-}
-
-impl Original {
-    pub(super) fn new(schedule: &SpotSchedule<'_>, event: &DividendSpec, discount: f64) -> Self {
-        Self {
-            window: schedule.schedule.times[1..].partition_point(|&t| t < event.latest),
-            span: Span::new(schedule, event.time),
-            discount,
-            cash: event.cash,
-        }
-    }
-}
-
-pub(super) struct Point {
-    time: f64,
-    raw: Raw,
-    discount: f64,
-    forward: f64,
-    remaining: f64,
-    event: bool,
-}
-
-impl Point {
-    pub(super) fn new(
-        schedule: &SpotSchedule<'_>,
-        time: f64,
-        discount: Jet,
-        forward: Jet,
-        remaining: f64,
-        event: bool,
-    ) -> Self {
-        Self {
-            time,
-            raw: Raw::new(schedule, time, discount.value),
-            discount: discount.value,
-            forward: forward.value,
-            remaining,
-            event,
-        }
-    }
-}
+use crate::american::lattice::MIN_PROB;
+use crate::american::tangent::forward::Decision;
+use crate::american::tangent::forward::Earlier;
+use crate::american::tangent::forward::TangentLattice;
+use crate::american::tangent::forward::TangentStep;
+use crate::american::tangent::forward::Trace;
+use crate::american::tangent::forward::Visit;
+use crate::american::tangent::spot::Payment;
+use crate::american::tangent::spot::Point;
+use crate::american::tangent::spot::Raw;
+use crate::american::tangent::spot::SpotAdjointInput;
+use crate::american::tangent::spot::SpotKnot;
+use crate::american::tree::JUMP_DRIFT_MARGIN;
+use crate::american::tree::MAX_STEP_DISCOUNT;
+use crate::american::tree::MAX_STEP_GROWTH;
+use crate::american::tree::MIN_SCALE;
+use crate::american::tree::MIN_STEP_DISCOUNT;
+use crate::american::tree::MIN_STEP_GROWTH;
 
 pub(super) struct SpotAdjoint {
     expiry: usize,
@@ -215,17 +50,17 @@ pub(super) struct SpotAdjoint {
 }
 
 impl SpotAdjoint {
-    pub(super) fn new(
-        schedule: SpotSchedule<'_>,
-        steps: &[TangentStep],
-        points: Vec<Point>,
-        payments: Vec<Payment>,
-        max_log_step: Option<usize>,
-    ) -> Self {
-        let expiry = schedule.expiry;
-        let maturity = schedule.schedule.times[expiry + 1];
-
-        let forward_floor = schedule.forward_floor().value;
+    pub(super) fn new(steps: &[TangentStep], input: SpotAdjointInput) -> Self {
+        let SpotAdjointInput {
+            expiry,
+            maturity,
+            forward_floor,
+            knots,
+            points,
+            payments,
+            event_anchor,
+            max_log_step,
+        } = input;
         let mut links = Vec::with_capacity(points.len() - 1);
         let mut jump_source = None;
         for (level, step) in steps.iter().enumerate() {
@@ -266,12 +101,11 @@ impl SpotAdjoint {
                 });
             }
         }
-        let event_anchor = Raw::new(&schedule, maturity, schedule.schedule.discount(maturity));
         Self {
             expiry,
             maturity,
             forward_floor,
-            knots: schedule.knots,
+            knots,
             points,
             links,
             payments,
@@ -280,7 +114,7 @@ impl SpotAdjoint {
         }
     }
 
-    pub(super) fn backward(
+    pub(super) fn backprop(
         &self,
         lattice: &TangentLattice,
         trace: Trace,
@@ -425,7 +259,7 @@ impl SpotAdjoint {
             if i == 0 {
                 curve.escrow -= slope.forward / point.forward;
             } else {
-                raw.project(slope.forward, &mut curve);
+                curve.project(raw, slope.forward);
                 let correction = slope.forward * (point.time / self.maturity);
                 if point.event {
                     event_ratio += correction;
@@ -459,9 +293,9 @@ impl SpotAdjoint {
         }
         // Grid nodes and off-grid exercises have distinct terminal normalizations.
         if let Some(last) = self.points.last() {
-            last.raw.project(-node_ratio, &mut curve);
+            curve.project(&last.raw, -node_ratio);
         }
-        self.event_anchor.project(-event_ratio, &mut curve);
+        curve.project(&self.event_anchor, -event_ratio);
         for payment in &self.payments {
             for original in &payment.originals {
                 if original.window < self.expiry {
@@ -490,66 +324,26 @@ impl SpotAdjoint {
         earlier
     }
 }
-enum Decision {
-    Continue,
-    Exercise,
-    Event(usize),
-}
-struct Visit {
-    spot: f64,
-    american: f64,
-    european: f64,
-    decision: Decision,
-}
-#[derive(Clone, Copy, Default)]
-struct State {
-    american: f64,
-    european: f64,
-}
-#[derive(Clone, Copy, Default)]
-struct Sensitivity {
-    discount: f64,
-    growth: f64,
-    cash: f64,
-}
-// The derivatives of log(raw forward) at one interpolation point.
-struct Raw {
-    span: Span,
-    prepaid: f64,
-    net: f64,
-    discount_active: bool,
-}
 
-impl Raw {
-    fn new(schedule: &SpotSchedule<'_>, time: f64, discount: f64) -> Self {
-        let prepaid = schedule.schedule.prepaid_with_dividends(time);
-        let net = prepaid - schedule.escrow.value;
-        // Jet::max keeps the raw forward on equality with the escrow floor.
-        let active = net / discount.max(MIN_SCALE) >= schedule.spot.value * MIN_ESCROW_RATIO;
-        Self {
-            span: Span::new(schedule, time),
-            prepaid,
-            net: if active { net } else { 0. },
-            discount_active: discount >= MIN_SCALE,
-        }
-    }
-
-    fn project(&self, weight: f64, bars: &mut CurveBars) {
-        if self.net > 0. {
-            let scale = weight / self.net;
-            self.span.add(&mut bars.prepaid, self.prepaid * scale);
-            bars.escrow -= scale;
-            if self.discount_active {
-                self.span.add(&mut bars.discount, -weight);
-            }
-        }
-    }
-}
 struct CurveBars {
     discount: Vec<f64>,
     prepaid: Vec<f64>,
     escrow: f64,
 }
+
+impl CurveBars {
+    fn project(&mut self, raw: &Raw, weight: f64) {
+        if raw.net > 0. {
+            let scale = weight / raw.net;
+            raw.span.add(&mut self.prepaid, raw.prepaid * scale);
+            self.escrow -= scale;
+            if raw.discount_active {
+                raw.span.add(&mut self.discount, -weight);
+            }
+        }
+    }
+}
+
 // A regular interval and its off-grid events share their starting point.
 // Slopes are with respect to the log of the end / start ratio.
 struct Link {
@@ -559,18 +353,15 @@ struct Link {
     growth: f64,
 }
 
-#[cfg(test)]
-mod tests {
-    use crate::american::tangent::TraceUnavailable;
-    use crate::american::tangent::adjoint::Trace;
+#[derive(Clone, Copy, Default)]
+struct State {
+    american: f64,
+    european: f64,
+}
 
-    #[test]
-    fn trace_reservation_rejects_layout_and_row_count_overflow() {
-        let rows = 1usize << (usize::BITS / 2);
-        for last in [rows / 2 - 1, rows - 1, usize::MAX] {
-            let trace = Trace::new(last, 2., 0.5, false);
-            assert!(matches!(trace, Err(TraceUnavailable)), "last={last}");
-        }
-        assert!(Trace::new(1, 2., 0.5, false).is_ok());
-    }
+#[derive(Clone, Copy, Default)]
+struct Sensitivity {
+    discount: f64,
+    growth: f64,
+    cash: f64,
 }

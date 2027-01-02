@@ -15,30 +15,37 @@
 //! Fixed-clock premium derivatives. Exercise ties follow continuation.
 
 mod adjoint;
+mod forward;
 mod jet;
-mod lattice;
+mod spot;
 
 use crate::OptionKind;
-use crate::american::ExerciseTree;
-use crate::american::TreeSchedule;
-use crate::american::rollback::MAX_VOL;
-use crate::american::rollback::MIN_VOL;
-use crate::american::rollback::Taper;
-use crate::american::tangent::adjoint::Trace;
+use crate::american::lattice::MAX_VOL;
+use crate::american::lattice::MIN_VOL;
+use crate::american::lattice::Taper;
+use crate::american::tangent::adjoint::SpotAdjoint;
+use crate::american::tangent::forward::Earlier;
+use crate::american::tangent::forward::TangentLattice;
+use crate::american::tangent::forward::Trace;
 use crate::american::tangent::jet::Jet;
-use crate::american::tangent::lattice::Earlier;
-use crate::american::tangent::lattice::SpotSchedule;
-use crate::american::tangent::lattice::TangentLattice;
-use crate::american::tangent::lattice::Underlying;
+use crate::american::tangent::spot::SpotSchedule;
+use crate::american::tree::ExerciseTree;
+use crate::american::tree::TreeSchedule;
 use crate::black::MIN_VARIANCE;
 use crate::black::black_price;
 use crate::black::black_slopes;
 use crate::black::total_variance;
 
+pub use crate::american::tangent::forward::TraceUnavailable;
+pub use crate::american::tangent::jet::ExerciseGradient;
+pub use crate::american::tangent::spot::DividendSpec;
+pub use crate::american::tangent::spot::SpotKnot;
+
 pub struct Tangent {
     pub tree: ExerciseTree,
     underlying: Underlying,
     lattice: Option<TangentLattice>,
+    spot_adjoint: Option<SpotAdjoint>,
 }
 
 impl Tangent {
@@ -64,14 +71,19 @@ impl Tangent {
             schedule,
             spot: Jet::spot(tree.floor.underlying),
         };
-        let lattice = tree
-            .lattice
-            .as_ref()
-            .map(|grid| TangentLattice::spot(grid, spot, dividends));
+        let (lattice, spot_adjoint) = match &tree.lattice {
+            Some(grid) => {
+                let (lattice, input) = TangentLattice::spot(grid, spot, dividends);
+                let adjoint = input.map(|input| SpotAdjoint::new(&lattice.steps, input));
+                (Some(lattice), adjoint)
+            }
+            None => (None, None),
+        };
         Self {
             tree,
             underlying: Underlying::Spot,
             lattice,
+            spot_adjoint,
         }
     }
 
@@ -92,6 +104,7 @@ impl Tangent {
             tree,
             underlying: Underlying::Futures,
             lattice,
+            spot_adjoint: None,
         }
     }
 
@@ -143,7 +156,14 @@ impl Tangent {
         let mut earlier = Earlier::default();
         let mut american = if let Some((lattice, grid)) = lattice {
             let volatility = Jet::volatility(sigma).clamp(MIN_VOL, MAX_VOL);
-            let (root, slopes, trace) = lattice.rollback(grid, kind, sign, strike, volatility)?;
+            let (root, slopes, trace) = lattice.rollback(
+                grid,
+                kind,
+                sign,
+                strike,
+                volatility,
+                self.spot_adjoint.is_some(),
+            )?;
             let taper = Taper::new(
                 strike,
                 root.american.value,
@@ -164,7 +184,7 @@ impl Tangent {
             };
             let value = corrected(root.american, root.european, immediate, reference);
             if fallback.try_exercise(value, strike) {
-                if let Some((schedule, trace)) = lattice.spot_adjoint.as_ref().zip(trace) {
+                if let Some((schedule, trace)) = self.spot_adjoint.as_ref().zip(trace) {
                     if trace.exercised() {
                         // Seed both root values through the same taper, including its kinks.
                         let seed = corrected(
@@ -174,7 +194,7 @@ impl Tangent {
                             Jet::constant(reference.value),
                         )
                         .grad;
-                        earlier = schedule.backward(
+                        earlier = schedule.backprop(
                             lattice,
                             trace,
                             kind,
@@ -305,74 +325,9 @@ pub struct TangentPrice {
     pub floor_active: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct ExerciseGradient {
-    pub spot: f64,
-    pub forward: f64,
-    pub discount: f64,
-    /// Present value of the published payment in this expiry window.
-    pub payment_pv: f64,
-    pub volatility: f64,
-}
-
-impl ExerciseGradient {
-    fn map(self, f: impl Fn(f64) -> f64) -> Self {
-        self.zip(self, |x, _| f(x))
-    }
-
-    fn zip(self, rhs: Self, f: impl Fn(f64, f64) -> f64) -> Self {
-        Self {
-            spot: f(self.spot, rhs.spot),
-            forward: f(self.forward, rhs.forward),
-            discount: f(self.discount, rhs.discount),
-            payment_pv: f(self.payment_pv, rhs.payment_pv),
-            volatility: f(self.volatility, rhs.volatility),
-        }
-    }
-}
-
-/// A spot curve knot excluding the origin. Floored prepaid knots have no
-/// sensitivity to their prepaid input.
-pub struct SpotKnot {
-    pub discount: f64,
-    pub forward: f64,
-    pub unfloored_prepaid: Option<f64>,
-    pub published: bool,
-}
-
-/// Original ex-date and cash amount, with the expiry ending the payment window.
-pub struct DividendSpec {
-    pub time: f64,
-    pub cash: f64,
-    pub latest: f64,
-}
-
-/// The triangular exercise trace cannot be represented or allocated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TraceUnavailable;
-
-impl Jet {
-    // Match the scalar price exactly, but keep the continuation gradient
-    // on roundoff ties. Include the strike to scale near-zero payoffs.
-    fn try_exercise(&mut self, exercise: Self, strike: f64) -> bool {
-        const EXERCISE_TIE_TOL: f64 = 1e-12;
-        // Neither an exercise floor nor the Black fallback can repair a failed tree.
-        if !self.value.is_finite() || !exercise.value.is_finite() {
-            *self = Self::invalid();
-            return false;
-        }
-        let scale = strike.max(self.value).max(exercise.value);
-        let exercised = exercise.value > self.value + EXERCISE_TIE_TOL * scale;
-        self.value = self.value.max(exercise.value);
-        if exercised {
-            self.grad = exercise.grad;
-        }
-        exercised
-    }
-
-    fn payoff(self, sign: f64, strike: f64) -> Self {
-        Self::default().max(self.map(sign * (self.value - strike), sign))
-    }
+enum Underlying {
+    Spot,
+    Futures,
 }
 
 #[cfg(test)]
@@ -382,10 +337,41 @@ mod tests {
 
     use crate::OptionKind::Call;
     use crate::OptionKind::Put;
-    use crate::american::grid::DriftModel;
-    use crate::american::grid::TerminalKnot;
-    use crate::american::grid::TreeInputs;
+    use crate::american::lattice::TerminalKnot;
     use crate::american::tangent::Tangent;
+    use crate::american::tangent::jet::Jet;
+    use crate::american::tree::DriftModel;
+    use crate::american::tree::TreeInputs;
+
+    #[test]
+    fn terminal_payoff_slopes_match_jet_bits() {
+        let knot = TerminalKnot {
+            time: 0.9,
+            discount: 0.98,
+            var_fraction: 0.0,
+        };
+        let values = [
+            0.0,
+            -0.0,
+            100.,
+            f64::MAX,
+            -f64::MAX,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        for sign in [-1., 1.] {
+            for spot in values {
+                for strike in values {
+                    let expected =
+                        knot.discount * Jet::forward(spot).payoff(sign, strike).grad.forward;
+                    let (delta, vega) = knot.slopes(sign, strike, spot, 0.);
+                    assert_eq!(delta.to_bits(), expected.to_bits());
+                    assert_eq!(vega.to_bits(), 0.0_f64.to_bits());
+                }
+            }
+        }
+    }
 
     #[test]
     fn overflowing_terminal_spots_invalidate_tangent_despite_exercise_floor() {
