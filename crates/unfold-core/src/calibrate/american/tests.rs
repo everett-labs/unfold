@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub(super) mod spot;
+mod spot;
 
 use super::*;
 use crate::ExerciseStyle::American;
@@ -27,6 +27,10 @@ use crate::parity::CarryConfig;
 use crate::parity::ParitySolver;
 use crate::pricing::black::black_price;
 use crate::query::expiry::listed_expiry;
+use crate::support::testing::american_spot;
+use crate::support::testing::binomial_futures_expiry;
+use crate::support::testing::paired_expiry;
+use crate::support::testing::quoted;
 
 impl Default for AmericanFitConfig {
     fn default() -> Self {
@@ -109,23 +113,20 @@ fn otm() -> AmericanFitConfig {
 fn single_and_interleaved_delivery_fits() -> Result<()> {
     let spec = ContractSpec::linear_futures(American, Upfront);
     let expiry = |t, delivery: &str, f, d| {
-        let mut quotes = vec![];
         let wing = (delivery == "A").then_some(80.);
-        for k in wing.into_iter().chain([f - 10., f, f + 10.]) {
-            let price = |kind| black_price(kind, f, k, t, 0.3, d);
-            let (c, p) = (price(OptionKind::Call), price(OptionKind::Put));
-            quotes.push(Quote::call(k, c - 0.01, c + 0.01));
-            quotes.push(if Some(k) == wing {
-                Quote::ask_only(OptionKind::Put, k, p + 0.01)
+        let strikes = wing.into_iter().chain([f - 10., f, f + 10.]);
+        let mut e = paired_expiry(t, strikes, |kind, k| {
+            let v = black_price(kind, f, k, t, 0.3, d);
+            if kind == OptionKind::Put && Some(k) == wing {
+                Quote::ask_only(kind, k, v + 0.01)
             } else {
-                Quote::put(k, p - 0.01, p + 0.01)
-            });
-        }
+                quoted(kind, k, v - 0.01, v + 0.01)
+            }
+        });
         if delivery == "B" {
             // Screening removes this impossible bid, but it was listed as a spread.
-            quotes.push(Quote::call(145., 30., 30.02));
+            e.quotes.push(Quote::call(145., 30., 30.02));
         }
-        let mut e = ExpiryQuotes::new(t, quotes);
         e.delivery = Some(delivery.into());
         e
     };
@@ -199,129 +200,80 @@ fn same_side_bids_cannot_unlock_a_published_discount() -> Result<()> {
 #[test]
 fn multi_delivery_rate_curve_pass2_exact_inverted_and_extreme() -> Result<()> {
     let spec = ContractSpec::linear_futures(American, Upfront);
-    let binomial_expiry = |delivery: &str, level: f64, rate: f64, steps: usize, half: f64| {
-        const DT: f64 = 1. / 800.;
-        let up = (0.20 * DT.sqrt()).exp();
-        let p = 1. / (1. + up);
-        let disc = (-rate * DT).exp();
-        let mut quotes = Vec::new();
-        for k in (-8..=8).map(|i| level + 2. * f64::from(i)) {
-            for (kind, sign) in [(OptionKind::Call, 1.), (OptionKind::Put, -1.)] {
-                let mut values = vec![0.; steps + 2];
-                for n in (0..=steps).rev() {
-                    let mut f = level * up.powi(-(n as i32));
-                    for i in 0..=n {
-                        let hold = disc * ((1. - p) * values[i] + p * values[i + 1]);
-                        values[i] = hold.max(sign * (f - k));
-                        f *= up * up;
-                    }
-                }
-                let mid = values[0];
-                quotes.push(if mid > half + 1e-4 {
-                    if kind == OptionKind::Call {
-                        Quote::call(k, mid - half, mid + half)
-                    } else {
-                        Quote::put(k, mid - half, mid + half)
-                    }
-                } else {
-                    Quote::ask_only(kind, k, (mid + half).max(0.01))
-                });
-            }
-        }
-        let mut e = ExpiryQuotes::new(steps as f64 * DT, quotes);
-        e.delivery = Some(delivery.into());
-        e
-    };
-    let unpaired_calls = |delivery: &str, level: f64, rate: f64, steps: usize| {
-        let mut e = binomial_expiry(delivery, level, rate, steps, 0.05);
-        e.quotes.retain(|q| q.kind == OptionKind::Call);
-        e.public_forward = Some(level);
-        e
-    };
-
-    // 1. Pass 2 Some(0.0): exact 5% curve where Pass 1 American trees agree (chain_shift = 0.0);
-    //    unpaired delivery pins to the 5% curve rather than European-biased probe.carry.d.
-    {
-        let mut input = OptionChain::new(
-            spec,
-            0.01,
-            vec![
-                binomial_expiry("A", 100., 0.05, 400, 0.01),
-                binomial_expiry("B", 105., 0.05, 500, 0.01),
-                binomial_expiry("C", 110., 0.05, 600, 0.01),
-                unpaired_calls("U", 115., 0.05, 800),
-            ],
-        );
-        input.rate_curve = vec![
-            crate::RatePoint::new(0.5, 0.05),
-            crate::RatePoint::new(1.0, 0.05),
-        ];
-        let (_, surface, _) = fit_book(&input.prepare()?, &otm())?;
-        let r_unpaired = surface.carry().zero_rates().unwrap()[3];
-        assert!(
-            (r_unpaired - 0.05).abs() < 1e-3,
-            "Pass 2 Some(0.0) should pin unpaired expiry to 5% curve, got {r_unpaired}"
-        );
-    }
-
-    // 2. Inverted curve + shift across two unpaired expiries in one delivery: immediate propagation
-    //    inside block() prevents lo > hi infeasibility.
-    {
-        let mut input = OptionChain::new(
-            spec,
-            0.01,
-            vec![
-                binomial_expiry("A", 100., 0.01, 400, 0.01),
-                binomial_expiry("B", 105., 0.01, 500, 0.01),
-                binomial_expiry("C", 110., 0.01, 600, 0.01),
-                unpaired_calls("U", 115., 0.01, 800),
-                unpaired_calls("U", 115., 0.01, 1200),
-            ],
-        );
-        input.rate_curve = vec![
-            crate::RatePoint::new(0.5, 0.055),
-            crate::RatePoint::new(1.0, 0.055),
-            crate::RatePoint::new(1.5, 0.036),
-        ];
-        let (_, surface, _) = fit_book(&input.prepare()?, &otm())?;
-        let d = surface.carry().discount_factors().unwrap();
-        assert!(d.windows(2).all(|w| w[0] >= w[1] - 1e-12), "d={d:?}");
-        assert!(
-            d[3] < d[2] - 1e-3 && (d[4] - d[3]).abs() < 1e-9,
-            "inverted second unpaired target must clamp to d[3] < d[2]: d={d:?}"
-        );
-    }
-
-    // 3. Extreme +50% curve: shifted_curve_rate clamps before shifting so the unpaired delivery
-    //    tracks ~2% instead of staying pinned at 6%.
-    {
-        let published_tight = |delivery: &str, level: f64, steps: usize| {
-            let mut e = binomial_expiry(delivery, level, 0.02, steps, 0.01);
-            e.public_forward = Some(level);
-            e
+    let solve = |rate,
+                 paired: [usize; 3],
+                 unpaired: &[usize],
+                 curve: &[(f64, f64)],
+                 publish: bool|
+     -> Result<Carry> {
+        let expiry = |level, steps, half| {
+            binomial_futures_expiry(
+                level,
+                rate,
+                0.20,
+                steps,
+                1. / 800.,
+                (-8..=8).map(|i| level + 2. * f64::from(i)),
+                (half, 1e-4),
+            )
         };
-        let mut input = OptionChain::new(
-            spec,
-            0.01,
-            vec![
-                published_tight("A", 100., 400),
-                published_tight("B", 105., 600),
-                published_tight("C", 110., 800),
-                unpaired_calls("U", 115., 0.02, 1000),
-            ],
-        );
-        input.rate_curve = vec![
-            crate::RatePoint::new(0.5, 0.50),
-            crate::RatePoint::new(1.25, 0.50),
-        ];
-        let (_, surface, _) = fit_book(&input.prepare()?, &otm())?;
-        let r_unpaired = surface.carry().zero_rates().unwrap()[3];
-        assert!(
-            (r_unpaired - 0.02).abs() < 0.005,
-            "extreme +50% curve should shift clamped cap to ~2%, got {r_unpaired}"
-        );
-    }
+        let mut expiries = vec![];
+        for ((id, level), steps) in [("A", 100.), ("B", 105.), ("C", 110.)]
+            .into_iter()
+            .zip(paired)
+        {
+            let mut e = expiry(level, steps, 0.01);
+            e.delivery = Some(id.into());
+            e.public_forward = publish.then_some(level);
+            expiries.push(e);
+        }
+        for &steps in unpaired {
+            let mut e = expiry(115., steps, 0.05);
+            e.delivery = Some("U".into());
+            e.quotes.retain(|q| q.kind == OptionKind::Call);
+            e.public_forward = Some(115.);
+            expiries.push(e);
+        }
+        let mut input = OptionChain::new(spec, 0.01, expiries);
+        input.rate_curve = curve
+            .iter()
+            .map(|&(t, r)| crate::RatePoint::new(t, r))
+            .collect();
+        Ok(fit_book(&input.prepare()?, &otm())?.1.carry().clone())
+    };
 
+    // A zero shift still pins the unpaired expiry to the supplied curve.
+    let paired = [400, 500, 600];
+    let exact = solve(0.05, paired, &[800], &[(0.5, 0.05), (1., 0.05)], false)?;
+    assert!(
+        (exact.zero_rates().unwrap()[3] - 0.05).abs() < 1e-3,
+        "{exact:?}"
+    );
+
+    // Propagate the inverted target immediately within the unpaired delivery.
+    let inverted = solve(
+        0.01,
+        paired,
+        &[800, 1200],
+        &[(0.5, 0.055), (1., 0.055), (1.5, 0.036)],
+        false,
+    )?;
+    let d = inverted.discount_factors().unwrap();
+    assert!(d.windows(2).all(|w| w[0] >= w[1] - 1e-12), "{d:?}");
+    assert!(d[3] < d[2] - 1e-3 && (d[4] - d[3]).abs() < 1e-9, "{d:?}");
+
+    // Clamp the extreme curve before shifting.
+    let extreme = solve(
+        0.02,
+        [400, 600, 800],
+        &[1000],
+        &[(0.5, 0.50), (1.25, 0.50)],
+        true,
+    )?;
+    assert!(
+        (extreme.zero_rates().unwrap()[3] - 0.02).abs() < 0.005,
+        "{extreme:?}"
+    );
     Ok(())
 }
 
@@ -331,13 +283,11 @@ fn sparse_one_sided_american_futures_sqp_converges_under_strong_smoothing() -> R
     // put bid alongside OTM calls creates strong collinearity between the free forward
     // and the heavily regularized right wing (Gauss-Newton under-stepping).
     let spec = ContractSpec::linear_futures(American, Upfront);
-    let mut near = Vec::new();
-    for k in [88., 92., 96., 100., 104., 108., 112.] {
-        let c = black_price(OptionKind::Call, 94., k, 0.40, 0.20, 0.945);
-        let p = black_price(OptionKind::Put, 94., k, 0.40, 0.20, 0.945);
-        near.push(Quote::call(k, (c - 0.05).max(0.05), c + 0.05));
-        near.push(Quote::put(k, (p - 0.05).max(0.05), p + 0.05));
-    }
+    let strikes = (88..=112).step_by(4).map(f64::from);
+    let near = paired_expiry(0.40, strikes, |kind, k| {
+        let price = black_price(kind, 94., k, 0.40, 0.20, 0.945);
+        quoted(kind, k, (price - 0.05).max(0.05), price + 0.05)
+    });
     let far = vec![
         Quote::put(96., 2.68, 3.00),
         Quote::put(100., 2.02, 5.00),
@@ -347,11 +297,7 @@ fn sparse_one_sided_american_futures_sqp_converges_under_strong_smoothing() -> R
         Quote::call(117., 3.15, 5.10),
         Quote::call(120., 2.60, 2.80),
     ];
-    let chain = OptionChain::new(
-        spec,
-        0.016,
-        vec![ExpiryQuotes::new(0.40, near), ExpiryQuotes::new(0.82, far)],
-    );
+    let chain = OptionChain::new(spec, 0.016, vec![near, ExpiryQuotes::new(0.82, far)]);
     let fit = crate::unfold(&chain)?;
     assert!(fit.audit.expect("audit").passed);
     assert!(
@@ -375,8 +321,7 @@ fn fixed_discount_and_heterogeneous_bounds() {
 fn verification_detects_changes_in_raw_and_published_payments() -> Result<()> {
     let books = [0.25, 0.5]
         .map(|t| ExpiryQuotes::new(t, vec![Quote::call(100., 4., 5.), Quote::put(100., 4., 5.)]));
-    let mut input = OptionChain::new(ContractSpec::linear_spot(American), 0.01, books.into());
-    input.spot_ref = Some(100.);
+    let input = american_spot(100., books.into());
     let chain = input.prepare()?;
     let seed = ParitySolver::new(&CarryConfig::default()).estimate(&chain)?;
     let schedule = |pv| {

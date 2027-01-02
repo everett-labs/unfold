@@ -14,41 +14,18 @@
 
 use std::iter;
 
-use approx::abs_diff_eq;
-use approx::assert_abs_diff_eq;
 use unfold_pricing::american::tangent::ExerciseGradient;
 use unfold_pricing::american::tangent::TangentPrice;
 
-use crate::ContractSpec;
-use crate::ExerciseStyle::American;
-use crate::ExpiryQuotes;
-use crate::OptionChain;
-use crate::OptionKind;
-use crate::OptionKind::Call;
-use crate::OptionKind::Put;
+use super::*;
 use crate::PremiumStyle;
 use crate::PremiumStyle::FuturesStyle;
-use crate::PremiumStyle::Upfront;
-use crate::ir::carry::Carry;
 use crate::pricing::american::DeliverySchedule;
 use crate::pricing::american::Tangent;
-use crate::pricing::american::TreeMarket;
 use crate::pricing::american::from_carry;
-use crate::pricing::american::tests::FAR;
-use crate::pricing::american::tests::NEAR;
-use crate::pricing::american::tests::VARIANCE;
-use crate::pricing::american::tests::delivery_carry;
-use crate::pricing::american::tests::fixed_delivery;
-use crate::pricing::american::tests::futures_surface;
-use crate::pricing::american::tests::quoted_pair;
-use crate::pricing::american::tree_schedule;
 use crate::pricing::american::validate_trace;
-use crate::pricing::black::black_price;
 use crate::support::testing::CarryRow;
 use crate::support::testing::carry_row as row;
-use crate::support::testing::load_fixture;
-use crate::support::testing::test_carry;
-use crate::unfold;
 
 #[derive(Clone, Copy, Debug)]
 struct Case {
@@ -172,44 +149,34 @@ impl Case {
                 .premium()
                 .value()
         };
-        let verify = |field: &str, actual: f64, h: f64, bump: &dyn Fn(f64) -> Case| {
-            let fd = (premium(bump(h)) - premium(bump(-h))) / (2.0 * h);
+        let verify = |field: &str, actual: f64, h: f64, shift: fn(&mut Case, f64)| {
+            let bump = |delta| {
+                let mut case = self;
+                shift(&mut case, delta);
+                premium(case)
+            };
+            let fd = (bump(h) - bump(-h)) / (2. * h);
             assert!(
                 (actual - fd).abs() < 2e-7,
-                "{self:?} {kind:?} {strike} {field}: {actual} vs finite difference {fd} (h={h})"
+                "{self:?} {kind:?} {strike} {field}: {actual} vs {fd} (h={h})"
             );
         };
         let g = result.gradient;
-        verify("forward", g.forward, 1e-5, &|h| Case {
-            forward: self.forward + h,
-            ..self
-        });
-        // Futures-style margin fixes the discount at one.
+        verify("forward", g.forward, 1e-5, |c, h| c.forward += h);
         if self.style == Upfront {
-            verify("discount", g.discount, 1e-6, &|h| Case {
-                discount: self.discount + h,
-                ..self
-            });
+            verify("discount", g.discount, 1e-6, |c, h| c.discount += h);
         }
         let dv = self.sigma.clamp(1e-5, 0.01) * 1e-4;
-        verify("volatility", g.volatility, dv, &|h| Case {
-            sigma: self.sigma + h,
-            ..self
-        });
-        match self.spot {
-            Some(spot) => verify("spot", g.spot, 1e-5, &|h| Case {
-                spot: Some(spot + h),
-                ..self
-            }),
-            None => assert_eq!(g.spot, 0.0, "{self:?} {kind:?} {strike}"),
-        }
-        if self.payment_pv > 0.0 {
-            verify("payment_pv", g.payment_pv, 1e-5, &|h| Case {
-                payment_pv: self.payment_pv + h,
-                ..self
-            });
+        verify("volatility", g.volatility, dv, |c, h| c.sigma += h);
+        if self.spot.is_some() {
+            verify("spot", g.spot, 1e-5, |c, h| *c.spot.as_mut().unwrap() += h);
         } else {
-            assert_eq!(g.payment_pv, 0.0, "{self:?} {kind:?} {strike}");
+            assert_eq!(g.spot, 0., "{self:?} {kind:?} {strike}");
+        }
+        if self.payment_pv > 0. {
+            verify("payment_pv", g.payment_pv, 1e-5, |c, h| c.payment_pv += h);
+        } else {
+            assert_eq!(g.payment_pv, 0., "{self:?} {kind:?} {strike}");
         }
         g
     }
@@ -299,21 +266,24 @@ fn delivery_gradients_match_fixed_clock_repricing() {
 
 #[test]
 fn futures_premiums_match_rebuilt_trees() {
-    let margin = Case {
-        style: FuturesStyle,
-        discount: 1.0,
-        ..FUTURES
-    };
-    let negative_rates = Case {
-        discount: 1.06,
-        ..FUTURES
-    };
-    let two_steps = Case {
-        steps: 2,
-        ..FUTURES
-    };
-    for case in [FUTURES, margin, negative_rates, two_steps] {
-        case.check_strikes(&[90.0, 100.0, 110.0]);
+    // Margin, negative rates, shallow and default trees, and intrinsic limits.
+    for (style, discount, steps, maturity) in [
+        (Upfront, 0.94, 12, 1.),
+        (FuturesStyle, 1., 12, 1.),
+        (Upfront, 1.06, 12, 1.),
+        (Upfront, 0.94, 2, 1.),
+        (Upfront, 0.94, 75, 1.),
+        (Upfront, 0.94, 12, 1e-10),
+        (Upfront, 0.94, 12, 1e-15),
+    ] {
+        Case {
+            style,
+            discount,
+            steps,
+            maturity,
+            ..FUTURES
+        }
+        .check_strikes(&[90., 100., 110.]);
     }
 }
 
@@ -344,71 +314,52 @@ fn exercise_floor_replaces_the_premium_gradient() {
 }
 
 #[test]
-fn tiny_maturity_keeps_the_intrinsic_minus_black_gradient() {
-    for maturity in [1e-10, 1e-15] {
-        Case {
-            maturity,
-            ..FUTURES
-        }
-        .check_strikes(&[90.0, 100.0, 110.0]);
-    }
-}
-
-#[test]
-fn clamped_lattice_volatility_leaves_the_black_reference_unclamped() {
+fn lattice_clamps_and_intrinsic_kinks_match_bumps() {
+    // The Black reference keeps the input volatility outside the lattice bounds.
     for sigma in [0.0005, 5.5] {
         Case { sigma, ..FUTURES }.check(Put, 100.03);
     }
-}
-
-#[test]
-fn intrinsic_black_at_the_money_uses_symmetric_delta() {
-    // Spot and forward kinks are distinct, with or without a lattice.
-    for maturity in [1.0, 1e-15] {
-        Case {
-            maturity,
-            sigma: 1e-9,
-            ..SPOT
-        }
-        .check_strikes(&[100.0, 102.0]);
-    }
-    for kind in [Call, Put] {
-        for sigma in [0.0, 1e-9] {
-            let g = Case { sigma, ..FUTURES }.check(kind, 100.0);
-            assert_eq!(g.volatility, 0.0);
-        }
-    }
-}
-
-#[test]
-fn active_jump_floor_and_probability_clamp_match_bumps() {
+    // Active jump floor and probability clamps.
     Case {
         sigma: 0.005,
         ..SPOT
     }
     .check(Put, 100.03);
-    Case {
-        maturity: 0.001,
-        sigma: 0.005,
-        ..FUTURES
+    for (maturity, sigma, steps, k) in [(0.001, 0.005, 12, 100.03), (16., 4.95, 2, 100.)] {
+        Case {
+            maturity,
+            sigma,
+            steps,
+            ..FUTURES
+        }
+        .check_strikes(&[k]);
     }
-    .check_strikes(&[100.03]);
-    Case {
-        maturity: 16.0,
-        sigma: 4.95,
-        steps: 2,
-        ..FUTURES
+    // Distinct spot and forward kinks with and without a lattice.
+    for maturity in [1., 1e-15] {
+        Case {
+            maturity,
+            sigma: 1e-9,
+            ..SPOT
+        }
+        .check_strikes(&[100., 102.]);
     }
-    .check_strikes(&[100.0]);
-}
-
-#[test]
-fn default_tree_matches_rebuilt_trees() {
-    Case {
-        steps: 75,
-        ..FUTURES
+    // Coincident kinks without a lattice.
+    for discount in [0.94, 1., 1.06] {
+        Case {
+            spot: Some(100.),
+            discount,
+            maturity: 1e-15,
+            sigma: 1e-9,
+            ..FUTURES
+        }
+        .check_strikes(&[100.]);
     }
-    .check_strikes(&[90.0, 100.0, 110.0]);
+    for kind in [Call, Put] {
+        for sigma in [0., 1e-9] {
+            let g = Case { sigma, ..FUTURES }.check(kind, 100.);
+            assert_eq!(g.volatility, 0.);
+        }
+    }
 }
 
 #[test]
@@ -472,41 +423,27 @@ fn flat_carry_call_keeps_the_continuation_gradient_across_price_units() {
 
 #[test]
 fn spot_premiums_match_rebuilt_trees() {
-    let strikes = [90.0, 100.0, 102.0, 110.0];
-    SPOT.check_strikes(&strikes);
-    Case {
-        maturity: 0.25,
-        steps: 2,
-        ..SPOT
-    }
-    .check_strikes(&strikes);
-
-    // The last grid time rounds past maturity by one ulp.
-    Case {
-        maturity: 0.2,
-        next_maturity: Some(0.2 + 2e-12),
-        steps: 75,
-        ..SPOT
-    }
-    .check(Put, 103.0);
-}
-
-#[test]
-fn coincident_spot_and_forward_kinks_without_a_lattice() {
-    for discount in [0.94, 1.0, 1.06] {
+    for (maturity, steps) in [(1., 12), (0.25, 2)] {
         Case {
-            spot: Some(100.0),
-            discount,
-            maturity: 1e-15,
-            sigma: 1e-9,
-            ..FUTURES
+            maturity,
+            steps,
+            ..SPOT
         }
-        .check_strikes(&[100.0]);
+        .check_strikes(&[90., 100., 102., 110.]);
     }
-}
 
-#[test]
-fn bounded_step_factors_match_rebuilt_trees() {
+    // The final grid time rounds past maturity, onto or just inside the next span.
+    let adjacent = f64::from_bits(0.2_f64.to_bits() + 1);
+    for (next, payment_pv) in [(0.2 + 2e-12, 0.), (adjacent, 5.), (0.5, 5.)] {
+        Case {
+            maturity: 0.2,
+            next_maturity: Some(next),
+            steps: 75,
+            payment_pv,
+            ..SPOT
+        }
+        .check(Put, 103.);
+    }
     // The final step caps discount at 1.05, floors growth at 0.5 or caps it at 2.0.
     for (kind, forward, discount) in [(Put, 115.0, 1.2), (Call, 35.0, 0.95), (Put, 310.0, 0.95)] {
         Case {
@@ -638,36 +575,25 @@ fn prepaid_gradients_follow_the_same_relative_floor_across_price_units() -> crat
 
 #[test]
 fn earlier_spot_carry_matches_rebuilt_trees() {
-    // The current ex-date lies between nodes. Its cash conversion uses both
-    // the previous and current discount factors.
+    let schedule = |[first, second, last]: [f64; 3]| {
+        [
+            row(0.25, 101., 0.99, Some(first), None),
+            row(0.5, 98., 0.97, Some(second), None),
+            row(1., 100., 0.94, Some(last), (last > 0.).then_some(0.7)),
+        ]
+    };
+    // The current ex-date lies between nodes and uses both discounts.
     for payments in [[0., 0., 0.], [3., 0., 0.], [1., 2., 5.]] {
-        let rows = [
-            row(0.25, 101., 0.99, Some(payments[0]), None),
-            row(0.5, 98., 0.97, Some(payments[1]), None),
-            row(
-                1.,
-                100.,
-                0.94,
-                Some(payments[2]),
-                (payments[2] > 0.).then_some(0.7),
-            ),
-        ];
+        let rows = schedule(payments);
         for kind in [Call, Put] {
             for strike in [90., 100., 110.] {
                 check_earlier(&rows, 2, 12, None, kind, strike, 0.23);
             }
         }
     }
-}
-
-#[test]
-fn earlier_payments_affect_prepaid_carry_on_both_sides_of_the_escrow_limit() {
+    // Both sides of the escrow limit must respond to earlier payments.
     for second in [34., 36.] {
-        let rows = [
-            row(0.25, 101., 0.99, Some(45.), None),
-            row(0.5, 98., 0.97, Some(second), None),
-            row(1., 100., 0.94, Some(0.), None),
-        ];
+        let rows = schedule([45., second, 0.]);
         let result = check_earlier(&rows, 2, 12, None, Call, 90., 0.23);
         for i in 0..2 {
             assert!(
@@ -676,22 +602,11 @@ fn earlier_payments_affect_prepaid_carry_on_both_sides_of_the_escrow_limit() {
             );
         }
     }
-}
-
-#[test]
-fn earlier_carry_sets_the_minimum_jump() {
-    // The 101 to 98 move spans one step and dominates both halves of the recovery.
-    let rows = [
-        row(0.25, 101., 0.99, Some(0.), None),
-        row(0.5, 98., 0.97, Some(0.), None),
-        row(1., 100., 0.94, Some(0.), None),
-    ];
+    // The one-step 101 to 98 move determines the minimum jump.
+    let rows = schedule([0.; 3]);
     let result = check_earlier(&rows, 2, 4, None, Put, 97., 0.005);
     assert!(earlier_slopes(&result, 0)[0].abs() > 1e-4, "{result:?}");
-}
-
-#[test]
-fn earlier_payment_reaches_the_rounded_grid_endpoint() {
+    // Rounded grid endpoint.
     for next in [f64::from_bits(0.2_f64.to_bits() + 1), 0.2 + 2e-12] {
         let rows = [
             row(0.05, 101., 0.99, Some(1.), None),
@@ -826,18 +741,8 @@ fn tangent_uses_the_same_fitted_variance_clock_as_pricing() -> crate::Result<()>
     chain.spot_ref = spot;
     let surface = unfold(&chain)?.surface;
     assert!(surface.view().carry.dividends().unwrap().is_empty());
+    check_scalar(&surface, 0..3)?;
     let market = TreeMarket::new(surface.view().carry, *surface.view());
-    for j in 0..3 {
-        let tree = market.for_expiry(j, 12);
-        let tangent = market.tangent_for_expiry(j, 12);
-        for (kind, k) in [(Call, 95.0), (Put, 110.0)] {
-            let sigma = surface.expiry(j).unwrap().iv(k)?.unwrap();
-            let black = black_price(kind, tree.forward, k, tree.maturity, sigma, tree.discount);
-            let result = tangent.price(kind, k, sigma, black).unwrap();
-            let ordinary = tree.price(kind.pricing(), k, sigma);
-            assert_abs_diff_eq!(result.price, ordinary.american, epsilon = 1e-12);
-        }
-    }
     let calendar = build_tangent(surface.view().carry, 2, None, 12);
     let iv = surface.expiry(2).unwrap().iv(110.0)?.unwrap();
     let fitted = market.for_expiry(2, 12).price(Put.pricing(), 110.0, iv);
@@ -896,33 +801,37 @@ fn dividend_sensitivities_follow_the_effective_drop() {
             assert!(case.check(kind, 101.0).payment_pv.abs() > 1e-4);
         }
     }
-    // The rounded endpoint lands on the next knot or just inside its span.
-    for next in [f64::from_bits(0.2_f64.to_bits() + 1), 0.5] {
-        Case {
-            maturity: 0.2,
-            next_maturity: Some(next),
-            steps: 75,
-            payment_pv: 5.0,
-            ..SPOT
-        }
-        .check(Put, 103.0);
-    }
-}
-
-#[test]
-fn only_the_current_expiry_payment_is_a_local_variable() {
+    // Only the current expiry payment is a local variable.
     let first = Case {
         maturity: 0.25,
-        payment_pv: 4.0,
-        forward: 99.0,
+        payment_pv: 4.,
+        forward: 99.,
         ..SPOT
     };
     let later = Case {
-        earlier_pv: 4.0,
+        earlier_pv: 4.,
         ..SPOT
     };
-    assert!(first.check(Call, 95.0).payment_pv.abs() > 1e-4);
-    assert_eq!(later.check(Call, 95.0).payment_pv, 0.0);
+    assert!(first.check(Call, 95.).payment_pv.abs() > 1e-4);
+    assert_eq!(later.check(Call, 95.).payment_pv, 0.);
+
+    // The prepaid path includes payments above the escrow limit, and the
+    // payment stays local when the midpoint rounds to the preceding expiry.
+    let adjacent = f64::from_bits(0.25_f64.to_bits() + 1);
+    for (maturity, earlier_variance, payment_pv) in [
+        (1., 0.016, 5.),
+        (1., 0.016, 75.),
+        (1., 0.016, 81.),
+        (adjacent, 0.039, 5.),
+    ] {
+        let case = Case {
+            maturity,
+            earlier_variance,
+            payment_pv,
+            ..SPOT
+        };
+        assert!(case.check(Put, 110.).payment_pv.abs() > 1e-4);
+    }
 }
 
 #[test]
@@ -942,38 +851,21 @@ fn merged_drop_keeps_each_payment_sensitivity() {
 }
 
 #[test]
-fn payment_affects_the_prepaid_path_even_when_escrow_is_rejected() {
-    // The prepaid forward still includes the payment above the 80% escrow limit.
-    for payment_pv in [5.0, 75.0, 81.0] {
-        let case = Case { payment_pv, ..SPOT };
-        assert!(case.check(Put, 110.0).payment_pv.abs() > 1e-4);
-    }
-}
-
-#[test]
-fn midpoint_rounded_to_previous_expiry_still_belongs_to_current_payment() {
-    let case = Case {
-        maturity: f64::from_bits(0.25_f64.to_bits() + 1),
-        earlier_variance: 0.039,
-        payment_pv: 5.0,
-        ..SPOT
-    };
-    assert!(case.check(Put, 110.0).payment_pv.abs() > 1e-4);
-}
-
-#[test]
 fn fitted_dividend_surface_matches_scalar_pricing() -> crate::Result<()> {
     let chain = load_fixture("syn_american_discrete_div");
     let surface = unfold(&chain)?.surface;
     let maturity = surface.expiry(1).unwrap().maturity();
     let dividends = surface.view().carry.dividends().unwrap();
     assert!(dividends.iter().any(|event| event.latest == maturity));
+    check_scalar(&surface, [1, 4])
+}
+
+fn check_scalar(surface: &Surface, indices: impl IntoIterator<Item = usize>) -> crate::Result<()> {
     let market = TreeMarket::new(surface.view().carry, *surface.view());
-    for j in [1, 4] {
+    for j in indices {
         let tree = market.for_expiry(j, 12);
         let tangent = market.tangent_for_expiry(j, 12);
-        for kind in [Call, Put] {
-            let k = if kind == Call { 95.0 } else { 110.0 };
+        for (kind, k) in [(Call, 95.0), (Put, 110.0)] {
             let sigma = surface.expiry(j).unwrap().iv(k)?.unwrap();
             let black = black_price(kind, tree.forward, k, tree.maturity, sigma, tree.discount);
             let result = tangent.price(kind, k, sigma, black).unwrap();
@@ -986,36 +878,33 @@ fn fitted_dividend_surface_matches_scalar_pricing() -> crate::Result<()> {
 
 #[test]
 fn off_midpoint_dividend_sensitivities_match_rebuilt_trees() {
-    // Window 0 (0, 0.25): early, late, and final-step-clamped ex-dates.
-    for (ex_time, steps) in [(0.05, 12), (0.22, 12), (0.22, 75), (0.248, 75)] {
-        let case = Case {
-            maturity: 0.25,
-            forward: 99.0,
-            discount: 0.99,
-            payment_pv: 3.0,
-            dividend_ex_time: Some(ex_time),
-            steps,
-            ..SPOT
-        };
-        for (kind, strike) in [(Call, 95.0), (Put, 105.0)] {
-            assert!(case.check(kind, strike).payment_pv.abs() > 1e-4);
-        }
-    }
-    // Window 1 (0.25, 0.50): early, late (both interior and clamped), and final-step-clamped.
-    for (ex_time, steps) in [(0.28, 12), (0.47, 12), (0.47, 75), (0.495, 75)] {
-        let case = Case {
-            maturity: 0.50,
-            forward: 99.0,
-            discount: 0.96,
-            earlier_variance: 0.018,
-            earlier_pv: 0.5,
-            payment_pv: 3.0,
-            dividend_ex_time: Some(ex_time),
-            steps,
-            ..SPOT
-        };
-        for kind in [Call, Put] {
-            assert!(case.check(kind, 101.0).payment_pv.abs() > 1e-4);
+    // Early, late and final-step-clamped drops in each payment window.
+    let first = Case {
+        maturity: 0.25,
+        forward: 99.,
+        discount: 0.99,
+        payment_pv: 3.,
+        ..SPOT
+    };
+    let later = Case {
+        maturity: 0.50,
+        discount: 0.96,
+        earlier_variance: 0.018,
+        earlier_pv: 0.5,
+        ..first
+    };
+    let front = [(0.05, 12), (0.22, 12), (0.22, 75), (0.248, 75)];
+    let back = [(0.28, 12), (0.47, 12), (0.47, 75), (0.495, 75)];
+    for (base, dates, strikes) in [(first, front, [95., 105.]), (later, back, [101., 101.])] {
+        for (ex, steps) in dates {
+            let case = Case {
+                dividend_ex_time: Some(ex),
+                steps,
+                ..base
+            };
+            for (kind, k) in [Call, Put].into_iter().zip(strikes) {
+                assert!(case.check(kind, k).payment_pv.abs() > 1e-4);
+            }
         }
     }
 }

@@ -1332,11 +1332,12 @@ mod tests {
     use crate::DeclaredDividend;
     use crate::RatePoint;
     use crate::calibrate::american::AmericanSolver;
-    use crate::calibrate::american::tests::spot::chain_at_rate;
     use crate::contract::ResolvedQuoteSelection;
     use crate::engine::FitConfig;
     use crate::engine::Pipeline;
     use crate::parity::ParitySolver;
+    use crate::support::testing::american_spot_chain_at_rate as chain_at_rate;
+    use crate::support::testing::exercise_plateau_chain;
     use crate::unfold;
 
     #[test]
@@ -1351,7 +1352,7 @@ mod tests {
         }
     }
 
-    fn joint_seed(input: &crate::OptionChain) -> Result<Seed> {
+    fn seed_with(input: &crate::OptionChain, policy: CashPolicy) -> Result<Seed> {
         let config = FitConfig::default();
         let pipeline = Pipeline::new(&config);
         let cfg = pipeline.american_config();
@@ -1369,8 +1370,18 @@ mod tests {
             pipeline.american_seed(&screened),
             &cfg,
             &bounds,
-            CashPolicy::Joint,
+            policy,
         )
+    }
+
+    fn joint_seed(input: &crate::OptionChain) -> Result<Seed> {
+        seed_with(input, CashPolicy::Joint)
+    }
+
+    fn disjoint(input: &mut crate::OptionChain) {
+        for (e, r) in input.expiries[1..].iter_mut().zip([0, 2]) {
+            e.quotes.retain(|q| (q.strike.round() as i64) % 4 == r);
+        }
     }
 
     #[test]
@@ -1485,12 +1496,7 @@ mod tests {
         // Disjoint strikes keep the real dividend dependent on its declaration.
         let mut real = chain_at_rate(&times, 0.0, &[(0.35, 1.5)], 0.04);
         real.spot_ref = Some(500.0);
-        real.expiries[1]
-            .quotes
-            .retain(|q| (q.strike.round() as i64) % 4 == 0);
-        real.expiries[2]
-            .quotes
-            .retain(|q| (q.strike.round() as i64) % 4 == 2);
+        disjoint(&mut real);
         real.declared_dividends = vec![DeclaredDividend::cash(0.35, 1.5)];
         let real_seed = joint_seed(&real)?;
         assert_eq!(real_seed.base.dividend_pv_steps().unwrap()[2], 0.0);
@@ -1511,12 +1517,7 @@ mod tests {
         // Make expiry 1 (strikes mod 4 == 0) and expiry 2 (strikes mod 4 == 2)
         // completely disjoint so `j == n - 1` has 0 matched strikes with `j - 1`;
         // `eep_decay_only` must not lock out window 2.
-        input.expiries[1]
-            .quotes
-            .retain(|q| (q.strike.round() as i64) % 4 == 0);
-        input.expiries[2]
-            .quotes
-            .retain(|q| (q.strike.round() as i64) % 4 == 2);
+        disjoint(&mut input);
         input.declared_dividends = vec![
             DeclaredDividend::cash(0.35, 2.0),
             DeclaredDividend::cash(0.62, 1.5),
@@ -1532,45 +1533,14 @@ mod tests {
 
     #[test]
     fn no_payments_policy_clears_plateau_and_converges_without_dividends() -> Result<()> {
-        let books = [(0.25, -0.5), (0.5, 0.0), (0.75, 0.0)].map(|(maturity, extra)| {
-            let mut quotes = vec![
-                crate::Quote::call(100.0, 4.0, 5.0),
-                crate::Quote::put(100.0, 4.0, 5.0),
-            ];
-            for (strike, mid) in [(80.0, 20.8 + extra), (90.0, 10.9 + extra)] {
-                quotes.push(crate::Quote::call(strike, mid - 0.01, mid + 0.01));
-                quotes.push(crate::Quote::put(200.0 - strike, mid - 0.01, mid + 0.01));
-            }
-            crate::ExpiryQuotes::new(maturity, quotes)
-        });
-        let mut input = crate::OptionChain::new(
-            crate::ContractSpec::linear_spot(crate::ExerciseStyle::American),
-            0.01,
-            books.into(),
-        );
-        input.spot_ref = Some(100.0);
-
+        let input = exercise_plateau_chain(4., 5.);
         let config = FitConfig::default();
         let pipeline = Pipeline::new(&config);
         let cfg = pipeline.american_config();
         let listed = input.prepare()?;
         let screened =
             ParitySolver::new(&cfg.carry_config()).screen_american(&listed, cfg.quote_selection)?;
-        let bounds = screened
-            .carry
-            .times
-            .iter()
-            .map(|&t| cfg.discount_bounds(screened.working.spec, t, false))
-            .collect::<Vec<_>>();
-
-        // Control: Joint policy detects the early-exercise plateau and opens a cash window.
-        let joint_seed = spot_seed(
-            &screened.working,
-            pipeline.american_seed(&screened),
-            &cfg,
-            &bounds,
-            CashPolicy::Joint,
-        )?;
+        let joint_seed = joint_seed(&input)?;
         assert!(joint_seed.plateau, "control chain must trigger plateau");
         assert!(
             joint_seed.allowed.iter().any(|&flag| flag),
@@ -1579,13 +1549,7 @@ mod tests {
 
         // NoPayments policy must suppress plateau, disallow all cash windows, stay continuous,
         // and produce an audit-passing surface with zero dividends.
-        let smooth_seed = spot_seed(
-            &screened.working,
-            pipeline.american_seed(&screened),
-            &cfg,
-            &bounds,
-            CashPolicy::NoPayments,
-        )?;
+        let smooth_seed = seed_with(&input, CashPolicy::NoPayments)?;
         assert!(!smooth_seed.plateau);
         assert!(smooth_seed.plateau_expiries.iter().all(|&flag| !flag));
         assert!(smooth_seed.allowed.iter().all(|&flag| !flag));

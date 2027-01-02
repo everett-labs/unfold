@@ -13,71 +13,24 @@
 // limitations under the License.
 
 use std::cell::OnceCell;
-use std::sync::LazyLock;
 
 use approx::assert_abs_diff_eq;
 
-use crate::ContractSpec;
+use super::*;
 use crate::DeclaredDividend;
 use crate::ErrorKind;
-use crate::ErrorKind::SolverFailure;
-use crate::ExerciseStyle::American;
-use crate::ExpiryQuotes;
-use crate::OptionChain;
-use crate::OptionKind::Call;
-use crate::OptionKind::Put;
-use crate::Quote;
-use crate::QuoteSelection;
-use crate::calibrate::american::AmericanFitConfig;
-use crate::calibrate::american::CashPolicy;
-use crate::calibrate::american::CutStatus;
-use crate::calibrate::american::DividendMode;
-use crate::calibrate::american::DividendMode::Debias;
-use crate::calibrate::american::DividendMode::Select;
-use crate::calibrate::american::SpotMode;
-use crate::calibrate::american::SpotPhase;
-use crate::calibrate::american::Step;
-use crate::calibrate::american::Trial;
-use crate::calibrate::american::seed::SpotAnchor;
+use crate::calibrate::american::seed::Seed;
 use crate::calibrate::american::seed::spot_seed;
-use crate::calibrate::american::step::CarryVar;
-use crate::calibrate::american::step::DecodedCarry;
-use crate::calibrate::american::step::Tangents;
-use crate::calibrate::american::step::Variables;
-use crate::calibrate::american::step::expiry_discount_information;
-use crate::calibrate::american::step::perturb;
-use crate::calibrate::american::trial_carry;
-use crate::calibrate::american::weights::precision;
-use crate::calibrate::basis::Basis;
-use crate::calibrate::candidate::Candidate;
 use crate::calibrate::probe::CutProjection;
-use crate::calibrate::probe::Probe;
-use crate::calibrate::probe::spline_solution;
-use crate::calibrate::qp::PredictorPolicy;
-use crate::calibrate::qp::Qp;
-use crate::calibrate::qp::Row;
 use crate::calibrate::quotes::expand_outside;
-use crate::contract::ResolvedQuoteSelection;
-use crate::engine::FitConfig;
-use crate::engine::Pipeline;
-use crate::ir::carry::Carry;
-use crate::ir::chain::PreparedChain;
-use crate::ir::spline::ExpirySpline;
-use crate::parity::ParitySolver;
+use crate::parity::ScreenedCarry;
 use crate::pricing::black::black_price;
-use crate::pricing::calendar::CalendarPricers;
 use crate::pricing::calendar::check_american_calendar;
-use crate::pricing::carry::RATE_DEADBAND;
-use crate::pricing::carry::carry_caps;
-use crate::pricing::pricer::TerminalPrices;
 use crate::query::audit::audit_surface_ref;
 use crate::query::expiry::listed_expiries;
-use crate::query::expiry::listed_expiry;
-use crate::support::error::Result;
-use crate::support::error::SolverStatus;
+use crate::support::testing::american_spot;
 
 static CONFIG: LazyLock<AmericanFitConfig> = LazyLock::new(AmericanFitConfig::default);
-const SPEC: ContractSpec = ContractSpec::linear_spot(American);
 const TIMES: [f64; 3] = [0.25, 0.5, 0.75];
 const STRIKES: [f64; 9] = [80., 85., 90., 95., 100., 105., 110., 115., 120.];
 const ROWS: usize = TIMES.len() * STRIKES.len() * 2;
@@ -127,17 +80,20 @@ fn fixture_with_cash<const N: usize>(
         for k in STRIKES {
             let price = |kind| black_price(kind, f[j], k, t, 0.24, d[j]);
             let (c, p) = (price(Call), price(Put));
-            quotes.push(Quote::call(k, c - 0.005, c + 0.005));
-            quotes.push(Quote::put(k, p - 0.005, p + 0.005));
+            quotes.extend(pair(k, c, p, TICK / 2.));
         }
         expiries.push(ExpiryQuotes::new(t, quotes));
     }
-    let mut input = OptionChain::new(SPEC, TICK, expiries);
-    input.spot_ref = Some(100.);
+    let mut input = american_spot(100., expiries);
     let chain = input.prepare()?;
     let base = ParitySolver::new(&CONFIG.carry_config()).estimate(&chain)?;
     let carry = trial_carry(&base, &chain, 100., f.to_vec(), d.to_vec(), payments)?;
     let reference = make(fit(&chain, &carry, &CONFIG)?.solution(), carry);
+    reprice(&mut input, &reference)?;
+    Ok((input, reference))
+}
+
+fn reprice(input: &mut OptionChain, reference: &Candidate) -> Result<()> {
     for (expiry, slice) in input
         .expiries
         .iter_mut()
@@ -149,50 +105,25 @@ fn fixture_with_cash<const N: usize>(
             (q.bid, q.ask) = (Some(price - 0.005), Some(price + 0.005));
         }
     }
-    Ok((input, reference))
+    Ok(())
 }
 
 fn spot_step<'a>(probe: &'a Probe<'a>, current: &'a Candidate, mode: DividendMode<'a>) -> Step<'a> {
     Step {
-        calendar_limit: None,
         spot: Some(SpotMode {
             anchor: SpotAnchor::Anchored,
             mode,
             plateau: false,
             phase: SpotPhase::First,
         }),
-        predictor: PredictorPolicy::StandardOnly,
-        tangents: None,
-        cuts: CutStatus::default(),
-        current,
-        probe,
-        bounds: &BOUNDS,
-        selected: &[true; ROWS],
-        cfg: &CONFIG,
-        reliability: &[1.; ROWS],
-        dynamic_weights: None,
         damping: 1e-5,
         scaled: true,
-        basis: 0.0,
-        basis_active: false,
-        funding_prior: None,
-        dividend_prior: None,
-        fixed_curve_shift: None,
-        model: Variables::default(),
+        ..futures_step(probe, &CONFIG, current, &BOUNDS, &[true; ROWS], &[1.; ROWS])
     }
 }
 
-fn build(step: &mut Step<'_>) -> Result<(Qp, [Basis; 3])> {
-    let mut qp = Qp::default();
-    let bases = [0, 1, 2].map(|j| {
-        let tick = TICK / step.current.carry().a[j];
-        let curve = step.current.curve(j);
-        Basis::around(&mut qp, curve, tick, f64::EPSILON.sqrt() * tick)
-    });
-    let mut pending = vec![];
-    step.build(&mut qp, &bases, &mut pending)?;
-    pending.into_iter().for_each(|loss| loss.expand(&mut qp));
-    Ok((qp, bases))
+fn build(step: &mut Step<'_>) -> Result<(Qp, Vec<Basis>)> {
+    build_program(step, TICK)
 }
 
 // Move only cash and discount in the middle window. With fixed forwards
@@ -254,7 +185,7 @@ fn retry_rebuilds_calendar_moves_and_quote_loss_independent_of_book_order() -> c
             let slope = (movement.eval(&x) - movement.constant_term()) / h;
             assert_abs_diff_eq!(slope, expected, epsilon = 1e-5);
         }
-        let (loss, _) = step.verify(&up, &mut TerminalPrices::default())?;
+        let (loss, _) = verify(&step, &up)?;
         Ok(loss)
     };
     let fresh = run(&input, false)?;
@@ -397,20 +328,20 @@ fn short_bend_boost_attenuates_symmetrically_on_funding_and_yield() -> Result<()
     Ok(())
 }
 
+fn joint_seed<'a>(listed: &'a PreparedChain<'a>) -> Result<(ScreenedCarry<'a>, Seed)> {
+    let screened = ParitySolver::new(&CONFIG.carry_config())
+        .screen_american(listed, CONFIG.quote_selection)?;
+    let base = Pipeline::new(&FitConfig::default()).american_seed(&screened);
+    let seed = spot_seed(&screened.working, base, &CONFIG, &BOUNDS, CashPolicy::Joint)?;
+    Ok((screened, seed))
+}
+
 #[test]
 fn selection_has_zero_round_trip_cost_across_cash_publication() -> Result<()> {
     let (input, reference) = fixture()?;
     let listed = input.prepare()?;
-    let screened = ParitySolver::new(&CONFIG.carry_config())
-        .screen_american(&listed, CONFIG.quote_selection)?;
+    let (screened, seed) = joint_seed(&listed)?;
     let chain = &screened.working;
-    let seed = spot_seed(
-        chain,
-        Pipeline::new(&FitConfig::default()).american_seed(&screened),
-        &CONFIG,
-        &BOUNDS,
-        CashPolicy::Joint,
-    )?;
     let probe = fit(chain, &seed.base, &CONFIG)?;
     let mut cashless = DecodedCarry::from_curve(reference.carry());
     cashless.payments[1] = 0.;
@@ -431,16 +362,8 @@ fn declared_cash_alone_unlocks_payment_without_changing_discount_curvature_cost(
     let (mut input, reference) = fixture_with_cash(TIMES, 0.)?;
     let measure = |input: &OptionChain| -> Result<_> {
         let listed = input.prepare()?;
-        let screened = ParitySolver::new(&CONFIG.carry_config())
-            .screen_american(&listed, CONFIG.quote_selection)?;
+        let (screened, seed) = joint_seed(&listed)?;
         let chain = &screened.working;
-        let seed = spot_seed(
-            chain,
-            Pipeline::new(&FitConfig::default()).american_seed(&screened),
-            &CONFIG,
-            &BOUNDS,
-            CashPolicy::Joint,
-        )?;
         let probe = fit(chain, &seed.base, &CONFIG)?;
         let step = || spot_step(&probe, &reference, seed.select());
         let (moved, _) = middle_move(step(), 0.06, 0.)?;
@@ -500,7 +423,7 @@ fn debias_removes_stale_cash_without_shrinking_the_supported_event() -> Result<(
         }
         let curves = bases.iter().map(|b| b.solve(&x)).collect();
         let trial = make(spline_solution(curves, &probe.observations), carry);
-        let (change, _) = step.verify(&trial, &mut TerminalPrices::default())?;
+        let (change, _) = verify(&step, &trial)?;
         assert!(
             step.model.predicted < 0.,
             "prediction {}",
@@ -523,30 +446,8 @@ fn debias_removes_stale_cash_without_shrinking_the_supported_event() -> Result<(
             }
             Ok(sum)
         };
-        // Fixed discounts make the prepaid linearization exact.
-        let cost = |c: &Carry| {
-            let h = c.dividend_pv_steps().unwrap();
-            let mut value = 0.1 * ((c.s0 - 100.) / TICK).powi(2);
-            let delta = (h[1] - 2.5) / TICK;
-            value += match mode {
-                Select { .. } => 0.002 * h[1] / TICK + 0.0005 * delta * delta,
-                Debias(_) => 5e-6 * delta * delta,
-            };
-            let (mut prev, mut slope) = (c.s0, 0.);
-            for (j, t) in TIMES.into_iter().enumerate() {
-                value += 1e-6 * ((c.f[j] - base.f[j]) / TICK).powi(2);
-                let a = c.a[j] + h[..=j].iter().sum::<f64>();
-                value += ((a - c.s0) / 100.).powi(2) / t;
-                let next = (a - prev) / 25.;
-                if j > 0 {
-                    value += 25. * (next - slope).powi(2);
-                }
-                (prev, slope) = (a, next);
-            }
-            value
-        };
-        let reg = cost(trial.carry()) - cost(current.carry());
-        assert_abs_diff_eq!(reg, step.model.change, epsilon = 1e-9);
+        assert_regularizer(&step, &trial, &x, 1e-9)?;
+        let reg = step.model.change;
         // Removing stale support is mandatory even if the first feasible
         // step reprices worse. Check the exact loss accounting in both cases.
         let improvement = loss(current)? - loss(&trial)?;
@@ -749,7 +650,7 @@ fn coupled_calendar_repairs_broad_inversions() -> Result<()> {
             probe.program(None, &mut vec![], &make, Some(&mut step), None)?;
         if budget > 0 {
             let cached = step.verify(&trial, &mut cache)?;
-            assert_eq!(cached, step.verify(&trial, &mut TerminalPrices::default())?);
+            assert_eq!(cached, verify(&step, &trial)?);
         }
         Ok(trial)
     };
@@ -886,7 +787,7 @@ fn raw_cash_survives_zero_steps_crosses_threshold_and_can_be_pruned() -> Result<
         assert_abs_diff_eq!(cash, expected, epsilon = 1e-15);
         assert_abs_diff_eq!(priced, published, epsilon = 1e-15);
         let trial = current.clone().with_carry(carry);
-        let (_, ticks) = step.verify(&trial, &mut TerminalPrices::default())?;
+        let (_, ticks) = verify(&step, &trial)?;
         assert_abs_diff_eq!(ticks, movement / TICK, epsilon = 1e-12);
         if increment == 0. {
             assert_eq!(step.model.gradient, 0.);
@@ -899,7 +800,7 @@ fn raw_cash_survives_zero_steps_crosses_threshold_and_can_be_pruned() -> Result<
     let check = |edit: fn(&mut DecodedCarry), expected: f64| -> Result<()> {
         let mut trial = raw.clone();
         edit(&mut trial);
-        let (_, ticks) = step.verify(&surface(trial)?, &mut TerminalPrices::default())?;
+        let (_, ticks) = verify(&step, &surface(trial)?)?;
         assert_abs_diff_eq!(ticks, expected / TICK, epsilon = 1e-9);
         Ok(())
     };
@@ -973,7 +874,7 @@ fn verified_moves_include_unselected_premium_and_finer_tick_price() -> Result<()
             let mut step = spot_step(&probe, &reference, SUPPORT);
             step.selected = &selected;
             build(&mut step)?;
-            let (change, ticks) = step.verify(trial, &mut TerminalPrices::default())?;
+            let (change, ticks) = verify(&step, trial)?;
             if selected_strike.is_none() {
                 assert_eq!(change, 0.);
             }
@@ -1114,61 +1015,23 @@ fn dividend_prior_freezes_potential_and_matches_qp_objective() -> Result<()> {
     );
     assert_abs_diff_eq!(predicted_div, exact_div, epsilon = 1e-12);
 
-    let mut qp_zero = qp.clone();
-    let zero_vars = step_a
-        .model
-        .free_carry
-        .iter()
-        .map(|&(_, col, _)| col)
-        .max()
-        .map_or(0, |c| c + 1);
-    for col in 0..zero_vars {
-        let row = Row::var(col);
-        qp_zero.le(row.clone(), Row::constant(0.0));
-        qp_zero.le(Row::constant(0.0), row);
-    }
-    let x_zero = qp_zero.solve(cfg.spline.solver_tol)?.0;
-    let damping_cost: f64 = step_a
-        .model
-        .metric
-        .iter()
-        .map(|(r, w)| step_a.damping * w * r.eval(&x).powi(2))
-        .sum();
-    let full_qp_delta = qp.eval_objective(&x) - qp_zero.eval_objective(&x_zero);
-    assert_abs_diff_eq!(
-        full_qp_delta,
-        step_a.model.predicted + damping_cost,
-        epsilon = 1e-6
-    );
+    assert_qp_delta_matches_predicted(&step_a, &qp, &x, Some(1e-6))?;
 
     // 2. Standalone add_dividend_prior QP delta matches predicted_dividend_change
     // both in the linear tail (`|r0| > 1`) and when starting inside the unexpanded
     // Huber quadratic core (`|r0| < 1`) and stepping across `|r| = 1`.
     let linear = step_a.linearize()?;
     let mut div_step = spot_step(&probe, &surface_a, mode);
-    let mut div_qp = Qp::default();
-    for j in 0..TIMES.len() {
-        let dh = if j == 1 {
-            div_step.model.free(&mut div_qp, CarryVar::Payment(j), TICK)
-        } else {
-            Row::default()
-        };
-        div_step.model.payments.push(dh);
-    }
+    let payment_program = |step: &mut Step<'_>| {
+        let mut qp = Qp::default();
+        let dh = step.model.free(&mut qp, CarryVar::Payment(1), TICK);
+        step.model.payments = vec![Row::default(), dh, Row::default()];
+        qp
+    };
+    let mut div_qp = payment_program(&mut div_step);
     div_step.add_dividend_prior(&mut div_qp, &linear, None);
-    let mut div_at_zero = div_qp.clone();
-    let mut div_at_x = div_qp;
-    let dh_row = div_step.model.payments[1].clone();
     let target_dh = step_a.model.payments[1].eval(&x);
-    div_at_zero.le(dh_row.clone(), Row::constant(0.0));
-    div_at_zero.le(Row::constant(0.0), dh_row.clone());
-    div_at_x.le(dh_row.clone(), Row::constant(target_dh));
-    div_at_x.le(Row::constant(target_dh), dh_row);
-    // Resolve both constrained reference objectives more tightly than
-    // the tolerance on their difference.
-    let x0 = div_at_zero.solve(1e-12)?.0;
-    let x1 = div_at_x.solve(1e-12)?.0;
-    let qp_div_delta = div_at_x.eval_objective(&x1) - div_at_zero.eval_objective(&x0);
+    let qp_div_delta = pinned_delta(div_qp, [(&div_step.model.payments[1], target_dh)], 1e-12)?;
     assert_abs_diff_eq!(qp_div_delta, predicted_div, epsilon = 1e-10);
 
     // Quadratic-core check: start inside `|r0| < 1` so `add_dividend_prior` queues
@@ -1181,29 +1044,17 @@ fn dividend_prior_freezes_potential_and_matches_qp_objective() -> Result<()> {
     for dh_move in [0.4 * w_core.scale, 2.0 * w_core.scale] {
         let mut core_step = spot_step(&probe, &core_surface, mode);
         core_step.dividend_prior = Some(&frozen_core);
-        let mut core_qp = Qp::default();
-        for j in 0..TIMES.len() {
-            let dh = if j == 1 {
-                core_step
-                    .model
-                    .free(&mut core_qp, CarryVar::Payment(j), TICK)
-            } else {
-                Row::default()
-            };
-            core_step.model.payments.push(dh);
-        }
+        let mut core_qp = payment_program(&mut core_step);
         let mut core_pending = vec![];
         core_step.add_dividend_prior(&mut core_qp, &linear, Some(&mut core_pending));
         assert_eq!(core_pending.len(), 1);
         let dh_row = core_step.model.payments[1].clone();
         let mut core_zero = core_qp.clone();
-        core_zero.le(dh_row.clone(), Row::constant(0.0));
-        core_zero.le(Row::constant(0.0), dh_row.clone());
+        pin(&mut core_zero, &dh_row, 0.);
         let x_core_zero = core_zero.solve(cfg.spline.solver_tol)?.0;
 
         let mut core_moved = core_qp;
-        core_moved.le(dh_row.clone(), Row::constant(dh_move));
-        core_moved.le(Row::constant(dh_move), dh_row);
+        pin(&mut core_moved, &dh_row, dh_move);
         let mut x_core = core_moved.solve(cfg.spline.solver_tol)?.0;
         let expanded = expand_outside(
             &mut core_moved,
@@ -1222,24 +1073,16 @@ fn dividend_prior_freezes_potential_and_matches_qp_objective() -> Result<()> {
         assert_abs_diff_eq!(qp_core_delta, pred_core, epsilon = 1e-10);
     }
 
-    // 3. Freezing DividendPrior restores exact 2-cycle potential conservation
-    // across discount changes, whereas recomputing it breaks conservation.
-    let frozen = step_a.dividend_prior().unwrap().clone();
-    let mut step_b_unfrozen = spot_step(&probe, &surface_b, mode);
-    build(&mut step_b_unfrozen)?;
-    let unfrozen_cycle = step_a.exact_dividend_change(surface_b.carry())
-        + step_b_unfrozen.exact_dividend_change(surface_a.carry());
-    assert!(
-        unfrozen_cycle.abs() > 1e-6,
-        "unfrozen dividend prior must break conservation when discounts shift: {unfrozen_cycle}"
+    let mut recomputed = spot_step(&probe, &surface_b, mode);
+    build(&mut recomputed)?;
+    let mut frozen = spot_step(&probe, &surface_b, mode);
+    frozen.dividend_prior = Some(&frozen_core);
+    build(&mut frozen)?;
+    assert_prior_conservation(
+        step_a.exact_dividend_change(surface_b.carry()),
+        recomputed.exact_dividend_change(surface_a.carry()),
+        frozen.exact_dividend_change(surface_a.carry()),
     );
-
-    let mut step_b_frozen = spot_step(&probe, &surface_b, mode);
-    step_b_frozen.dividend_prior = Some(&frozen);
-    build(&mut step_b_frozen)?;
-    let frozen_cycle = step_a.exact_dividend_change(surface_b.carry())
-        + step_b_frozen.exact_dividend_change(surface_a.carry());
-    assert_abs_diff_eq!(frozen_cycle, 0.0, epsilon = 1e-12);
     Ok(())
 }
 
@@ -1299,18 +1142,7 @@ fn acceleration_rejects_only_the_candidate_with_a_listed_inversion() -> Result<(
                 q.strike += 0.25;
             }
         }
-        for (expiry, slice) in input
-            .expiries
-            .iter_mut()
-            .zip(listed_expiries(target.queries()))
-        {
-            let pricer = slice.pricer();
-            for q in &mut expiry.quotes {
-                let v = pricer.price(q.kind, q.strike)?;
-                q.bid = Some(v - TICK / 2.);
-                q.ask = Some(v + TICK / 2.);
-            }
-        }
+        reprice(&mut input, &target)?;
         let chain = input.prepare()?;
         let probe = fit(&chain, base, &CONFIG)?;
         let mut raw = DecodedCarry::from_curve(base);

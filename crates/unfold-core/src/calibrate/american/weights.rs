@@ -773,29 +773,18 @@ fn opposite_weight(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ContractSpec;
-    use crate::ExerciseStyle::American;
-    use crate::ExpiryQuotes;
-    use crate::OptionChain;
     use crate::OptionKind::Call;
     use crate::OptionKind::Put;
     use crate::PremiumStyle::Upfront;
     use crate::Quote;
     use crate::query::expiry::listed_expiry;
+    use crate::support::testing::CALL_PILOT;
+    use crate::support::testing::american_futures as input;
+    use crate::support::testing::quoted;
 
-    fn input(style: crate::PremiumStyle, tick: f64, quotes: Vec<Quote>) -> OptionChain {
-        let mut expiry = ExpiryQuotes::new(1., quotes);
-        expiry.public_forward = Some(100.);
-        let spec = ContractSpec::linear_futures(American, style);
-        OptionChain::new(spec, tick, vec![expiry])
-    }
-
-    fn pilot() -> Result<Candidate> {
-        let quotes = vec![Quote::call(100., 3.95, 4.05)];
-        let (data, steps) = crate::unfold(&input(Upfront, 0.01, quotes))?
-            .surface
-            .into_test_fit();
-        Ok(Candidate::from_fit(data, steps))
+    fn pilot() -> Candidate {
+        let (data, steps) = CALL_PILOT.clone().into_test_fit();
+        Candidate::from_fit(data, steps)
     }
 
     fn weights(pilot: &Candidate, tick: f64, quotes: Vec<Quote>) -> Result<Vec<f64>> {
@@ -810,20 +799,15 @@ mod tests {
 
     #[test]
     fn unpaired_itm_quotes_need_a_conflicting_opposite_vertical() -> Result<()> {
-        let pilot = pilot()?;
+        let pilot = pilot();
         let pricer = listed_expiry(pilot.queries(), 0).unwrap().pricer();
         for (kind, k) in [(Call, 99.), (Put, 101.)] {
-            type Spread = fn(f64, f64, f64) -> Quote;
-
             let p = pricer.price(kind, k)?;
-            let (itm, opposite): (Spread, Spread) = match kind {
-                Call => (Quote::call, Quote::put),
-                Put => (Quote::put, Quote::call),
-            };
-            let target = itm(k, p - 0.01, p + 0.01);
+            let opposite = if kind == Call { Put } else { Call };
+            let target = quoted(kind, k, p - 0.01, p + 0.01);
             assert_eq!(weights(&pilot, 0.01, vec![target.clone()])?, [1.]);
             let weight = |mid: f64| -> Result<f64> {
-                let other = opposite(100., mid - 0.01, mid + 0.01);
+                let other = quoted(opposite, 100., mid - 0.01, mid + 0.01);
                 Ok(weights(&pilot, 0.01, vec![target.clone(), other])?[0])
             };
             assert_eq!(weight(p - 0.5)?, 1.);
@@ -834,7 +818,7 @@ mod tests {
 
     #[test]
     fn adjacent_misses_retain_relative_weight_even_when_tick_ratios_overflow() -> Result<()> {
-        let pilot = pilot()?;
+        let pilot = pilot();
         let pricer = listed_expiry(pilot.queries(), 0).unwrap().pricer();
         let bid =
             |k| -> Result<Quote> { Ok(Quote::bid_only(Call, k, pricer.price(Call, k)? + 1.)) };
@@ -905,7 +889,7 @@ mod tests {
     #[test]
     fn dynamic_weights_apply_opposite_before_wide_gain_and_preserve_local_downweight() -> Result<()>
     {
-        let pilot = pilot()?;
+        let pilot = pilot();
         let pricer = listed_expiry(pilot.queries(), 0).unwrap().pricer();
         let carry = pilot.carry();
         // 1. Conflicting unpaired ITM call (opposite_weight << 1) must be

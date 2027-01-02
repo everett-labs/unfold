@@ -18,6 +18,7 @@ mod tangent;
 
 use std::array;
 use std::f64::consts::TAU;
+use std::ops::RangeInclusive;
 
 use approx::abs_diff_eq;
 use approx::assert_abs_diff_eq;
@@ -35,6 +36,8 @@ use crate::ExpiryQuotes;
 use crate::FitConfig;
 use crate::OptionChain;
 use crate::OptionKind;
+use crate::OptionKind::Call;
+use crate::OptionKind::Put;
 use crate::PremiumStyle::Upfront;
 use crate::Quote;
 use crate::Surface;
@@ -54,8 +57,13 @@ use crate::pricing::clock::ExerciseGridMode::Refined;
 use crate::pricing::clock::ExerciseGridMode::Uniform;
 use crate::query::carry::interpolate;
 use crate::query::carry::interpolate_with;
+use crate::support::testing::american_spot;
 use crate::support::testing::carry_row;
+use crate::support::testing::futures_price;
 use crate::support::testing::load_fixture;
+use crate::support::testing::paired_expiry;
+use crate::support::testing::quoted;
+use crate::support::testing::spread;
 use crate::support::testing::test_carry;
 use crate::unfold;
 use crate::unfold_with;
@@ -132,24 +140,19 @@ fn fixed_delivery<const N: usize>(
 // With no further variance and positive interest after the near date,
 // all remaining time value is realized by exercising no later than NEAR.
 fn near_binomial(kind: OptionKind, rate: f64, n: usize) -> f64 {
-    let up = (VARIANCE / n as f64).sqrt().exp();
-    let p = 1.0 / (1.0 + up);
-    let discount = (-rate * NEAR / n as f64).exp();
-    let mut values = vec![0.0; n + 2];
-    for level in (0..=n).rev() {
-        let mut f = 100.0 * up.powi(-(level as i32));
-        for j in 0..=level {
-            let hold = discount * (p * values[j + 1] + (1.0 - p) * values[j]);
-            values[j] = hold.max(kind.intrinsic(f, 100.0));
-            f *= up * up;
-        }
-    }
-    values[0]
+    futures_price(
+        kind,
+        100.,
+        100.,
+        n,
+        (VARIANCE / n as f64).sqrt().exp(),
+        (-rate * NEAR / n as f64).exp(),
+    )
 }
 
 fn check_flat_calendar(near_rate: f64) {
     let surface = futures_surface(near_rate, 0.05, 0.0);
-    for kind in [OptionKind::Call, OptionKind::Put] {
+    for kind in [Call, Put] {
         let reference =
             near_binomial(kind, near_rate, 4096).midpoint(near_binomial(kind, near_rate, 4097));
         for steps in [75, 200, 201] {
@@ -187,7 +190,7 @@ fn futures_exercise_survives_both_sides_of_the_final_step() {
         let surface = futures_surface(0.05, 0.14, increment);
         let near = pricing_tree(&surface, 0, 200, Refined);
         let far = pricing_tree(&surface, 1, 200, Refined);
-        for kind in [OptionKind::Call, OptionKind::Put] {
+        for kind in [Call, Put] {
             let near_price = near.price(kind.pricing(), 100., (VARIANCE / NEAR).sqrt());
             assert!(
                 near_price.premium().value() > 0.,
@@ -214,7 +217,7 @@ fn futures_keep_the_value_of_an_intermediate_discount_peak() {
         );
         for refine in [Uniform, Refined] {
             let tree = pricing_tree(&surface, 2, 75, refine);
-            for kind in [OptionKind::Call, OptionKind::Put] {
+            for kind in [Call, Put] {
                 let price = tree.price(kind.pricing(), 100., (w / end).sqrt()).american;
                 let bound = black_price(kind, 100., 100., 1., VARIANCE.sqrt(), (0.04 * peak).exp());
                 // The strictly increasing clock separates equal variances by 1e-9.
@@ -229,7 +232,7 @@ fn futures_keep_the_value_of_an_intermediate_discount_peak() {
     for rate in [-0.04, 0.] {
         let w = VARIANCE + 0.004;
         let surface = fixed_delivery([NEAR, 1., 4.], [0., rate, 0.05], [VARIANCE, VARIANCE, w]);
-        for kind in [OptionKind::Call, OptionKind::Put] {
+        for kind in [Call, Put] {
             let [coarse, refined] = [Uniform, Refined].map(|refine| {
                 pricing_tree(&surface, 2, 75, refine)
                     .price(kind.pricing(), 100., (w / 4.).sqrt())
@@ -250,7 +253,7 @@ fn futures_keep_the_value_of_an_intermediate_discount_peak() {
 fn negative_rates_guarantee_discounted_intrinsic_on_the_same_delivery() {
     let surface = futures_surface(-0.04, 0.05, 0.08);
     let tree = pricing_tree(&surface, 1, 75, Uniform);
-    for (kind, k) in [(OptionKind::Call, 50.0), (OptionKind::Put, 150.0)] {
+    for (kind, k) in [(Call, 50.0), (Put, 150.0)] {
         let price = tree.price(kind.pricing(), k, 0.01).american;
         let bound = (0.04 * NEAR).exp() * 50.0;
         assert!(price >= bound, "{kind:?} K={k} price={price} bound={bound}");
@@ -263,13 +266,13 @@ fn american_calls_keep_their_price_when_a_nearby_bid_disappears() -> crate::Resu
         let quote = chain.expiries[0]
             .quotes
             .iter()
-            .find(|q| q.kind == OptionKind::Call && q.strike == target)
+            .find(|q| q.kind == Call && q.strike == target)
             .unwrap();
         let config = FitConfig::default();
         let fit = unfold_with(chain, &config)?;
         assert!(fit.audit.unwrap().passed);
         let expiry = fit.surface.expiry(0).unwrap();
-        let price = expiry.price(OptionKind::Call, target)?;
+        let price = expiry.price(Call, target)?;
         // The generating tree has 600 steps. Account for quote noise
         // in price units using the upper bound on Black vega.
         let noise =
@@ -282,25 +285,11 @@ fn american_calls_keep_their_price_when_a_nearby_bid_disappears() -> crate::Resu
         );
         Ok(())
     };
+    let future = ContractSpec::linear_futures(American, Upfront);
+    let spot = ContractSpec::linear_spot(American);
     for (spec, q, start, step, tick, target) in [
-        (
-            ContractSpec::linear_futures(American, Upfront),
-            0.05,
-            95.0,
-            0.25,
-            0.0005,
-            100.0,
-        ),
-        // The estimated spot forward is about 104.32 instead of 105.13.
-        // C104 supports C105 even though the parity conversion of P104 does not.
-        (
-            ContractSpec::linear_spot(American),
-            0.0,
-            80.0,
-            1.0,
-            0.01,
-            105.0,
-        ),
+        (future, 0.05, 95., 0.25, 0.0005, 100.),
+        (spot, 0., 80., 1., 0.01, 105.),
     ] {
         let tree = TreeInputs {
             underlying: 100.0,
@@ -320,18 +309,11 @@ fn american_calls_keep_their_price_when_a_nearby_bid_disappears() -> crate::Resu
             steps: 600,
         }
         .prepare();
-        let mut quotes = Vec::new();
-        for i in 0..=40 {
-            let k = start + step * f64::from(i);
-            let bid = |kind: OptionKind| {
-                (tree.price(kind.pricing(), k, 0.2).american / tick).floor() * tick
-            };
-            let call = bid(OptionKind::Call);
-            let put = bid(OptionKind::Put);
-            quotes.push(Quote::call(k, call, call + tick));
-            quotes.push(Quote::put(k, put, put + tick));
-        }
-        let mut expiry = ExpiryQuotes::new(1.0, quotes);
+        let strikes = (0..=40).map(|i| start + step * f64::from(i));
+        let mut expiry = paired_expiry(1., strikes, |kind, k| {
+            let bid = (tree.price(kind.pricing(), k, 0.2).american / tick).floor() * tick;
+            quoted(kind, k, bid, bid + tick)
+        });
         expiry.public_forward = spec.is_futures().then_some(100.0);
         let mut chain = OptionChain::new(spec, tick, vec![expiry]);
         chain.spot_ref = (!spec.is_futures()).then_some(100.0);
@@ -343,7 +325,7 @@ fn american_calls_keep_their_price_when_a_nearby_bid_disappears() -> crate::Resu
             let c104 = chain.expiries[0]
                 .quotes
                 .iter()
-                .position(|q| q.kind == OptionKind::Call && q.strike == 104.0)
+                .position(|q| q.kind == Call && q.strike == 104.0)
                 .unwrap();
             *chain.expiries[0].quotes[c104].bid.as_mut().unwrap() -= 0.10;
             check_call(&chain, target)?;
@@ -365,11 +347,11 @@ fn quoted_pair(
     otm_cap: f64,
     itm_half_spread: f64,
 ) -> [Quote; 2] {
-    [OptionKind::Call, OptionKind::Put].map(|kind| {
+    [Call, Put].map(|kind| {
         let price = tree.price(kind.pricing(), strike, sigma).american;
         let otm = match kind {
-            OptionKind::Call => strike >= tree.forward,
-            OptionKind::Put => strike < tree.forward,
+            Call => strike >= tree.forward,
+            Put => strike < tree.forward,
         };
         let half_spread = if otm {
             (0.015 * price).clamp(0.05, otm_cap)
@@ -378,166 +360,126 @@ fn quoted_pair(
         };
         let bid = (price - half_spread).max(tick);
         let ask = price + half_spread;
-        match kind {
-            OptionKind::Call => Quote::call(strike, bid, ask),
-            OptionKind::Put => Quote::put(strike, bid, ask),
-        }
+        quoted(kind, strike, bid, ask)
     })
+}
+
+fn skew_book(
+    spot: f64,
+    yield_rate: f64,
+    steps: usize,
+    strikes: impl Iterator<Item = i32> + Clone,
+    (otm, itm): (f64, f64),
+    terms: &[(&str, f64, f64, f64)],
+    smile: impl Fn(f64, f64, f64) -> f64,
+) -> OptionChain {
+    let tick = 0.01;
+    let mut groups = vec![];
+    for &(label, t, atm, skew) in terms {
+        let forward = spot * ((0.05 - yield_rate) * t).exp();
+        let tree = TreeInputs {
+            underlying: spot,
+            forward,
+            maturity: t,
+            rate: 0.05,
+            yield_rate,
+            dividends: vec![],
+            drift: DriftModel::ContinuousSpot,
+            variance_clock: None,
+            steps,
+        }
+        .prepare();
+        let quotes = strikes
+            .clone()
+            .map(f64::from)
+            .flat_map(|k| {
+                let sigma = smile(atm, skew, (k / forward).ln());
+                quoted_pair(&tree, k, sigma, tick, otm, itm)
+            })
+            .collect();
+        let mut expiry = ExpiryQuotes::new(t, quotes);
+        expiry.label = Some(label.into());
+        groups.push(expiry);
+    }
+    let mut chain = OptionChain::new(ContractSpec::linear_spot(American), tick, groups);
+    chain.spot_ref = Some(spot);
+    chain
+}
+
+fn check_far_asks(
+    chain: &OptionChain,
+    kind: OptionKind,
+    range: RangeInclusive<f64>,
+    steps: Option<usize>,
+    tolerance: f64,
+) -> crate::Result<crate::AuditReport> {
+    let fit = unfold(chain)?;
+    let audit = fit.audit.unwrap();
+    assert!(audit.passed, "{audit:?}");
+    let j = chain.expiries.len() - 1;
+    let rows = chain.expiries[j]
+        .quotes
+        .iter()
+        .filter(|q| q.kind == kind && range.contains(&q.strike));
+    let contracts = rows.clone().map(|q| (kind, q.strike)).collect::<Vec<_>>();
+    assert!(!contracts.is_empty());
+    let expiry = fit.surface.expiry(j).unwrap();
+    let prices = match steps {
+        Some(n) => expiry.pricer().with_min_tree_steps(n)?.prices(&contracts)?,
+        None => expiry.prices(&contracts)?,
+    };
+    for (q, px) in rows.zip(prices) {
+        assert!(
+            (px - q.ask.unwrap()).max(0.) <= tolerance,
+            "{q:?} priced at {px}"
+        );
+    }
+    Ok(audit)
 }
 
 #[test]
 fn american_deep_itm_put_no_calendar_ratchet() -> crate::Result<()> {
-    let s0 = 100.0_f64;
-    let r = 0.05_f64;
-    let q = 0.008_f64;
-    let tick = 0.01_f64;
-
-    // Two long-dated expiries with downward equity skew and overlapping deep-ITM puts (K > 1.1*F).
-    // Freezing exercise premiums on deep-ITM puts in the calendar constraints creates a ratchet
-    // pushing far-expiry OTM calls far above their market asks.
-    let expiries = [
-        ("2027-09-30", 0.80_f64, 0.16_f64),
-        ("2029-01-19", 2.10_f64, 0.18_f64),
+    // Freezing overlapping ITM puts can ratchet far OTM calls above their asks.
+    let terms = [
+        ("2027-09-30", 0.80, 0.16, -0.18),
+        ("2029-01-19", 2.10, 0.18, -0.18),
     ];
-    let mut groups = Vec::new();
-    for (exp, t, atm_vol) in expiries {
-        let mut quotes = Vec::new();
-        let f = s0 * ((r - q) * t).exp();
-        let tree = TreeInputs {
-            underlying: s0,
-            forward: f,
-            maturity: t,
-            rate: r,
-            yield_rate: q,
-            dividends: Vec::new(),
-            drift: DriftModel::ContinuousSpot,
-            variance_clock: None,
-            steps: 120,
-        }
-        .prepare();
-        for ki in (75..=145).step_by(5) {
-            let k = ki as f64;
-            let lk = (k / f).ln();
-            let sigma = (atm_vol - 0.18 * lk + 0.06 * lk * lk).clamp(0.11, 0.45);
-            quotes.extend(quoted_pair(&tree, k, sigma, tick, 0.40, 0.50));
-        }
-        let mut expiry = ExpiryQuotes::new(t, quotes);
-        expiry.label = Some(exp.into());
-        groups.push(expiry);
-    }
-    let mut chain = OptionChain::new(ContractSpec::linear_spot(American), tick, groups);
-    chain.spot_ref = Some(s0);
-
-    let out = unfold(&chain)?;
-    let audit = out.audit.as_ref().expect("audit report");
-    assert!(audit.passed, "audit failed: {audit:?}");
-    let calendar = audit.american_calendar.as_ref().expect("American calendar");
+    let chain = skew_book(
+        100.,
+        0.008,
+        120,
+        (75..=145).step_by(5),
+        (0.40, 0.50),
+        &terms,
+        |atm, skew, x| (atm + skew * x + 0.06 * x * x).clamp(0.11, 0.45),
+    );
+    let audit = check_far_asks(&chain, Call, 120. ..=140., None, 0.05)?;
+    let calendar = audit.american_calendar.unwrap();
     assert_eq!((calendar.checked_pairs, calendar.total_pairs), (1, 1));
-    assert_eq!(calendar.comparisons, 30); // 15 strikes, both calls and puts.
+    assert_eq!(calendar.comparisons, 30);
     assert_eq!(calendar.passed, Some(true));
-
-    // Far-expiry OTM calls at K=120..140 must not be ratcheted above their market asks.
-    let surf = &out.surface;
-    let j = 1usize;
-    let far_calls: Vec<&Quote> = chain.expiries[j]
-        .quotes
-        .iter()
-        .filter(|row| row.kind == OptionKind::Call && row.strike >= 120.0 && row.strike <= 140.0)
-        .collect();
-    let contracts: Vec<_> = far_calls.iter().map(|row| (row.kind, row.strike)).collect();
-    let model_px = surf
-        .expiry(j)
-        .expect("second fitted expiry")
-        .prices(&contracts)?;
-    for (row, px) in far_calls.iter().zip(model_px) {
-        let ask = row
-            .ask
-            .expect("synthetic quotes have both a bid and an ask");
-        let overshoot = (px - ask).max(0.0);
-        assert!(
-            overshoot <= 0.05,
-            "K={} call ratcheted above ask: model={px:.3} > ask={ask:.3} (overshoot={overshoot:.3})",
-            row.strike
-        );
-    }
     Ok(())
 }
 
 #[test]
 fn american_long_itm_put_immune_to_short_wing_skew() -> crate::Result<()> {
-    let s0 = 350.0_f64;
-    let r = 0.05_f64;
-    let q = 0.003_f64;
-    let tick = 0.01_f64;
-
-    // Short-dated expiries carry steep right-wing call skew (like a bullion/commodity ETF),
-    // while the 2Y expiry has a nearly flat ~25% smile. A fixed-strike variance clock would
-    // feed the short-dated far-wing IV (~60%) into the front of the 2Y tree, inflating deep-ITM
-    // American puts above their market ask. An ATM variance clock limits that distortion.
-    let expiries = [
-        ("2026-12-24", 0.04_f64, 0.26_f64, 1.30_f64),
-        ("2027-01-22", 0.12_f64, 0.26_f64, 0.70_f64),
-        ("2027-06-18", 0.52_f64, 0.25_f64, 0.20_f64),
-        ("2029-01-19", 2.10_f64, 0.25_f64, 0.03_f64),
+    // A fixed-strike variance clock would feed steep near-wing skew into the flat two-year smile.
+    let terms = [
+        ("2026-12-24", 0.04, 0.26, 1.30),
+        ("2027-01-22", 0.12, 0.26, 0.70),
+        ("2027-06-18", 0.52, 0.25, 0.20),
+        ("2029-01-19", 2.10, 0.25, 0.03),
     ];
-    let mut groups = Vec::new();
-    for (exp, t, atm_vol, right_skew) in expiries {
-        let mut quotes = Vec::new();
-        let f = s0 * ((r - q) * t).exp();
-        let tree = TreeInputs {
-            underlying: s0,
-            forward: f,
-            maturity: t,
-            rate: r,
-            yield_rate: q,
-            dividends: Vec::new(),
-            drift: DriftModel::ContinuousSpot,
-            variance_clock: None,
-            steps: 150,
-        }
-        .prepare();
-        for ki in (280..=490).step_by(10) {
-            let k = ki as f64;
-            let lk = (k / f).ln();
-            let sigma = (atm_vol + right_skew * lk.max(0.0) + 0.12 * lk * lk).clamp(0.18, 0.75);
-            quotes.extend(quoted_pair(&tree, k, sigma, tick, 0.50, 1.00));
-        }
-        let mut expiry = ExpiryQuotes::new(t, quotes);
-        expiry.label = Some(exp.into());
-        groups.push(expiry);
-    }
-    let mut chain = OptionChain::new(ContractSpec::linear_spot(American), tick, groups);
-    chain.spot_ref = Some(s0);
-
-    let out = unfold(&chain)?;
-    let audit = out.audit.as_ref().expect("audit report");
-    assert!(audit.passed, "audit failed: {audit:?}");
-
-    let surf = &out.surface;
-    let j = expiries.len() - 1;
-    let deep_puts: Vec<&Quote> = chain.expiries[j]
-        .quotes
-        .iter()
-        .filter(|row| row.kind == OptionKind::Put && row.strike >= 440.0)
-        .collect();
-    let contracts: Vec<_> = deep_puts.iter().map(|row| (row.kind, row.strike)).collect();
-    let model_px = surf
-        .expiry(j)
-        .expect("last fitted expiry")
-        .pricer()
-        .with_min_tree_steps(150)?
-        .prices(&contracts)?;
-    for (row, px) in deep_puts.iter().zip(model_px) {
-        let ask = row
-            .ask
-            .expect("synthetic quotes have both a bid and an ask");
-        let overshoot = (px - ask).max(0.0);
-        assert!(
-            overshoot <= 0.15,
-            "K={} deep-ITM put inflated above ask: model={px:.3} > ask={ask:.3} (overshoot={overshoot:.3})",
-            row.strike
-        );
-    }
+    let chain = skew_book(
+        350.,
+        0.003,
+        150,
+        (280..=490).step_by(10),
+        (0.50, 1.00),
+        &terms,
+        |atm, skew, x| (atm + skew * x.max(0.) + 0.12 * x * x).clamp(0.18, 0.75),
+    );
+    check_far_asks(&chain, Put, 440. ..=490., Some(150), 0.15)?;
     Ok(())
 }
 
@@ -569,25 +511,13 @@ fn low_volatility_dividend_wings_survive_wide_spreads() -> crate::Result<()> {
             steps: 400,
         }
         .prepare();
-        let mut quotes = Vec::new();
-        for k in (82..=118).step_by(2).map(f64::from) {
-            for kind in [OptionKind::Call, OptionKind::Put] {
-                let price = tree.price(kind.pricing(), k, 0.09).american;
-                let make = match kind {
-                    OptionKind::Call => Quote::call,
-                    OptionKind::Put => Quote::put,
-                };
-                quotes.push(if price > 0.1 {
-                    make(k, price - 0.1, price + 0.1)
-                } else {
-                    Quote::ask_only(kind, k, price + 0.1)
-                });
-            }
-        }
-        expiries.push(ExpiryQuotes::new(t, quotes));
+        let strikes = (82..=118).step_by(2).map(f64::from);
+        expiries.push(paired_expiry(t, strikes, |kind, k| {
+            let price = tree.price(kind.pricing(), k, 0.09).american;
+            spread(kind, k, price, 0.1, 0.)
+        }));
     }
-    let mut chain = OptionChain::new(ContractSpec::linear_spot(American), 0.01, expiries);
-    chain.spot_ref = Some(100.);
+    let chain = american_spot(100., expiries);
     let fit = unfold(&chain)?;
     let [event] = fit.surface.carry().dividends().unwrap() else {
         panic!("expected one dividend")
@@ -597,10 +527,9 @@ fn low_volatility_dividend_wings_survive_wide_spreads() -> crate::Result<()> {
     // A farther strike listed for only one expiry supplies no information
     // about the exercise date of the existing quotes.
     let mut extended = chain.clone();
-    extended.expiries[1].quotes.extend([
-        Quote::call(80., 20.8, 21.),
-        Quote::ask_only(OptionKind::Put, 80., 0.1),
-    ]);
+    extended.expiries[1]
+        .quotes
+        .extend([Quote::call(80., 20.8, 21.), Quote::ask_only(Put, 80., 0.1)]);
     let extended = unfold(&extended)?;
     let [same] = extended.surface.carry().dividends().unwrap() else {
         panic!("lost the payment window")
@@ -615,11 +544,7 @@ fn low_volatility_dividend_wings_survive_wide_spreads() -> crate::Result<()> {
                 expiry.iv(k)?.is_some_and(|v| v.is_finite() && v > 0.),
                 "missing IV at {k}"
             );
-            let kind = if k < expiry.forward() {
-                OptionKind::Put
-            } else {
-                OptionKind::Call
-            };
+            let kind = if k < expiry.forward() { Put } else { Call };
             assert!(p.european_price(kind, k)? > 0.);
         }
         let independent = expiry.pricer().with_min_tree_steps(400)?;
@@ -643,7 +568,7 @@ fn american_convergence_respects_a_single_finer_contract_tick() -> crate::Result
     let last = chain.expiries.len() - 1;
     chain.expiries[last]
         .quotes
-        .push(Quote::ask_only(OptionKind::Put, 200., 110.));
+        .push(Quote::ask_only(Put, 200., 110.));
     let check = |chain: &OptionChain| -> crate::Result<crate::Fit> {
         let fit = unfold(chain)?;
         check_spot_consistency(chain, &fit)?;
@@ -673,14 +598,10 @@ fn american_convergence_respects_a_single_finer_contract_tick() -> crate::Result
     assert!(fine_calendar.tolerance < coarse_calendar.tolerance);
 
     let expiry = fine.surface.expiry(last).unwrap();
-    let put = expiry.price(OptionKind::Put, 200.)?;
+    let put = expiry.price(Put, 200.)?;
     assert!(put <= 110. && put >= 200. - spot - 1e-10 * (spot + 200.));
     let independent = expiry.pricer().with_min_tree_steps(400)?;
-    assert_abs_diff_eq!(
-        put,
-        independent.price(OptionKind::Put, 200.)?,
-        epsilon = fine_tick
-    );
+    assert_abs_diff_eq!(put, independent.price(Put, 200.)?, epsilon = fine_tick);
     Ok(())
 }
 
@@ -688,28 +609,14 @@ fn american_convergence_respects_a_single_finer_contract_tick() -> crate::Result
 fn inverted_calendar_reprices_consistently_after_coupled_correction() -> crate::Result<()> {
     // Equal total variance on disjoint grids inverts the put calendar.
     let expiry = |t, forward, first| {
-        let mut quotes = Vec::new();
-        for i in 0..=10 {
-            let k = f64::from(first + 4 * i);
-            for kind in [OptionKind::Call, OptionKind::Put] {
-                let price = black_price(kind, forward, k, 1., 0.15, 100. / forward)
-                    .max(kind.intrinsic(100., k));
-                let make = if kind == OptionKind::Call {
-                    Quote::call
-                } else {
-                    Quote::put
-                };
-                quotes.push(make(k, price - 0.01, price + 0.01));
-            }
-        }
-        ExpiryQuotes::new(t, quotes)
+        let strikes = (0..=10).map(|i| f64::from(first + 4 * i));
+        paired_expiry(t, strikes, |kind, k| {
+            let price = black_price(kind, forward, k, 1., 0.15, 100. / forward)
+                .max(kind.intrinsic(100., k));
+            quoted(kind, k, price - 0.01, price + 0.01)
+        })
     };
-    let mut chain = OptionChain::new(
-        ContractSpec::linear_spot(American),
-        0.01,
-        vec![expiry(0.25, 99., 80), expiry(0.5, 104., 81)],
-    );
-    chain.spot_ref = Some(100.);
+    let chain = american_spot(100., vec![expiry(0.25, 99., 80), expiry(0.5, 104., 81)]);
     let fit = unfold(&chain)?;
     let calendar = fit
         .audit
@@ -802,14 +709,14 @@ fn check_expiry_strikes(
     strikes: &[f64],
 ) -> crate::Result<()> {
     for &k in strikes {
-        let call = pricer.european_price(OptionKind::Call, k)?;
-        let put = pricer.european_price(OptionKind::Put, k)?;
+        let call = pricer.european_price(Call, k)?;
+        let put = pricer.european_price(Put, k)?;
         assert_abs_diff_eq!(
             call - put,
             prepaid - discount * k,
             epsilon = 1e-8 * (spot + k)
         );
-        for (kind, european, bound) in [(OptionKind::Call, call, spot), (OptionKind::Put, put, k)] {
+        for (kind, european, bound) in [(Call, call, spot), (Put, put, k)] {
             assert!(european.is_finite() && european >= 0.);
             let american = pricer.price(kind, k)?;
             let premium = pricer.early_exercise_premium(kind, k)?;

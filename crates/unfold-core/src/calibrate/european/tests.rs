@@ -54,6 +54,7 @@ use crate::pricing::pricer::TerminalPrices;
 use crate::query::expiry::listed_expiries;
 use crate::score_quotes;
 use crate::support::testing::load_fixture;
+use crate::support::testing::pair;
 use crate::unfold;
 use crate::unfold_with;
 
@@ -131,15 +132,7 @@ fn engine_anchors_only_the_requested_fit() -> crate::Result<()> {
     let anchored = engine.fit_anchored(&chain, &previous)?.surface;
     let again = engine.fit(&chain)?.surface;
     assert_same_prices_and_densities(&chain, &plain, &again)?;
-    let atm_call = |surface: &Surface| {
-        surface
-            .expiries()
-            .next()
-            .expect("first fitted expiry")
-            .pricer()
-            .normalized()
-            .european_price(Call, 1.0)
-    };
+    let atm_call = |surface: &Surface| normalized_call(surface, 0, 1.);
     let target = atm_call(&previous)?;
     let fresh = atm_call(&plain)?;
     let adjusted = atm_call(&anchored)?;
@@ -170,16 +163,9 @@ fn quote_selection_contract_default_resolves_per_chain() -> crate::Result<()> {
             ..FitConfig::default()
         };
         let explicit = unfold_with(&chain, &config)?;
-        assert_eq!(
-            base.surface.carry().forwards(),
-            explicit.surface.carry().forwards(),
-            "{name}"
-        );
-        assert_eq!(
-            base.surface.carry().discount_factors(),
-            explicit.surface.carry().discount_factors(),
-            "{name}"
-        );
+        let (a, b) = (base.surface.carry(), explicit.surface.carry());
+        assert_eq!(a.forwards(), b.forwards(), "{name}");
+        assert_eq!(a.discount_factors(), b.discount_factors(), "{name}");
         assert_same_prices_and_densities(&chain, &base.surface, &explicit.surface)?;
         assert_eq!(
             base.diagnostics.quote_fit.n_evaluated_quotes,
@@ -193,8 +179,7 @@ fn spot_expiry(t: f64, calls: [f64; 3], half_spread: f64) -> ExpiryQuotes {
     let mut quotes = Vec::new();
     for (k, call) in [95.0, 100.0, 105.0].into_iter().zip(calls) {
         let put = call - (100.0 - k);
-        quotes.push(Quote::call(k, call - half_spread, call + half_spread));
-        quotes.push(Quote::put(k, put - half_spread, put + half_spread));
+        quotes.extend(pair(k, call, put, half_spread));
     }
     ExpiryQuotes::new(t, quotes)
 }
@@ -223,14 +208,7 @@ fn normalized_call(surface: &Surface, index: usize, x: f64) -> crate::Result<f64
 #[test]
 fn anchored_prices_interpolate_between_expiries_and_clamp_outside() -> crate::Result<()> {
     // Flat 20% volatility, forward 100 and zero rates.
-    let mut chain = OptionChain::new(
-        ContractSpec::default(),
-        0.01,
-        vec![
-            spot_expiry(0.25, [6.89, 3.99, 2.06], 0.05),
-            spot_expiry(0.75, [9.52, 6.90, 4.85], 0.05),
-        ],
-    );
+    let mut chain = anchor_book(0.05);
     let anchor = unfold(&chain)?.surface;
     let x = 1.05;
     let first = normalized_call(&anchor, 0, x)?;
@@ -257,13 +235,7 @@ fn anchored_prices_interpolate_between_expiries_and_clamp_outside() -> crate::Re
         .expiries
         .insert(1, spot_expiry(0.5, [9.19, 6.55, 4.50], 0.01));
     let curved = unfold(&chain)?.surface;
-    let [w0, w1, w2] = [0, 1, 2].map(|i| {
-        curved
-            .expiry(i)
-            .expect("fitted expiry")
-            .atm_total_variance()
-            .expect("ATM variance")
-    });
+    let [w0, w1, w2] = [0, 1, 2].map(|i| curved.expiry(i).unwrap().atm_total_variance().unwrap());
     let (a, b) = (w1 - w0, w2 - w1);
     assert!(a > b && b > 0.0);
     // For equal time intervals the PCHIP slopes in units of the first secant
@@ -297,15 +269,14 @@ fn anchored_prices_interpolate_between_expiries_and_clamp_outside() -> crate::Re
     Ok(())
 }
 
+fn anchor_book(half: f64) -> OptionChain {
+    let near = spot_expiry(0.25, [6.89, 3.99, 2.06], half);
+    let far = spot_expiry(0.75, [9.52, 6.90, 4.85], half);
+    OptionChain::new(ContractSpec::default(), 0.01, vec![near, far])
+}
+
 fn slightly_inverted_anchor() -> crate::Result<Surface> {
-    let chain = OptionChain::new(
-        ContractSpec::default(),
-        0.01,
-        vec![
-            spot_expiry(0.25, [6.89, 3.99, 2.06], 0.01),
-            spot_expiry(0.75, [9.52, 6.90, 4.85], 0.01),
-        ],
-    );
+    let chain = anchor_book(0.01);
     let fit = unfold(&chain)?.surface;
 
     // Copy the first slice and introduce a tiny inversion independent of solver accuracy.
@@ -315,21 +286,13 @@ fn slightly_inverted_anchor() -> crate::Result<Surface> {
         piece[0] -= 1e-12;
     }
     let (data, steps) = fit.into_test_fit();
-    Ok(Surface::from_test_fit(
-        FittedSurface::new(
-            [first, second]
-                .map(|curve| ExpirySpline {
-                    curve,
-                    width: 0.1,
-                    quoted_strike_range: None,
-                })
-                .into(),
-            data.carry,
-            data.quote_selection,
-            1e-10,
-        ),
-        steps,
-    ))
+    let slices = [first, second].map(|curve| ExpirySpline {
+        curve,
+        width: 0.1,
+        quoted_strike_range: None,
+    });
+    let inverted = FittedSurface::new(slices.into(), data.carry, data.quote_selection, 1e-10);
+    Ok(Surface::from_test_fit(inverted, steps))
 }
 
 #[test]
@@ -355,6 +318,10 @@ fn anchored_prices_handle_slightly_inverted_atm_variance() -> crate::Result<()> 
     Ok(())
 }
 
+fn encoded(value: impl serde::Serialize) -> String {
+    serde_json::to_string(&value).unwrap()
+}
+
 #[test]
 fn terminal_prices_match_standalone_audit_and_scoring() -> crate::Result<()> {
     let chain = load_fixture("syn_american_discrete_div");
@@ -364,15 +331,9 @@ fn terminal_prices_match_standalone_audit_and_scoring() -> crate::Result<()> {
         let fit = Engine::new(config)?.fit(&chain)?;
         let audit = audit_surface(&fit.surface, Some(&chain), 1e-6, 1e-3)?;
         let metrics = score_quotes(&fit.surface, &chain, 1e-4)?;
-        // Round-trippable float encodings distinguish even the sign of zero.
-        assert_eq!(
-            serde_json::to_string(&fit.audit.expect("audit")).unwrap(),
-            serde_json::to_string(&audit).unwrap()
-        );
-        assert_eq!(
-            serde_json::to_string(&fit.diagnostics.quote_fit).unwrap(),
-            serde_json::to_string(&metrics).unwrap()
-        );
+        // Serialized comparisons distinguish the sign of zero.
+        assert_eq!(encoded(fit.audit.unwrap()), encoded(audit));
+        assert_eq!(encoded(fit.diagnostics.quote_fit), encoded(metrics));
 
         // An in-spread price can change without affecting the aggregate metrics.
         let mut cache = TerminalPrices::default();
@@ -415,19 +376,13 @@ fn terminal_prices_match_standalone_audit_and_scoring() -> crate::Result<()> {
 fn changing_steps_after_pricing_discards_the_previous_tree() -> crate::Result<()> {
     let chain = load_fixture("syn_american_discrete_div");
     let cfg = FitConfig::default();
-    let fit = unfold_with(&chain, &cfg)?;
-    let expiry = fit
-        .surface
-        .expiry_by_label("2027-01-29")
-        .expect("listed expiry");
-    let fresh = expiry.price(Call, 95.0)?;
-    let pricer = expiry.pricer().with_min_tree_steps(2)?;
-    let first = pricer.price(Call, 95.0)?;
-    assert_ne!(first, fresh);
-    let changed = pricer
-        .with_min_tree_steps(cfg.american.min_tree_steps)?
-        .price(Call, 95.0)?;
-    assert_eq!(changed, fresh);
+    let surface = unfold_with(&chain, &cfg)?.surface;
+    let expiry = surface.expiry_by_label("2027-01-29").unwrap();
+    let fresh = expiry.price(Call, 95.)?;
+    let coarse = expiry.pricer().with_min_tree_steps(2)?;
+    assert_ne!(coarse.price(Call, 95.)?, fresh);
+    let restored = coarse.with_min_tree_steps(cfg.american.min_tree_steps)?;
+    assert_eq!(restored.price(Call, 95.)?, fresh);
     Ok(())
 }
 
@@ -435,19 +390,8 @@ fn changing_steps_after_pricing_discards_the_previous_tree() -> crate::Result<()
 fn zero_premium_margined_futures_still_verify_on_the_second_update() -> crate::Result<()> {
     // Futures-style margin removes discounting. Near the forward, both branches
     // of a two-step tree retain time value, so no quote earns an exercise premium.
-    let quotes = vec![
-        Quote::call(95.0, 6.95, 7.05),
-        Quote::put(95.0, 1.95, 2.05),
-        Quote::call(100.0, 3.95, 4.05),
-        Quote::put(100.0, 3.95, 4.05),
-        Quote::call(105.0, 1.95, 2.05),
-        Quote::put(105.0, 6.95, 7.05),
-    ];
-    let margined = OptionChain::new(
-        ContractSpec::linear_futures(American, FuturesStyle),
-        0.01,
-        vec![ExpiryQuotes::new(0.25, quotes)],
-    );
+    let spec = ContractSpec::linear_futures(American, FuturesStyle);
+    let margined = OptionChain::new(spec, 0.01, vec![spot_expiry(0.25, [7., 4., 2.], 0.05)]);
     let mut cfg = FitConfig::default();
     cfg.american.min_tree_steps = 2;
     cfg.american.max_iterations = 2;
@@ -599,10 +543,7 @@ fn exercise_covered_bid_cannot_hide_a_conflicting_ask() -> crate::Result<()> {
         ];
         for k in [85., 90., 100., 110., 115.] {
             let price = |side| black_price(side, 100., k, 0.25, 0.2, 1.);
-            let call = price(Call);
-            let put = price(Put);
-            quotes.push(Quote::call(k, call - tick, call + tick));
-            quotes.push(Quote::put(k, put - tick, put + tick));
+            quotes.extend(pair(k, price(Call), price(Put), tick));
         }
         let mut expiry = ExpiryQuotes::new(0.25, quotes);
         expiry.public_forward = Some(100.);

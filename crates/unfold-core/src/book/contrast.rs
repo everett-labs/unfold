@@ -193,46 +193,28 @@ mod tests {
         // early-exercise premium e_P >> 0, so a one-sided (call ask, put bid) pair at
         // K = 140..150 deviates far from linear European ATM parity and must NOT be
         // falsely flagged by Contrast::for_expiry().
-        let (spot, rate, vol, t) = (100.0, 0.05, 0.25, 1.0);
-        let steps = 200usize;
-        let dt = t / steps as f64;
-        let up = (vol * dt.sqrt()).exp();
-        let disc = (-rate * dt).exp();
-        let p = ((rate * dt).exp() - up.recip()) / (up - up.recip());
-        let crr = |sign: f64, k: f64| {
-            let mut vals = vec![0.0; steps + 2];
-            for i in (0..=steps).rev() {
-                let mut s = spot * up.powi(-(i as i32));
-                for j in 0..=i {
-                    let hold = if i == steps {
-                        0.0
-                    } else {
-                        disc * ((1.0 - p) * vals[j] + p * vals[j + 1])
-                    };
-                    vals[j] = hold.max(sign * (s - k));
-                    s *= up * up;
-                }
-            }
-            vals[0]
+        use crate::support::testing::CrrMarket;
+        use crate::support::testing::paired_expiry;
+        use crate::support::testing::quoted;
+
+        let spot = 100.;
+        let market = CrrMarket {
+            spot,
+            rate: 0.05,
+            sigma: 0.25,
+            yield_rate: 0.,
+            cash: &[],
         };
-        let mut quotes = Vec::new();
-        for k in (80..=120).step_by(5).map(f64::from) {
-            let c = crr(1.0, k);
-            let put = crr(-1.0, k);
-            quotes.push(Quote::call(k, c - 0.02, c + 0.02));
-            quotes.push(Quote::put(k, put - 0.02, put + 0.02));
-        }
-        for k in [140.0, 150.0] {
-            let c = crr(1.0, k);
-            let put = crr(-1.0, k);
-            quotes.push(Quote::ask_only(Call, k, c + 0.02));
-            quotes.push(Quote::put(k, put - 0.02, put + 0.02));
-        }
-        let mut chain = OptionChain::new(
-            ContractSpec::linear_spot(American),
-            0.01,
-            vec![ExpiryQuotes::new(t, quotes)],
-        );
+        let strikes = (80..=120).step_by(5).map(f64::from).chain([140., 150.]);
+        let expiry = paired_expiry(1., strikes, |kind, k| {
+            let v = market.ex_cash_price(kind, k, 1., 200);
+            if kind == Call && k >= 140. {
+                Quote::ask_only(kind, k, v + 0.02)
+            } else {
+                quoted(kind, k, v - 0.02, v + 0.02)
+            }
+        });
+        let mut chain = OptionChain::new(ContractSpec::linear_spot(American), 0.01, vec![expiry]);
         chain.spot_ref = Some(spot);
         let prepared = chain.prepare()?;
         let scores = Contrast::for_expiry(&prepared, 0);
