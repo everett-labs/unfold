@@ -15,13 +15,21 @@
 //! Quote screening, outlier containment, one-sided bounds and quote selection policies.
 
 use approx::abs_diff_eq;
-use approx::assert_abs_diff_eq;
 use approx::assert_abs_diff_ne;
+use tests_integration::Shock;
+use tests_integration::Shock::High;
+use tests_integration::Shock::Low;
+use tests_integration::assert_audit_passed;
+use tests_integration::assert_close;
+use tests_integration::assert_invalid_query;
 use tests_integration::audited_surface;
+use tests_integration::european_expiry;
 use tests_integration::european_futures_chain;
 use tests_integration::iv_shifts;
 use tests_integration::load_fixture;
 use tests_integration::parity_chain;
+use tests_integration::poison_quote;
+use tests_integration::quote_side;
 use tests_integration::reference_call;
 use unfold_core::ContractSpec;
 use unfold_core::ErrorKind;
@@ -37,57 +45,60 @@ use unfold_core::PremiumStyle::FuturesStyle;
 use unfold_core::PremiumStyle::Upfront;
 use unfold_core::Quote;
 use unfold_core::QuoteSelection;
+use unfold_core::QuoteSelection::All;
+use unfold_core::QuoteSelection::ContractDefault;
+use unfold_core::QuoteSelection::OtmOnly;
 use unfold_core::Result;
 use unfold_core::Surface;
 use unfold_core::score_quotes;
 use unfold_core::unfold;
 use unfold_core::unfold_with;
 
-#[derive(Clone, Copy, Debug)]
-enum QuoteChange {
-    High,
-    Low,
-    Missing,
-}
-
 fn changed_chain(
     chain: &OptionChain,
-    change: QuoteChange,
+    change: Option<Shock>,
     legs: &[(OptionKind, f64)],
 ) -> OptionChain {
     let mut input = chain.clone();
     let quotes = &mut input.expiries[1].quotes;
-    for &(kind, strike) in legs {
+    for &leg in legs {
         let i = quotes
             .iter()
-            .position(|q| (q.kind, q.strike) == (kind, strike))
+            .position(|q| (q.kind, q.strike) == leg)
             .unwrap();
-        let q = &mut quotes[i];
-        let mid = (q.bid.unwrap() + q.ask.unwrap()) / 2.0;
-        let tick = q.tick.unwrap_or(chain.tick);
-        let bad = match change {
-            QuoteChange::High => 1.45 * mid + 3.0 * tick,
-            QuoteChange::Low => 0.55 * mid,
-            QuoteChange::Missing => {
-                quotes.remove(i);
-                continue;
-            }
-        };
-        q.bid = Some(bad - tick);
-        q.ask = Some(bad + tick);
+        if let Some(shock) = change {
+            poison_quote(&mut quotes[i], chain.tick, shock);
+        } else {
+            quotes.remove(i);
+        }
     }
     input
+}
+
+fn assert_in_spread(q: &Quote, price: f64, tol: f64) {
+    let range = q.bid.unwrap() - tol..=q.ask.unwrap() + tol;
+    assert!(
+        range.contains(&price),
+        "{q:?} price={price} tolerance={tol}"
+    );
+}
+
+fn selection(quote_selection: QuoteSelection) -> FitConfig {
+    FitConfig {
+        quote_selection,
+        ..Default::default()
+    }
 }
 
 fn check_carry(chain: &OptionChain, clean: &Surface, changed: &Surface) {
     let before = clean.expiry(1).unwrap();
     let after = changed.expiry(1).unwrap();
     let tolerance = 10.0 * chain.tick;
-    assert_abs_diff_eq!(after.forward(), before.forward(), epsilon = tolerance);
-    assert_abs_diff_eq!(
+    assert_close(after.forward(), before.forward(), tolerance);
+    assert_close(
         after.discount_factor().unwrap(),
         before.discount_factor().unwrap(),
-        epsilon = 0.001
+        0.001,
     );
     if chain.spec.is_american() {
         let dividend = |s: &Surface| {
@@ -100,13 +111,13 @@ fn check_carry(chain: &OptionChain, clean: &Surface, changed: &Surface) {
             );
             event.present_value
         };
-        assert_abs_diff_eq!(dividend(changed), dividend(clean), epsilon = tolerance);
+        assert_close(dividend(changed), dividend(clean), tolerance);
     }
 }
 
 fn check_quote_recovery(
     chain: &OptionChain,
-    change: QuoteChange,
+    change: Option<Shock>,
     legs: &[(OptionKind, f64)],
 ) -> Result<Surface> {
     let mut input = changed_chain(chain, change, legs);
@@ -140,7 +151,7 @@ fn check_quote_recovery(
 fn check_change(
     chain: &OptionChain,
     clean: &Surface,
-    change: QuoteChange,
+    change: Option<Shock>,
     legs: &[(OptionKind, f64)],
 ) -> Result<()> {
     let surface = check_quote_recovery(chain, change, legs)?;
@@ -172,10 +183,7 @@ fn check_quote_selection(
     chain: &OptionChain,
     quote_selection: QuoteSelection,
 ) -> Result<(Surface, usize)> {
-    let cfg = FitConfig {
-        quote_selection,
-        ..FitConfig::default()
-    };
+    let cfg = selection(quote_selection);
     let fit = unfold_with(chain, &cfg)?;
     let surface = &fit.surface;
     assert_eq!(surface.quote_selection(), quote_selection, "{name}");
@@ -187,7 +195,15 @@ fn check_quote_selection(
         .zip(surface.expiries())
         .map(|(input, expiry)| {
             assert_eq!(input.maturity, expiry.maturity());
-            count_qualifying_quotes(&input.quotes, expiry.forward(), quote_selection)
+            let cutoff = expiry.forward() * (1. - 1e-12);
+            input
+                .quotes
+                .iter()
+                .filter(|q| {
+                    q.has_bid_and_ask()
+                        && (quote_selection == All || (q.kind == Call) == (q.strike >= cutoff))
+                })
+                .count()
         })
         .sum();
     assert_eq!(
@@ -202,46 +218,16 @@ fn check_quote_selection(
     Ok((fit.surface, expected))
 }
 
-fn count_qualifying_quotes(quotes: &[Quote], forward: f64, selection: QuoteSelection) -> usize {
-    let cutoff = forward * (1.0 - 1e-12);
-    quotes
-        .iter()
-        .filter(|q| q.bid.is_some() && q.ask.is_some())
-        .filter(|q| {
-            selection == QuoteSelection::All
-                || match q.kind {
-                    Call => q.strike >= cutoff,
-                    Put => q.strike < cutoff,
-                }
-        })
-        .count()
-}
-
 #[test]
 fn low_inverse_call_does_not_displace_clean_neighbours() -> Result<()> {
     let clean = load_fixture("syn_crypto_inverse_pure");
-    let mut poisoned = clean.clone();
-    let target = poisoned.expiries[1]
-        .quotes
-        .iter_mut()
-        .find(|q| q.kind == Call && q.strike == 51_000.0)
-        .unwrap();
-    let tick = target.tick.unwrap_or(clean.tick);
-    let low = 0.55 * (target.bid.unwrap() + target.ask.unwrap()) / 2.0;
-    target.bid = Some(low - tick);
-    target.ask = Some(low + tick);
-
-    let fit = unfold(&poisoned)?;
-    assert!(fit.audit.as_ref().is_some_and(|a| a.passed));
-    let expiry = fit.surface.expiry(1).unwrap();
+    let poisoned = changed_chain(&clean, Some(Low), &[(Call, 51_000.)]);
+    let surface = audited_surface(&poisoned)?;
+    let expiry = surface.expiry(1).unwrap();
     for quote in &clean.expiries[1].quotes {
         let price = expiry.price(quote.kind, quote.strike)?;
         let tick = quote.tick.unwrap_or(clean.tick);
-        let range = quote.bid.unwrap() - tick..=quote.ask.unwrap() + tick;
-        assert!(
-            range.contains(&price),
-            "{quote:?}: {price} outside {range:?}"
-        );
+        assert_in_spread(quote, price, tick);
     }
     Ok(())
 }
@@ -270,14 +256,14 @@ fn an_isolated_high_inverse_quote_stays_local_across_expiries() -> Result<()> {
             let q = quotes.remove(i);
             let without = audited_surface(&removed)?;
             let tick = q.tick.unwrap_or(chain.tick);
-            let mid = 1.45 * (q.bid.unwrap() + q.ask.unwrap()) / 2.0 + 3.0 * tick;
             let mut raised = chain.clone();
-            raised.expiries[1].quotes[i].bid = Some(mid - tick);
-            raised.expiries[1].quotes[i].ask = Some(mid + tick);
+            let target = &mut raised.expiries[1].quotes[i];
+            poison_quote(target, chain.tick, High);
+            let bad_bid = target.bid.unwrap();
             let poisoned = audited_surface(&raised)?;
             let price = poisoned.expiry(1).unwrap().price(kind, strike)?;
-            assert!(price < mid - tick);
-            assert!((q.bid.unwrap() - tick..=q.ask.unwrap() + tick).contains(&price));
+            assert!(price < bad_bid);
+            assert_in_spread(&q, price, tick);
 
             // Score every untouched OTM contract, then just the affected expiry.
             let global = score_quotes(&poisoned, &removed, 0.0)?;
@@ -325,22 +311,20 @@ fn missing_american_calls_preserve_the_dividend_and_remaining_quotes() -> Result
     );
     assert!((first.maturity..second.maturity).contains(&dividend.estimated_time));
     for strike in [101.5, 104.9, 108.5] {
-        check_change(&chain, &clean, QuoteChange::Missing, &[(Call, strike)])?;
+        check_change(&chain, &clean, None, &[(Call, strike)])?;
     }
     Ok(())
 }
 
 #[test]
 fn bad_american_quotes_do_not_move_the_dividend_or_opposite_leg() -> Result<()> {
-    use QuoteChange::High;
-    use QuoteChange::Low;
     let chain = load_fixture("syn_american_discrete_div");
     let clean = audited_surface(&chain)?;
-    check_change(&chain, &clean, High, &[(Call, 101.5)])?;
-    check_change(&chain, &clean, Low, &[(Put, 98.1)])?;
-    check_change(&chain, &clean, High, &[(Put, 91.8), (Call, 104.9)])?;
+    check_change(&chain, &clean, Some(High), &[(Call, 101.5)])?;
+    check_change(&chain, &clean, Some(Low), &[(Put, 98.1)])?;
+    check_change(&chain, &clean, Some(High), &[(Put, 91.8), (Call, 104.9)])?;
     // Two calls bias parity in the same direction, so their errors cannot cancel.
-    let raised = changed_chain(&chain, High, &[(Call, 101.5), (Call, 108.5)]);
+    let raised = changed_chain(&chain, Some(High), &[(Call, 101.5), (Call, 108.5)]);
     check_carry(&chain, &clean, &audited_surface(&raised)?);
     Ok(())
 }
@@ -348,7 +332,7 @@ fn bad_american_quotes_do_not_move_the_dividend_or_opposite_leg() -> Result<()> 
 #[test]
 fn adjacent_high_american_calls_cannot_displace_their_neighbours() -> Result<()> {
     let chain = load_fixture("syn_american_discrete_div");
-    check_quote_recovery(&chain, QuoteChange::High, &[(Call, 101.5), (Call, 104.9)])?;
+    check_quote_recovery(&chain, Some(High), &[(Call, 101.5), (Call, 104.9)])?;
     Ok(())
 }
 
@@ -361,29 +345,21 @@ fn upfront_american_fit_ignores_only_deep_itm_prices() -> Result<()> {
     let response = |style, kind, k, quote_selection| -> Result<f64> {
         let price = |shift| {
             let bid = 5.65 + shift;
-            let quote = if kind == Call {
-                Quote::call
-            } else {
-                Quote::put
-            };
             let quotes = vec![
                 Quote::put(90., 0.69, 0.71),
                 Quote::call(100., atm - tick, atm + tick),
                 Quote::call(110., 0.94, 0.96),
-                quote(k, bid, bid + tick),
+                quote_side(kind, k, Some(bid), Some(bid + tick)),
             ];
             let mut expiry = ExpiryQuotes::new(0.25, quotes);
             expiry.public_forward = Some(100.);
             let spec = ContractSpec::linear_futures(American, style);
             let input = OptionChain::new(spec, tick, vec![expiry]);
-            let config = FitConfig {
-                quote_selection,
-                ..Default::default()
-            };
+            let config = selection(quote_selection);
             let fit = unfold_with(&input, &config)?;
-            assert!(fit.audit.unwrap().passed);
+            assert_audit_passed(&fit);
             let fitted = fit.surface.expiry(0).unwrap();
-            assert_abs_diff_eq!(fitted.price(Call, 100.)?, atm, epsilon = 2. * tick);
+            assert_close(fitted.price(Call, 100.)?, atm, 2. * tick);
             fitted.price(kind, k)
         };
         Ok(price(0.10)? - price(0.)?)
@@ -392,14 +368,14 @@ fn upfront_american_fit_ignores_only_deep_itm_prices() -> Result<()> {
         for style in [Upfront, FuturesStyle] {
             for strike in [near, deep] {
                 let movement = |selection| response(style, kind, strike, selection);
-                for selection in [QuoteSelection::All, QuoteSelection::ContractDefault] {
+                for selection in [All, ContractDefault] {
                     if style == Upfront && strike == deep {
                         assert_eq!(movement(selection)?, 0.);
                     } else {
-                        assert_abs_diff_eq!(movement(selection)?, 0.10, epsilon = tick);
+                        assert_close(movement(selection)?, 0.10, tick);
                     }
                 }
-                assert_eq!(movement(QuoteSelection::OtmOnly)?, 0.);
+                assert_eq!(movement(OtmOnly)?, 0.);
             }
         }
     }
@@ -410,10 +386,7 @@ fn upfront_american_fit_ignores_only_deep_itm_prices() -> Result<()> {
 fn lone_american_substitutes_must_respect_surviving_otm_quotes() -> Result<()> {
     let spec = ContractSpec::linear_futures(American, FuturesStyle);
     let fit_price = |quote_selection, kind, bid| -> Result<f64> {
-        let cfg = FitConfig {
-            quote_selection,
-            ..Default::default()
-        };
+        let cfg = selection(quote_selection);
         let quotes = match kind {
             Put => vec![
                 Quote::call(115.0, 1.0, 1.01),
@@ -433,23 +406,22 @@ fn lone_american_substitutes_must_respect_surviving_otm_quotes() -> Result<()> {
         expiry.public_forward = Some(100.0);
         let input = OptionChain::new(spec, 0.01, vec![expiry]);
         let fit = unfold_with(&input, &cfg)?;
-        assert!(fit.audit.unwrap().passed);
+        assert_audit_passed(&fit);
         let pricer = fit.surface.expiry(0).unwrap().pricer();
         for q in &input.expiries[0].quotes[..2] {
             let price = pricer.price(q.kind, q.strike)?;
-            let range = q.bid.unwrap() - input.tick..=q.ask.unwrap() + input.tick;
-            assert!(range.contains(&price), "{q:?} moved to {price}");
+            assert_in_spread(q, price, input.tick);
         }
         pricer.price(kind, target)
     };
-    for quote_selection in [QuoteSelection::All, QuoteSelection::ContractDefault] {
+    for quote_selection in [All, ContractDefault] {
         let price = |kind, bid| fit_price(quote_selection, kind, bid);
         // At zero rates the ITM side is worth its OTM opposite plus ten.
         for (kind, high) in [(Put, 13.50), (Call, 14.00)] {
             assert!(price(kind, 10.60)? > 10.61);
             assert!(price(kind, high)? < high);
-            assert_abs_diff_eq!(price(kind, 11.50)?, 11.505, epsilon = 0.015);
-            assert_abs_diff_eq!(price(kind, 11.75)?, 11.755, epsilon = 0.015);
+            assert_close(price(kind, 11.50)?, 11.505, 0.015);
+            assert_close(price(kind, 11.75)?, 11.755, 0.015);
         }
     }
     Ok(())
@@ -457,11 +429,9 @@ fn lone_american_substitutes_must_respect_surviving_otm_quotes() -> Result<()> {
 
 #[test]
 fn bad_european_quotes_do_not_shift_the_forward_or_nearby_prices() -> Result<()> {
-    use QuoteChange::High;
-    use QuoteChange::Low;
     let chain = load_fixture("ext_ultra_low_vol");
     let clean = audited_surface(&chain)?;
-    let check = |change, legs: &[_]| check_change(&chain, &clean, change, legs);
+    let check = |change, legs: &[_]| check_change(&chain, &clean, Some(change), legs);
     for strike in [1.0926, 1.0966] {
         check(Low, &[(Put, strike)])?;
     }
@@ -483,7 +453,7 @@ fn a_coarser_tick_limits_the_influence_of_a_conflicting_put() -> Result<()> {
     );
     let prices = |chain: &OptionChain| -> Result<Vec<f64>> {
         let fit = unfold(chain)?;
-        assert!(fit.audit.unwrap().passed);
+        assert_audit_passed(&fit);
         fit.surface
             .expiry(0)
             .unwrap()
@@ -562,13 +532,12 @@ fn wide_spread_does_not_hide_a_low_inner_ask() -> Result<()> {
         }
         let chain = european_futures_chain(forward, 1.0 / 16.0, quotes);
         let fit = unfold(&chain)?;
-        assert!(fit.audit.as_ref().is_some_and(|a| a.passed));
+        assert_audit_passed(&fit);
         let expiry = fit.surface.expiry(0).unwrap();
         assert!(expiry.price(kind, 100.0)? > low, "{kind:?}");
         for q in &chain.expiries[0].quotes[1..] {
             let price = expiry.price(kind, q.strike)?;
-            let range = q.bid.unwrap() - chain.tick..=q.ask.unwrap() + chain.tick;
-            assert!(range.contains(&price), "{q:?}: {price} outside {range:?}");
+            assert_in_spread(q, price, chain.tick);
         }
     }
     Ok(())
@@ -584,24 +553,22 @@ fn uneven_strikes_do_not_amplify_a_sub_tick_bid_into_an_outlier() -> Result<()> 
         Quote::call(105.0, 7.53, 7.54),
         Quote::call(106.0, 7.10, 7.11),
     ];
-    let fit = unfold(&european_futures_chain(100.0, 0.01, quotes[..3].to_vec()))?;
-    assert!(fit.audit.as_ref().is_some_and(|a| a.passed));
-    assert_eq!(fit.diagnostics.quote_fit.n_evaluated_quotes, 3);
-    assert_eq!(fit.diagnostics.quote_fit.within_one_tick_pct, 100.0);
-
-    let chain = european_futures_chain(100.0, 0.01, quotes.into());
-    let fit = unfold(&chain)?;
-    assert!(fit.audit.as_ref().is_some_and(|a| a.passed));
-    assert_eq!(fit.diagnostics.quote_fit.n_evaluated_quotes, 4);
-    assert!(fit.diagnostics.quote_fit.max_outside_ticks <= 2.0);
-
-    // Isolate screening from the cost of fitting the sharp bend at 105.
-    let mut cfg = FitConfig::default();
-    cfg.spline.density_smooth = 0.0;
-    let fit = unfold_with(&chain, &cfg)?;
-    assert!(fit.audit.as_ref().is_some_and(|a| a.passed));
-    assert_eq!(fit.diagnostics.quote_fit.n_evaluated_quotes, 4);
-    assert_eq!(fit.diagnostics.quote_fit.within_one_tick_pct, 100.0);
+    for (n, smooth) in [(3, true), (4, true), (4, false)] {
+        let chain = european_futures_chain(100., 0.01, quotes[..n].to_vec());
+        let mut cfg = FitConfig::default();
+        if !smooth {
+            cfg.spline.density_smooth = 0.;
+        }
+        let fit = unfold_with(&chain, &cfg)?;
+        assert_audit_passed(&fit);
+        let score = fit.diagnostics.quote_fit;
+        assert_eq!(score.n_evaluated_quotes, n);
+        if n == 4 && smooth {
+            assert!(score.max_outside_ticks <= 2.);
+        } else {
+            assert_eq!(score.within_one_tick_pct, 100.);
+        }
+    }
     Ok(())
 }
 
@@ -624,20 +591,16 @@ fn a_lone_low_quote_does_not_displace_the_opposite_side() -> Result<()> {
         ];
         let chain = european_futures_chain(100.0, 0.01, quotes);
         // Include the ATM put as well as the ATM call in this symmetric test.
-        let config = FitConfig {
-            quote_selection: QuoteSelection::All,
-            ..FitConfig::default()
-        };
+        let config = selection(All);
         let fit = unfold_with(&chain, &config)?;
-        assert!(fit.audit.as_ref().is_some_and(|a| a.passed));
+        assert_audit_passed(&fit);
         let expiry = fit.surface.expiry(0).unwrap();
         // Fitting the lone quote 20 ticks below the line forces a compromise
         // at the forward. Limit how far it can pull the rest of the curve.
         for q in &chain.expiries[0].quotes[1..] {
             let price = expiry.price(q.kind, q.strike)?;
             let tolerance = if q.strike == 100.0 { 12.0 } else { 6.0 } * chain.tick;
-            let range = q.bid.unwrap() - tolerance..=q.ask.unwrap() + tolerance;
-            assert!(range.contains(&price), "{q:?}: {price} outside {range:?}");
+            assert_in_spread(q, price, tolerance);
         }
     }
     Ok(())
@@ -646,10 +609,7 @@ fn a_lone_low_quote_does_not_displace_the_opposite_side() -> Result<()> {
 #[test]
 fn american_dividend_put_remains_in_the_fit() -> Result<()> {
     let chain = load_fixture("syn_american_discrete_div");
-    let config = FitConfig {
-        quote_selection: QuoteSelection::OtmOnly,
-        ..Default::default()
-    };
+    let config = selection(OtmOnly);
     let mut raised = chain.clone();
     let put = raised
         .expiries
@@ -663,7 +623,7 @@ fn american_dividend_put_remains_in_the_fit() -> Result<()> {
     *put.ask.as_mut().unwrap() += 0.10;
     let price = |input: &OptionChain| {
         let fit = unfold_with(input, &config)?;
-        assert!(fit.audit.unwrap().passed);
+        assert_audit_passed(&fit);
         let expiry = fit.surface.expiry_by_label("2028-06-16").unwrap();
         assert!(104.1 < expiry.forward());
         expiry.price(Put, 104.1)
@@ -703,11 +663,7 @@ fn american_futures_use_the_forward_for_immediate_exercise() -> Result<()> {
             for ((kind, k), price) in contracts.into_iter().zip(prices) {
                 assert!(price >= (f - k).abs());
                 assert_eq!(price, expiry.price(kind, k)?);
-                assert_abs_diff_eq!(
-                    normalized.price(kind, k / f)?,
-                    price / scale,
-                    epsilon = 1e-10
-                );
+                assert_close(normalized.price(kind, k / f)?, price / scale, 1e-10);
                 let european = expiry.european_price(kind, k)?;
                 let premium = expiry.early_exercise_premium(kind, k)?;
                 assert_eq!(price - european, premium);
@@ -733,8 +689,8 @@ fn one_sided_quotes_do_not_create_parity_pairs() {
         vec![ExpiryQuotes::new(
             0.25,
             vec![
-                Quote::ask_only(OptionKind::Call, 100.0, 2.5),
-                Quote::bid_only(OptionKind::Put, 100.0, 2.0),
+                Quote::ask_only(Call, 100.0, 2.5),
+                Quote::bid_only(Put, 100.0, 2.0),
             ],
         )],
     );
@@ -748,19 +704,10 @@ fn one_sided_quotes_do_not_create_parity_pairs() {
 #[test]
 fn one_sided_quotes_act_as_price_bounds_and_skip_scoring() -> Result<()> {
     let strike = 102.5;
-    let mut quotes = Vec::new();
-    for k in [90.0, 95.0, 100.0, 105.0, 110.0] {
-        let call = 100.0 * reference_call(k / 100.0, 0.01);
-        let put = call - (100.0 - k);
-        quotes.push(Quote::call(k, call - 0.05, call + 0.05));
-        quotes.push(Quote::put(k, put - 0.05, put + 0.05));
-    }
-    let two_sided = quotes.len();
-    let chain = OptionChain::new(
-        ContractSpec::linear_spot(European),
-        0.01,
-        vec![ExpiryQuotes::new(0.25, quotes)],
-    );
+    let strikes = [90., 95., 100., 105., 110.];
+    let book = european_expiry(0.25, 100., 0., 0.2, &strikes, 0.05, 0.);
+    let two_sided = book.quotes.len();
+    let chain = OptionChain::new(ContractSpec::linear_spot(European), 0.01, vec![book]);
     let price = |extra: Option<Quote>| -> Result<f64> {
         let mut input = chain.clone();
         input.expiries[0].quotes.extend(extra);
@@ -776,34 +723,28 @@ fn one_sided_quotes_act_as_price_bounds_and_skip_scoring() -> Result<()> {
     let baseline = price(None)?;
     let high = baseline + 5.0 * chain.tick;
     let low = baseline - 5.0 * chain.tick;
-    let bid = price(Some(Quote::bid_only(Call, strike, high)))?;
-    let ask = price(Some(Quote::ask_only(Call, strike, low)))?;
-    assert_abs_diff_ne!(bid, baseline, epsilon = chain.tick);
-    assert_abs_diff_ne!(ask, baseline, epsilon = chain.tick);
-    assert_abs_diff_eq!(bid, high, epsilon = chain.tick);
-    assert_abs_diff_eq!(ask, low, epsilon = chain.tick);
-
-    // Nonbinding quotes should leave the fit within a fraction of a tick.
-    for quote in [
-        Quote::bid_only(Call, strike, low),
-        Quote::ask_only(Call, strike, high),
+    for (make, target, passive) in [
+        (Quote::bid_only as fn(_, _, _) -> _, high, low),
+        (Quote::ask_only, low, high),
     ] {
-        assert_abs_diff_eq!(price(Some(quote))?, baseline, epsilon = 0.25 * chain.tick);
+        let moved = price(Some(make(Call, strike, target)))?;
+        assert_abs_diff_ne!(moved, baseline, epsilon = chain.tick);
+        assert_close(moved, target, chain.tick);
+        assert_close(
+            price(Some(make(Call, strike, passive)))?,
+            baseline,
+            0.25 * chain.tick,
+        );
     }
     Ok(())
 }
 
 #[test]
-fn quote_selection_rejects_all_for_inverse() {
+fn quote_selection_rejects_all_for_inverse() -> Result<()> {
     let chain = load_fixture("syn_crypto_inverse_pure");
-    let mut cfg = FitConfig {
-        quote_selection: QuoteSelection::OtmOnly,
-        ..FitConfig::default()
-    };
-    unfold_with(&chain, &cfg).unwrap();
-    cfg.quote_selection = QuoteSelection::All;
-    let err = unfold_with(&chain, &cfg).unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    unfold_with(&chain, &selection(OtmOnly))?;
+    assert_invalid_query(unfold_with(&chain, &selection(All)));
+    Ok(())
 }
 
 #[test]
@@ -827,10 +768,7 @@ fn quote_selection_controls_whether_an_itm_call_moves_the_fit() -> Result<()> {
     };
     let shift = 0.25;
     let price_change = |quote_selection| -> Result<f64> {
-        let cfg = FitConfig {
-            quote_selection,
-            ..FitConfig::default()
-        };
+        let cfg = selection(quote_selection);
         let before = unfold_with(&chain(0.0), &cfg)?.surface;
         let after = unfold_with(&chain(shift), &cfg)?.surface;
         let a = before.expiry(0).unwrap();
@@ -840,8 +778,8 @@ fn quote_selection_controls_whether_an_itm_call_moves_the_fit() -> Result<()> {
         assert_eq!(a.discount_factor().unwrap(), b.discount_factor().unwrap());
         Ok(b.european_price(Call, 95.0)? - a.european_price(Call, 95.0)?)
     };
-    assert_eq!(price_change(QuoteSelection::OtmOnly)?, 0.0);
-    assert!(price_change(QuoteSelection::All)? > shift / 2.0);
+    assert_eq!(price_change(OtmOnly)?, 0.0);
+    assert!(price_change(All)? > shift / 2.0);
     Ok(())
 }
 
@@ -854,8 +792,8 @@ fn quote_selection_preserves_european_carry_and_drives_evaluation() -> Result<()
         "ext_limit_up_fut",
     ] {
         let chain = load_fixture(name);
-        let (all, n_all) = check_quote_selection(name, &chain, QuoteSelection::All)?;
-        let (otm, n_otm) = check_quote_selection(name, &chain, QuoteSelection::OtmOnly)?;
+        let (all, n_all) = check_quote_selection(name, &chain, All)?;
+        let (otm, n_otm) = check_quote_selection(name, &chain, OtmOnly)?;
         assert!(n_otm > 0 && n_otm < n_all, "{name}");
         // Only American contracts feed the fitted exercise premiums back into carry.
         if chain.spec.exercise() == European {
@@ -866,7 +804,6 @@ fn quote_selection_preserves_european_carry_and_drives_evaluation() -> Result<()
                 "{name}"
             );
         }
-        println!("{name} evaluated quotes: All={n_all}, OtmOnly={n_otm}");
     }
     Ok(())
 }

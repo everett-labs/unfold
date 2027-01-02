@@ -14,6 +14,8 @@
 
 //! Input expiry index attribution on validation, carry and solver failures.
 
+use std::array;
+
 use unfold_core::ContractSpec;
 use unfold_core::ErrorKind;
 use unfold_core::ExerciseStyle;
@@ -44,6 +46,15 @@ fn futures() -> OptionChain {
     )
 }
 
+fn unnamed_futures() -> OptionChain {
+    let mut chain = futures();
+    chain.expiries.drain(1..3);
+    for expiry in &mut chain.expiries {
+        expiry.delivery = None;
+    }
+    chain
+}
+
 fn check_recovery(mut chain: OptionChain, config: &FitConfig, kind: ErrorKind, expected: &[usize]) {
     let err = unfold_with(&chain, config).expect_err("fit should fail");
     assert_eq!(err.kind(), kind, "{err:?}");
@@ -57,19 +68,6 @@ fn check_recovery(mut chain: OptionChain, config: &FitConfig, kind: ErrorKind, e
 #[test]
 fn validation_identifies_original_rows_and_both_sides_of_conflicts() {
     let mut chain = futures();
-    chain.expiries[1].quotes[0].strike = 0.;
-    check_recovery(chain, &FitConfig::default(), ErrorKind::InvalidInput, &[1]);
-
-    let mut chain = futures();
-    chain.expiries[2].maturity = 1. - f64::EPSILON;
-    check_recovery(
-        chain,
-        &FitConfig::default(),
-        ErrorKind::InvalidInput,
-        &[0, 2],
-    );
-
-    let mut chain = futures();
     chain.expiries[0].label = Some("same".into());
     chain.expiries[3].label = Some("same".into());
     assert_eq!(chain.validate().unwrap_err().expiry_indices(), &[0, 3]);
@@ -78,28 +76,34 @@ fn validation_identifies_original_rows_and_both_sides_of_conflicts() {
 }
 
 #[test]
-fn missing_forward_and_missing_midpoints_identify_only_the_affected_delivery() {
-    let mut chain = futures();
+fn recovery_identifies_only_affected_rows_or_deliveries() {
+    use ErrorKind::InsufficientQuotes;
+    use ErrorKind::InvalidInput;
+    let [
+        mut strike,
+        mut maturity,
+        mut forwards,
+        mut midpoints,
+        mut width,
+    ] = array::from_fn(|_| futures());
+    strike.expiries[1].quotes[0].strike = 0.;
+    maturity.expiries[2].maturity = 1. - f64::EPSILON;
+    let ask_only = vec![Quote::ask_only(Call, 100., 5.)];
     for i in [0, 2] {
-        chain.expiries[i].public_forward = None;
+        forwards.expiries[i].public_forward = None;
+        midpoints.expiries[i + 1].quotes.clone_from(&ask_only);
     }
-    check_recovery(
-        chain,
-        &FitConfig::default(),
-        ErrorKind::InsufficientQuotes,
-        &[0, 2],
-    );
-
-    let mut chain = futures();
-    for i in [1, 3] {
-        chain.expiries[i].quotes = vec![Quote::ask_only(Call, 100., 5.)];
+    width.expiries[0].maturity = 1e6;
+    width.expiries[0].quotes = ask_only;
+    for (chain, kind, rows) in [
+        (strike, InvalidInput, &[1][..]),
+        (maturity, InvalidInput, &[0, 2]),
+        (forwards, InsufficientQuotes, &[0, 2]),
+        (midpoints, InsufficientQuotes, &[1, 3]),
+        (width, InvalidInput, &[0]),
+    ] {
+        check_recovery(chain, &FitConfig::default(), kind, rows);
     }
-    check_recovery(
-        chain,
-        &FitConfig::default(),
-        ErrorKind::InsufficientQuotes,
-        &[1, 3],
-    );
 }
 
 #[test]
@@ -123,11 +127,7 @@ fn impossible_pair_leaves_the_other_expiry_on_the_same_delivery_usable() {
 
 #[test]
 fn nonfinite_spline_program_data_follows_the_bad_quote_in_either_input_order() {
-    let mut chain = futures();
-    chain.expiries.drain(1..3);
-    for expiry in &mut chain.expiries {
-        expiry.delivery = None;
-    }
+    let mut chain = unnamed_futures();
     chain.expiries[0].quotes[0].tick = Some(1e-307);
     let config = FitConfig::default();
     check_recovery(chain.clone(), &config, ErrorKind::SolverFailure, &[0]);
@@ -137,11 +137,7 @@ fn nonfinite_spline_program_data_follows_the_bad_quote_in_either_input_order() {
 
 #[test]
 fn unnamed_future_reports_the_same_input_position_in_the_cause_and_indices() {
-    let mut chain = futures();
-    chain.expiries.drain(1..3);
-    for expiry in &mut chain.expiries {
-        expiry.delivery = None;
-    }
+    let mut chain = unnamed_futures();
     chain.expiries[0].public_forward = None;
 
     let err = unfold(&chain).expect_err("the longer future lacks a forward");
@@ -150,16 +146,6 @@ fn unnamed_future_reports_the_same_input_position_in_the_cause_and_indices() {
     let causes = format!("{err:?}");
     assert!(causes.contains("expiry 0"), "{causes}");
     assert!(!causes.contains("expiry 1"), "{causes}");
-}
-
-#[test]
-fn invalid_extrapolated_width_identifies_only_the_outlying_expiry() {
-    let mut chain = futures();
-    // Extrapolating the short expiry's volatility to a much later,
-    // one-sided expiry puts only that width outside the usable range.
-    chain.expiries[0].maturity = 1e6;
-    chain.expiries[0].quotes = vec![Quote::ask_only(Call, 100., 5.)];
-    check_recovery(chain, &FitConfig::default(), ErrorKind::InvalidInput, &[0]);
 }
 
 #[test]

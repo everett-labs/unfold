@@ -18,9 +18,9 @@ use unfold_core::ContractSpec;
 use unfold_core::ExerciseStyle::American;
 use unfold_core::ExpiryQuotes;
 use unfold_core::OptionChain;
+use unfold_core::OptionKind;
 use unfold_core::OptionKind::Call;
 use unfold_core::OptionKind::Put;
-use unfold_core::Quote;
 
 pub const RATE: f64 = 0.04;
 pub const DT: f64 = 1. / 800.;
@@ -62,19 +62,38 @@ pub fn spot_book_with_strikes<I: IntoIterator<Item = f64>>(
     forward_rate: impl Fn(f64, f64) -> f64,
     strikes: impl Fn(f64) -> I,
 ) -> OptionChain {
+    spot_book_with_escrow(
+        steps,
+        payments,
+        yield_rate,
+        forward_rate,
+        strikes,
+        |factor, count| factor.powi(count as i32),
+    )
+}
+
+/// Compound each escrowed payment at its interval rate. The compounding order
+/// matters when reproducing quotes from trees that discount one step at a time.
+pub fn spot_book_with_escrow<I: IntoIterator<Item = f64>>(
+    steps: &[usize],
+    payments: &[(usize, f64)],
+    yield_rate: f64,
+    forward_rate: impl Fn(f64, f64) -> f64,
+    strikes: impl Fn(f64) -> I,
+    compound: impl Fn(f64, usize) -> f64,
+) -> OptionChain {
     let expiry = |&steps: &usize| {
         let subdivisions = 400_usize.div_ceil(steps);
         let n = steps * subdivisions;
         let dt = DT / subdivisions as f64;
         let up = (0.20 * dt.sqrt()).exp();
         let rate = |i: usize, j: usize| forward_rate(i as f64 * dt, j as f64 * dt);
-        let rollback = (0..n)
+        let rates = (0..n)
             .map(|i| {
                 let r = rate(i, i + 1);
                 let p = (((r - yield_rate) * dt).exp() - up.recip()) / (up - up.recip());
                 ((-r * dt).exp(), p)
             })
-            .chain([(0., 0.)]) // No continuation value at expiry.
             .collect::<Vec<_>>();
         let cash = |i: usize| {
             payments
@@ -85,7 +104,7 @@ pub fn spot_book_with_strikes<I: IntoIterator<Item = f64>>(
                     if i == end {
                         amount
                     } else {
-                        amount * (-rate(i, end) * dt).exp().powi((end - i) as i32)
+                        amount * compound((-rate(i, end) * dt).exp(), end - i)
                     }
                 })
                 .sum::<f64>()
@@ -94,20 +113,12 @@ pub fn spot_book_with_strikes<I: IntoIterator<Item = f64>>(
 
         let mut quotes = vec![];
         for k in strikes(steps as f64 * DT) {
-            for (kind, sign) in [(Call, 1.), (Put, -1.)] {
-                let mut values = vec![0.; n + 2];
-                for (i, &(discount, p)) in rollback.iter().enumerate().rev() {
-                    let mut node = initial * up.powi(-(i as i32));
-                    let escrow = cash(i + usize::from(kind == Put));
-                    for j in 0..=i {
-                        let hold = discount * ((1. - p) * values[j] + p * values[j + 1]);
-                        values[j] = hold.max(sign * (node + escrow - k));
-                        node *= up * up;
-                    }
-                }
-                let mut quote = Quote::ask_only(kind, k, values[0] + 0.005);
-                quote.bid = (values[0] > 0.005).then_some(values[0] - 0.005);
-                quotes.push(quote);
+            for kind in [Call, Put] {
+                let mid = rollback(kind, k, initial, up, n, |i| {
+                    let (d, p) = rates.get(i).copied().unwrap_or_default();
+                    (d, p, cash(i + usize::from(kind == Put)))
+                });
+                quotes.push(crate::quote_mid(kind, k, mid, 0.005, 0.));
             }
         }
         ExpiryQuotes::new(steps as f64 * DT, quotes)
@@ -117,4 +128,48 @@ pub fn spot_book_with_strikes<I: IntoIterator<Item = f64>>(
         0.01,
         steps.iter().map(expiry).collect(),
     )
+}
+
+/// Discount, risk-neutral up probability and escrowed cash at each level.
+/// Calls may exercise before a payment and puts immediately after it.
+pub fn rollback(
+    kind: OptionKind,
+    strike: f64,
+    initial: f64,
+    up: f64,
+    steps: usize,
+    level: impl Fn(usize) -> (f64, f64, f64),
+) -> f64 {
+    rollback_from(
+        kind,
+        strike,
+        up,
+        steps,
+        |i| initial * up.powi(-(i as i32)),
+        level,
+    )
+}
+
+/// Specify the lowest stock node at each level to preserve the tree's
+/// rounding convention (powers of the down factor or inverse powers of up).
+pub fn rollback_from(
+    kind: OptionKind,
+    strike: f64,
+    up: f64,
+    steps: usize,
+    lowest: impl Fn(usize) -> f64,
+    level: impl Fn(usize) -> (f64, f64, f64),
+) -> f64 {
+    let sign = if kind == Call { 1. } else { -1. };
+    let mut values = vec![0.; steps + 2];
+    for i in (0..=steps).rev() {
+        let (discount, p, cash) = level(i);
+        let mut node = lowest(i);
+        for j in 0..=i {
+            let hold = discount * ((1. - p) * values[j] + p * values[j + 1]);
+            values[j] = hold.max(sign * (node + cash - strike));
+            node *= up * up;
+        }
+    }
+    values[0]
 }

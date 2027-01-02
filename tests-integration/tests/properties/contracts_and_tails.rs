@@ -18,24 +18,24 @@ use std::ops::Bound::Excluded;
 use std::ops::Bound::Unbounded;
 
 use serde_json::json;
+use tests_integration::american_futures_expiry;
 use tests_integration::harness::Rng;
 use tests_integration::harness::Stream;
 use tests_integration::harness::SynthParams;
 use tests_integration::harness::assert_confidence;
-use tests_integration::harness::black76;
-use tests_integration::harness::build_synthetic_chain;
+use tests_integration::harness::build_deterministic_chain;
 use tests_integration::harness::checked;
-use tests_integration::reference_american_futures;
+use tests_integration::snapshot::linear;
+use tests_integration::snapshot::restore;
+use tests_integration::snapshot::rows;
+use tests_integration::snapshot::triangle_pair;
 use unfold_core::ContractSpec;
 use unfold_core::DeclaredDividend;
 use unfold_core::Distribution;
 use unfold_core::ErrorKind;
 use unfold_core::ExerciseStyle::American;
 use unfold_core::ExerciseStyle::European;
-use unfold_core::ExpiryQuotes;
 use unfold_core::OptionChain;
-use unfold_core::OptionKind::Call;
-use unfold_core::OptionKind::Put;
 use unfold_core::PremiumStyle::FuturesStyle;
 use unfold_core::PremiumStyle::Upfront;
 use unfold_core::Quote;
@@ -64,26 +64,9 @@ fn same_delivery_american_futures_preserve_shared_carry_and_calendar() {
                 .map(|(j, t)| {
                     let f = forwards[j % 2];
                     let v = if j % 2 == 0 { vol } else { vol + bump };
-                    let mut row = ExpiryQuotes::new(t, vec![]);
-                    row.delivery = Some(["A", "B"][j % 2].into());
-                    row.public_forward = Some(f);
-                    for n in -4..=4 {
-                        let k = f + (2. * f64::from(n) + if j >= 2 { shift } else { 0. });
-                        for kind in [Call, Put] {
-                            let mid = if style == FuturesStyle {
-                                black76(kind, f, k, 1., v * t.sqrt())
-                            } else {
-                                reference_american_futures(kind, f, k, rate, v, t / 160., 160)
-                            };
-                            let quote = if kind == Call {
-                                Quote::call
-                            } else {
-                                Quote::put
-                            };
-                            row.quotes.push(quote(k, mid - 0.02, mid + 0.02));
-                        }
-                    }
-                    row
+                    let upfront = (style == Upfront).then_some((rate, 160));
+                    let offset = if j >= 2 { shift } else { 0. };
+                    american_futures_expiry(["A", "B"][j % 2], t, f, v, upfront, offset)
                 })
                 .collect();
             OptionChain::new(spec, 0.01, rows)
@@ -176,7 +159,7 @@ fn confidence_and_error_attribution_preserve_ordering_and_invariants() {
         params.base_vol = rng.range_f64(0.2, 0.32);
         params.n_strikes = 21;
         params.tick = 0.005;
-        let mut chain = build_synthetic_chain(&params, &mut rng).chain;
+        let mut chain = build_deterministic_chain(&params).chain;
         let mut stale = None;
         match i % 3 {
             0 => {
@@ -235,7 +218,7 @@ fn confidence_and_error_attribution_preserve_ordering_and_invariants() {
         );
         futures.deliveries = vec![None; 4];
         futures.delivery_forwards = vec![100.; 4];
-        let mut chain = build_synthetic_chain(&futures, &mut rng).chain;
+        let mut chain = build_deterministic_chain(&futures).chain;
         let index = permute(&mut chain, target, &mut rng, &ctx);
         chain.expiries[index].public_forward = None;
         chain.expiries[index].quotes = vec![Quote::call(100., 4., 4.1)];
@@ -252,8 +235,10 @@ fn confidence_and_error_attribution_preserve_ordering_and_invariants() {
 fn nested_surface(rng: &mut Rng, singular: bool, ctx: &str) -> (Surface, Vec<f64>) {
     let f = rng.range_f64(40., 180.);
     let mut knots = Vec::new();
-    let mut rows = Vec::new();
-    for late in [false, true] {
+    let (mut wire, _) = triangle_pair();
+    wire["spot"] = json!(f);
+    for (i, row) in rows(&mut wire).iter_mut().enumerate() {
+        let late = i == 1;
         let (left, a, peak, right, alpha, lambda) = if late {
             (
                 0.2,
@@ -290,27 +275,16 @@ fn nested_surface(rng: &mut Rng, singular: bool, ctx: &str) -> (Surface, Vec<f64
             0.,
             0.,
         ];
-        rows.push(json!({
-            "maturity": if late {1.} else {0.5}, "quote_selection":"all",
-            "forward":f,"prepaid_forward":f,"discount_factor":1.,"dividend_pv_step":0.,
-            "carry_source":{"kind":"joint_fit","parity_pairs":3},
-            "width":if late {0.3} else {0.2}, "breakpoints":grid,
-            "controls":controls.map(|c| c+lift),
-            "left_tail_alpha":alpha,"right_tail_lambda":lambda,"left_tail_put":lift
-        }));
+        linear(row, f, 1.);
+        row.as_object_mut().unwrap().remove("quoted_strike_range");
+        row["width"] = json!(if late { 0.3 } else { 0.2 });
+        row["breakpoints"] = json!(grid);
+        row["controls"] = json!(controls.map(|c| c + lift));
+        row["left_tail_alpha"] = json!(alpha);
+        row["right_tail_lambda"] = json!(lambda);
+        row["left_tail_put"] = json!(lift);
     }
-    let wire = json!({
-        "version":1, "spot":f,"default_min_tree_steps":75,"solver_tol":1e-8,
-        "spec":{"exercise":"european","premium_style":"upfront","settlement":"linear","underlying":"spot"},
-        "expiries":rows
-    });
-    (
-        checked(
-            Surface::from_snapshot(checked(serde_json::from_value(wire), ctx)),
-            ctx,
-        ),
-        knots,
-    )
+    (checked(restore(&wire), ctx), knots)
 }
 
 fn check_peak(d: Distribution<'_>, f: f64, knots: &[f64], log: bool, ctx: &str) {

@@ -14,6 +14,8 @@
 
 //! Nonnegative European wing premiums under short maturities and coarse ticks.
 
+use tests_integration::harness::SynthParams;
+use tests_integration::quote_mid;
 use tests_integration::reference_call;
 use unfold_core::ContractSpec;
 use unfold_core::ExerciseStyle::European;
@@ -45,17 +47,14 @@ fn assert_safe_wings(chain: &OptionChain, config: &FitConfig) -> unfold_core::Re
 }
 
 fn rounded_pair(strike: f64, call: f64, put: f64, tick: f64) -> [Quote; 2] {
-    let spread = 1.5 * tick;
-    [(Call, call), (Put, put)].map(|(kind, mid)| {
-        let ask = ((mid + spread) / tick).ceil() * tick;
-        let mut quote = Quote::ask_only(kind, strike, ask);
-        quote.bid = (mid >= tick * 0.5).then_some(((mid - spread) / tick).floor().max(1.) * tick);
-        quote
-    })
+    let mut params = SynthParams::new(ContractSpec::default(), vec![]);
+    params.tick = tick;
+    params.rel_half_spread = 0.;
+    [(Call, call), (Put, put)].map(|(kind, mid)| params.quote(kind, strike, mid, true, None))
 }
 
 #[test]
-fn short_dated_european_wings_pass_audit_and_snapshot_restore() -> unfold_core::Result<()> {
+fn short_dated_european_wings_pass_audit_and_snapshot_restore() {
     // After the forward drops by 15, most calls above it have only an ask.
     let expiries = [(34.0, 960.0), (103.0, 945.0), (183.0, 945.0)].map(|(minutes, forward)| {
         let time = minutes / (365.0 * 24.0 * 60.0);
@@ -69,7 +68,7 @@ fn short_dated_european_wings_pass_audit_and_snapshot_restore() -> unfold_core::
         ExpiryQuotes::new(time, quotes)
     });
     let chain = OptionChain::new(ContractSpec::linear_spot(European), 1.0, expiries.into());
-    assert_safe_wings(&chain, &FitConfig::default())
+    assert_safe_wings(&chain, &FitConfig::default()).unwrap();
 }
 
 fn wide_expiry(time: f64, vol: f64, scale: f64, tick: f64) -> ExpiryQuotes {
@@ -96,9 +95,7 @@ fn coarse_futures_ticks_preserve_wing_prices_across_tail_powers() -> unfold_core
             let call = reference_call(x, 0.8 * 0.8 * time);
             let put = call - (1.0 - x);
             for (kind, mid) in [(Call, call * 100.0), (Put, put * 100.0)] {
-                let mut quote = Quote::ask_only(kind, 100.0 * x, mid + half_spread);
-                quote.bid = (mid > half_spread).then_some(mid - half_spread);
-                quotes.push(quote);
+                quotes.push(quote_mid(kind, 100. * x, mid, half_spread, 0.));
             }
         }
         let mut expiry = ExpiryQuotes::new(time, quotes);

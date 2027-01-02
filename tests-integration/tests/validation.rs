@@ -16,9 +16,10 @@
 
 use std::time::Duration;
 
-use approx::abs_diff_eq;
-use approx::assert_abs_diff_eq;
+use tests_integration::assert_close;
+use tests_integration::assert_invalid_query;
 use tests_integration::assert_same_fit;
+use tests_integration::european_expiry;
 use tests_integration::european_futures_chain;
 use tests_integration::load_fixture;
 use tests_integration::reference_call;
@@ -52,81 +53,6 @@ use unfold_core::score_quotes;
 use unfold_core::unfold;
 use unfold_core::unfold_with;
 
-fn assert_invalid_config(cfg: &FitConfig, field: &str) {
-    let err = cfg.validate().expect_err(field);
-    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{field}: {err}");
-}
-
-fn check_float(field: &str, get: fn(&mut FitConfig) -> &mut f64, zero_allowed: bool) {
-    let mut cfg = FitConfig::default();
-    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
-        *get(&mut cfg) = value;
-        assert_invalid_config(&cfg, field);
-    }
-    *get(&mut cfg) = 0.0;
-    if zero_allowed {
-        cfg.validate().expect(field);
-    } else {
-        assert_invalid_config(&cfg, field);
-    }
-}
-
-#[test]
-fn fixture_bid_ask_prices_survive_import() {
-    let mut total = 0;
-    let mut ask_only = 0;
-    for (name, rows, missing_bids) in [
-        ("ext_5min_0dte", 174, 5),
-        ("ext_bimodal_event", 148, 3),
-        ("ext_crash_250iv", 193, 64),
-        ("ext_limit_up_fut", 138, 0),
-        ("ext_short_squeeze", 181, 7),
-        ("ext_ultra_low_vol", 173, 15),
-        ("syn_american_discrete_div", 227, 5),
-        ("syn_crypto_inverse_pure", 122, 0),
-        ("syn_dirty_parity_and_poison", 34, 7),
-        ("syn_futures_style_margin", 125, 2),
-    ] {
-        let chain = load_fixture(name);
-        let quotes: Vec<_> = chain.expiries.iter().flat_map(|e| &e.quotes).collect();
-        assert_eq!(quotes.len(), rows, "{name}");
-        assert!(quotes.iter().all(|q| q.ask.is_some()), "{name}");
-        let missing = quotes.iter().filter(|r| r.bid.is_none()).count();
-        assert_eq!(missing, missing_bids, "{name}");
-        total += quotes.len();
-        ask_only += missing;
-    }
-    println!("Imported {total} quotes, {ask_only} ask-only");
-}
-
-#[test]
-fn reversed_expiries_preserve_forwards_and_prices() -> Result<()> {
-    let mut chain = load_fixture("syn_american_discrete_div");
-    let base = unfold(&chain)?.surface;
-    chain.expiries.reverse();
-    let reversed = unfold(&chain)?.surface;
-    assert!(reversed.maturities().windows(2).all(|t| t[0] < t[1]));
-    assert_eq!(base.maturities(), reversed.maturities());
-    assert_eq!(base.carry().labels(), reversed.carry().labels());
-    let mut max_diff = 0.0_f64;
-    for (j, (a, b)) in base.expiries().zip(reversed.expiries()).enumerate() {
-        let f = a.forward();
-        assert!(abs_diff_eq!(f, b.forward(), epsilon = 1e-6), "expiry {j}");
-        for k in [0.9 * f, f, 1.1 * f] {
-            let original = a.european_price(Call, k)?;
-            let reordered = b.european_price(Call, k)?;
-            assert!(
-                abs_diff_eq!(original, reordered, epsilon = 0.01 * chain.tick),
-                "expiry {j}, K={k}, original={original}, reordered={reordered}"
-            );
-            max_diff = max_diff.max((original - reordered).abs());
-        }
-    }
-    assert_eq!(max_diff, 0.0);
-    println!("Reversed expiries, max price change = {max_diff:.3e}");
-    Ok(())
-}
-
 #[test]
 fn diagnostics_match_quote_evaluation_and_skip_unused_stages() -> Result<()> {
     let chain = load_fixture("ext_bimodal_event");
@@ -135,6 +61,7 @@ fn diagnostics_match_quote_evaluation_and_skip_unused_stages() -> Result<()> {
         ..FitConfig::default()
     };
     let fit = unfold_with(&chain, &cfg)?;
+    assert!(fit.audit.is_none());
     let d = &fit.diagnostics;
     assert_eq!(d.quote_fit, score_quotes(&fit.surface, &chain, 1e-4)?);
     assert_eq!(d.american_iterations, 0);
@@ -158,6 +85,17 @@ fn diagnostics_match_quote_evaluation_and_skip_unused_stages() -> Result<()> {
 
 #[test]
 fn timing_json_uses_fractional_milliseconds() {
+    for (status, name) in [
+        (SolverStatus::Solved, "Solved"),
+        (SolverStatus::AlmostSolved, "AlmostSolved"),
+    ] {
+        let wire = serde_json::to_value(status).unwrap();
+        assert_eq!(wire, name);
+        assert_eq!(
+            serde_json::from_value::<SolverStatus>(wire).unwrap(),
+            status
+        );
+    }
     let timing = Timing {
         total: Duration::from_nanos(1_234_567_890),
         prepare: Duration::from_nanos(1),
@@ -188,21 +126,6 @@ fn timing_json_uses_fractional_milliseconds() {
 }
 
 #[test]
-fn solver_status_preserves_json_names() {
-    for (status, name) in [
-        (SolverStatus::Solved, "Solved"),
-        (SolverStatus::AlmostSolved, "AlmostSolved"),
-    ] {
-        let encoded = serde_json::to_value(status).expect("encode solver status");
-        assert_eq!(encoded, name);
-        assert_eq!(
-            serde_json::from_value::<SolverStatus>(encoded).expect("decode solver status"),
-            status
-        );
-    }
-}
-
-#[test]
 fn mixed_ticks_in_quote_fit() -> Result<()> {
     let mut chain = load_fixture("ext_bimodal_event");
     let surface = unfold(&chain)?.surface;
@@ -219,65 +142,94 @@ fn mixed_ticks_in_quote_fit() -> Result<()> {
     let metrics = score_quotes(&surface, &chain, 0.0)?;
     assert_eq!(metrics.n_evaluated_quotes, 2);
     assert_eq!(metrics.within_one_tick_pct, 50.0);
-    assert_abs_diff_eq!(metrics.mean_outside_ticks, 1.2, epsilon = 1e-10);
-    assert_abs_diff_eq!(metrics.max_outside_ticks, 2.0, epsilon = 1e-10);
+    assert_close(metrics.mean_outside_ticks, 1.2, 1e-10);
+    assert_close(metrics.max_outside_ticks, 2.0, 1e-10);
     Ok(())
 }
 
 #[test]
-fn validation_rejects_malformed_inputs_and_configs() {
-    let base = load_fixture("syn_american_discrete_div");
-
-    // A zero tree size must return InvalidInput instead of panicking.
-    let mut cfg = FitConfig::default();
-    cfg.american.min_tree_steps = 0;
-    let err = unfold_with(&base, &cfg).unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::InvalidInput);
-
-    // Non-positive tail parameters must return InvalidInput
-    let mut cfg = FitConfig::default();
-    cfg.spline.right_tail_lambda = Some(0.0);
-    let err = unfold_with(&base, &cfg).unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::InvalidInput);
-
-    let mut cfg = FitConfig::default();
-    cfg.spline.left_tail_alpha = Some(1.0);
-    let err = unfold_with(&base, &cfg).unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::InvalidInput);
-}
-
-#[test]
-fn spline_config_validates_bounds() {
-    check_float(
-        "spline.noise_floor_vp",
-        |c| &mut c.spline.noise_floor_vp,
-        true,
+fn config_counts_and_tolerances_validate_bounds() {
+    type CountField = fn(&mut FitConfig) -> &mut usize;
+    type FloatField = fn(&mut FitConfig) -> &mut f64;
+    let chain = load_fixture("syn_american_discrete_div");
+    let valid = FitConfig::default();
+    valid.validate().unwrap();
+    assert!(!valid.carry.allow_negative_rates && valid.run_audit);
+    assert_eq!(valid.carry.max_rate, 0.15);
+    assert_eq!(valid.american.tolerance_ticks, 0.1);
+    assert_eq!(
+        (
+            valid.american.max_iterations,
+            valid.american.min_tree_steps,
+            valid.spline.max_intervals
+        ),
+        (60, 75, 48)
     );
-    check_float("spline.tenor_smooth", |c| &mut c.spline.tenor_smooth, true);
-    check_float(
-        "spline.density_smooth",
-        |c| &mut c.spline.density_smooth,
-        true,
-    );
-    check_float(
-        "spline.anchor_weight",
-        |c| &mut c.spline.anchor_weight,
-        true,
-    );
-    check_float("spline.solver_tol", |c| &mut c.spline.solver_tol, false);
 
-    let mut cfg = FitConfig::default();
-    cfg.spline.left_tail_alpha = Some(1.0 + f64::EPSILON);
+    let fields: [(FloatField, bool); 7] = [
+        (|c| &mut c.spline.noise_floor_vp, true),
+        (|c| &mut c.spline.tenor_smooth, true),
+        (|c| &mut c.spline.density_smooth, true),
+        (|c| &mut c.spline.anchor_weight, true),
+        (|c| &mut c.spline.solver_tol, false),
+        (|c| &mut c.american.tolerance_ticks, false),
+        (|c| &mut c.carry.max_rate, false),
+    ];
+    for (field, zero_allowed) in fields {
+        let mut cfg = valid.clone();
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1., 0.] {
+            *field(&mut cfg) = value;
+            if zero_allowed && value == 0. {
+                cfg.validate().unwrap();
+            } else {
+                assert_invalid_query(cfg.validate());
+            }
+        }
+    }
+    let mut cfg = valid;
+    cfg.spline.left_tail_alpha = Some(1. + f64::EPSILON);
     cfg.spline.right_tail_lambda = Some(0.5);
     cfg.spline.max_cal_refinements = 0;
     cfg.validate().unwrap();
     for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         cfg.spline.left_tail_alpha = Some(value);
-        assert_invalid_config(&cfg, "spline.left_tail_alpha");
+        assert_invalid_query(cfg.validate());
         cfg.spline.left_tail_alpha = None;
         cfg.spline.right_tail_lambda = Some(value);
-        assert_invalid_config(&cfg, "spline.right_tail_lambda");
+        assert_invalid_query(cfg.validate());
         cfg.spline.right_tail_lambda = None;
+    }
+    cfg.american.max_iterations = 1;
+    cfg.american.min_tree_steps = 2;
+    cfg.spline.max_intervals = 8;
+    cfg.american.tolerance_ticks = f64::MIN_POSITIVE;
+    cfg.validate().unwrap();
+    let counts: [(CountField, &[usize]); 3] = [
+        (|c| &mut c.american.max_iterations, &[0, usize::MAX]),
+        (|c| &mut c.american.min_tree_steps, &[1, 4097, usize::MAX]),
+        (|c| &mut c.spline.max_intervals, &[7, 4097, usize::MAX]),
+    ];
+    for (field, bad) in counts {
+        for &value in bad {
+            let mut changed = cfg.clone();
+            *field(&mut changed) = value;
+            assert_invalid_query(changed.validate());
+        }
+    }
+    cfg.american.min_tree_steps = 4096;
+    cfg.validate().unwrap();
+    cfg.american.min_tree_steps = 2;
+    cfg.spline.max_intervals = 4096;
+    cfg.validate().unwrap();
+    let overrides: [fn(&mut FitConfig); 3] = [
+        |c| c.american.min_tree_steps = 0,
+        |c| c.spline.right_tail_lambda = Some(0.),
+        |c| c.spline.left_tail_alpha = Some(1.),
+    ];
+    for change in overrides {
+        let mut invalid = FitConfig::default();
+        change(&mut invalid);
+        assert_invalid_query(unfold_with(&chain, &invalid));
     }
 }
 
@@ -293,7 +245,6 @@ fn config_errors_reach_the_caller() {
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             assert_eq!(err.message(), expected.message());
         }
-        println!("{expected}");
     };
 
     let mut cfg = FitConfig::default();
@@ -307,19 +258,6 @@ fn config_errors_reach_the_caller() {
     let mut cfg = FitConfig::default();
     cfg.spline.noise_floor_vp = -1.0;
     check(&cfg, cfg.spline.validate());
-}
-
-#[test]
-fn config_defaults_are_valid() {
-    let cfg = FitConfig::default();
-    cfg.validate().unwrap();
-    assert!(!cfg.carry.allow_negative_rates);
-    assert_eq!(cfg.carry.max_rate, 0.15);
-    assert_eq!(cfg.american.max_iterations, 60);
-    assert_eq!(cfg.american.tolerance_ticks, 0.1);
-    assert_eq!(cfg.american.min_tree_steps, 75);
-    assert_eq!(cfg.spline.max_intervals, 48);
-    assert!(cfg.run_audit);
 }
 
 #[test]
@@ -343,24 +281,9 @@ fn config_overrides_reach_the_fit() -> Result<()> {
     let rates = fit.surface.carry().zero_rates().unwrap();
     assert!(rates.iter().all(|&r| r <= 0.025 + 1e-8));
     // Verify `allow_negative_rates` reaches the solver on a negative-rate book.
-    let neg_quotes = [90., 95., 100., 105., 110.]
-        .into_iter()
-        .flat_map(|k| {
-            let d = (0.02_f64 * 0.5).exp();
-            let f = 100. / d;
-            let call = 100. * reference_call(k / f, 0.2_f64.powi(2) * 0.5);
-            let put = call - d * (f - k);
-            [
-                Quote::call(k, call - 0.01, call + 0.01),
-                Quote::put(k, put - 0.01, put + 0.01),
-            ]
-        })
-        .collect();
-    let neg_chain = OptionChain::new(
-        ContractSpec::linear_spot(European),
-        0.01,
-        vec![ExpiryQuotes::new(0.5, neg_quotes)],
-    );
+    let strikes = [90., 95., 100., 105., 110.];
+    let expiry = european_expiry(0.5, 100. / 0.01_f64.exp(), -0.02, 0.2, &strikes, 0.01, 0.);
+    let neg_chain = OptionChain::new(ContractSpec::linear_spot(European), 0.01, vec![expiry]);
     let clamped = unfold(&neg_chain)?;
     assert!(clamped.surface.carry().zero_rates().unwrap()[0] >= -1e-8);
     let allowed = unfold_with(&neg_chain, &cfg)?;
@@ -394,40 +317,6 @@ fn config_overrides_reach_the_fit() -> Result<()> {
 }
 
 #[test]
-fn config_counts_and_tolerances_validate_bounds() {
-    check_float(
-        "american.tolerance_ticks",
-        |c| &mut c.american.tolerance_ticks,
-        false,
-    );
-    check_float("carry.max_rate", |c| &mut c.carry.max_rate, false);
-    let mut cfg = FitConfig::default();
-    cfg.american.max_iterations = 1;
-    cfg.american.min_tree_steps = 2;
-    cfg.spline.max_intervals = 8;
-    cfg.american.tolerance_ticks = f64::MIN_POSITIVE;
-    cfg.validate().unwrap();
-    for n in [0, usize::MAX] {
-        cfg.american.max_iterations = n;
-        assert_invalid_config(&cfg, "american.max_iterations");
-    }
-    cfg.american.max_iterations = 1;
-    cfg.american.min_tree_steps = 4_096;
-    cfg.validate().unwrap();
-    for n in [1, 4_097, usize::MAX] {
-        cfg.american.min_tree_steps = n;
-        assert_invalid_config(&cfg, "american.min_tree_steps");
-    }
-    cfg.american.min_tree_steps = 2;
-    cfg.spline.max_intervals = 4_096;
-    cfg.validate().unwrap();
-    for n in [7, 4_097, usize::MAX] {
-        cfg.spline.max_intervals = n;
-        assert_invalid_config(&cfg, "spline.max_intervals");
-    }
-}
-
-#[test]
 fn invalid_quotes_are_rejected_at_original_input_location() {
     let mut chain = load_fixture("syn_american_discrete_div");
     chain.expiries.reverse();
@@ -451,18 +340,17 @@ fn invalid_quotes_are_rejected_at_original_input_location() {
     for bad in [f64::NAN, f64::INFINITY, -1.0, 0.0] {
         let mut c = load_fixture("ext_bimodal_event");
         c.expiries[0].quotes[0].tick = Some(bad);
-        assert_eq!(c.validate().unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert_invalid_query(c.validate());
         c.expiries[0].quotes[0].tick = None;
         c.expiries[0].quotes[0].strike = bad;
-        assert_eq!(c.validate().unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert_invalid_query(c.validate());
     }
 }
 
 #[test]
 fn expiry_and_contract_uniqueness_is_enforced() {
     let base = load_fixture("syn_crypto_inverse_pure");
-    let reject =
-        |c: OptionChain| assert_eq!(c.validate().unwrap_err().kind(), ErrorKind::InvalidInput);
+    let reject = |c: OptionChain| assert_invalid_query(c.validate());
     for t in [
         0.0,
         f64::NAN,
@@ -509,6 +397,13 @@ fn explicit_bid_ask_prices_round_trip_through_json() {
         )],
     );
     c.validate().unwrap();
+    for (i, q) in c.expiries[0].quotes.iter().enumerate() {
+        assert_eq!(q.has_bid_and_ask(), i < 2);
+    }
+    for kind in [Call, OptionKind::Put] {
+        assert!(!Quote::bid_only(kind, 100., 1.).has_bid_and_ask());
+        assert!(!Quote::ask_only(kind, 100., 1.1).has_bid_and_ask());
+    }
     let json = serde_json::to_value(&c).unwrap();
     let quotes = &json["expiries"][0]["quotes"];
     assert_eq!(quotes[0]["kind"], "call");
@@ -561,27 +456,14 @@ fn unlabelled_expiries_and_inherited_ticks_preserve_fit() {
 fn engine_rejects_inactive_and_incompatible_anchors() {
     let chain = load_fixture("ext_bimodal_event");
     let anchor = unfold(&chain).unwrap().surface;
-    let err = Engine::default().fit_anchored(&chain, &anchor).unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert_invalid_query(Engine::default().fit_anchored(&chain, &anchor));
 
     let mut cfg = FitConfig::default();
     cfg.spline.anchor_weight = 1.0;
     let engine = Engine::new(cfg).unwrap();
     engine.fit_anchored(&chain, &anchor).unwrap();
     let futures = load_fixture("syn_futures_style_margin");
-    let err = engine.fit_anchored(&futures, &anchor).unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::InvalidInput);
-}
-
-#[test]
-fn skipped_audit_returns_none() {
-    let base = load_fixture("ext_bimodal_event");
-    let cfg = FitConfig {
-        run_audit: false,
-        ..FitConfig::default()
-    };
-    let out = unfold_with(&base, &cfg).expect("fit with run_audit=false");
-    assert!(out.audit.is_none());
+    assert_invalid_query(engine.fit_anchored(&futures, &anchor));
 }
 
 #[test]
@@ -679,10 +561,7 @@ fn missing_labels_keep_outliers_local_to_the_quote() {
 fn published_forward_is_rejected_on_linear_spot() {
     let mut chain = load_fixture("ext_bimodal_event");
     chain.expiries[0].public_forward = Some(100.0);
-    assert_eq!(
-        chain.validate().unwrap_err().kind(),
-        ErrorKind::InvalidInput
-    );
+    assert_invalid_query(chain.validate());
 }
 
 #[test]
@@ -704,25 +583,15 @@ fn minimal_json_parses_without_optional_fields() {
 }
 
 #[test]
-fn bid_and_ask_presence_is_independent_of_option_kind() {
-    assert!(Quote::call(100.0, 1.0, 1.1).has_bid_and_ask());
-    assert!(Quote::put(100.0, 1.0, 1.1).has_bid_and_ask());
-    for kind in [OptionKind::Call, OptionKind::Put] {
-        assert!(!Quote::bid_only(kind, 100.0, 1.0).has_bid_and_ask());
-        assert!(!Quote::ask_only(kind, 100.0, 1.1).has_bid_and_ask());
-    }
-}
-
-#[test]
 fn contract_spec_validates_all_combinations() {
     let check = |exercise, underlying, settlement, premium_style| {
         let terms = (exercise, underlying, settlement, premium_style);
-        let supported = matches!(
-            terms,
-            (_, Spot, Linear, Upfront)
-                | (European, Spot, Inverse, Upfront)
-                | (_, Futures, Linear, _)
-        );
+        let expected = match terms {
+            (e, Spot, Linear, Upfront) => Some(ContractSpec::linear_spot(e)),
+            (European, Spot, Inverse, Upfront) => Some(ContractSpec::inverse_spot()),
+            (e, Futures, Linear, p) => Some(ContractSpec::linear_futures(e, p)),
+            _ => None,
+        };
         let json = serde_json::json!({
             "exercise": exercise,
             "underlying": underlying,
@@ -731,10 +600,9 @@ fn contract_spec_validates_all_combinations() {
         });
         let built = ContractSpec::try_new(exercise, underlying, settlement, premium_style);
         let parsed = serde_json::from_value::<ContractSpec>(json.clone());
-        assert_eq!(built.is_ok(), supported, "{terms:?}");
-        assert_eq!(parsed.is_ok(), supported, "{terms:?}");
-        if supported {
-            let spec = built.unwrap();
+        assert_eq!(parsed.as_ref().ok(), expected.as_ref(), "{terms:?}");
+        if let Some(spec) = expected {
+            assert_eq!(built.unwrap(), spec);
             assert_eq!(spec, parsed.unwrap());
             assert_eq!(serde_json::to_value(spec).unwrap(), json);
             assert_eq!(
@@ -750,9 +618,9 @@ fn contract_spec_validates_all_combinations() {
             let err = built.unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
         }
-        println!("{terms:?} supported={supported}");
     };
 
+    assert_eq!(ContractSpec::default(), ContractSpec::linear_spot(European));
     for exercise in [European, American] {
         for underlying in [Spot, Futures] {
             for settlement in [Linear, Inverse] {
@@ -762,27 +630,6 @@ fn contract_spec_validates_all_combinations() {
             }
         }
     }
-}
-
-#[test]
-fn contract_spec_constructors_set_expected_fields() {
-    for exercise in [European, American] {
-        assert_eq!(
-            ContractSpec::linear_spot(exercise),
-            ContractSpec::try_new(exercise, Spot, Linear, Upfront).unwrap()
-        );
-        for premium in [Upfront, FuturesStyle] {
-            assert_eq!(
-                ContractSpec::linear_futures(exercise, premium),
-                ContractSpec::try_new(exercise, Futures, Linear, premium).unwrap()
-            );
-        }
-    }
-    assert_eq!(
-        ContractSpec::inverse_spot(),
-        ContractSpec::try_new(European, Spot, Inverse, Upfront).unwrap()
-    );
-    assert_eq!(ContractSpec::default(), ContractSpec::linear_spot(European));
 }
 
 #[test]

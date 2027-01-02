@@ -14,9 +14,11 @@
 
 //! American early-exercise bounds, spot/futures anchors, wing margins and dividend onset.
 
-use approx::assert_abs_diff_eq;
 use tests_integration::assert_audit_passed;
+use tests_integration::assert_close;
+use tests_integration::density_peaks;
 use tests_integration::paired_expiry;
+use tests_integration::quote_mid;
 use tests_integration::reference_call;
 use tests_integration::retained_pairs;
 use tests_integration::spot;
@@ -28,7 +30,6 @@ use unfold_core::ExerciseStyle::European;
 use unfold_core::ExpiryQuotes;
 use unfold_core::FitConfig;
 use unfold_core::OptionChain;
-use unfold_core::OptionKind;
 use unfold_core::OptionKind::Call;
 use unfold_core::OptionKind::Put;
 use unfold_core::PremiumStyle::FuturesStyle;
@@ -50,59 +51,29 @@ fn dividend_book(payment: f64) -> OptionChain {
     let d = 1. / u;
     let disc = (-rate * dt).exp();
     let prob = (1. / disc - d) / (u - d);
+    let cash = |i: usize| {
+        if i <= 150 {
+            payment * disc.powi(150 - i as i32)
+        } else {
+            0.
+        }
+    };
     let expiry = |n: usize| {
-        let cash = |i: usize| {
-            if i <= 150 {
-                payment * disc.powi(150 - i as i32)
-            } else {
-                0.
-            }
-        };
-        let stock = 100. - cash(0);
-        let price = |kind: OptionKind, k: f64| {
-            let mut values = vec![0.; n + 1];
-            for i in (0..=n).rev() {
-                let mut node = stock * d.powi(i as i32);
-                for j in 0..=i {
-                    let cont = if i == n {
-                        0.
-                    } else {
-                        disc * (prob * values[j + 1] + (1. - prob) * values[j])
-                    };
-                    let s = if i == 150 && kind == Put {
-                        node
-                    } else {
-                        node + cash(i)
-                    };
-                    values[j] = cont.max(match kind {
-                        Call => s - k,
-                        Put => k - s,
-                    });
-                    node *= u * u;
-                }
-            }
-            values[0]
-        };
         let mut quotes = Vec::new();
         for k in (80..=120).step_by(2).map(f64::from) {
             for kind in [Call, Put] {
-                let mid = price(kind, k);
-                // Keep a tight central put as a control for changes in the wing.
-                let width = if n == 200 && k == 98. && kind == Put {
+                let mid = spot::rollback(kind, k, 100. - cash(0), u, n, |i| {
+                    // The put exercises just after payment at the ex-date only.
+                    let remaining = if i == 150 && kind == Put { 0. } else { cash(i) };
+                    (disc, prob, remaining)
+                });
+                // Keep the central put tight as a control for changes in the wing.
+                let half = if n == 200 && k == 98. && kind == Put {
                     0.01
                 } else {
                     0.1
                 };
-                let make = if kind == Call {
-                    Quote::call
-                } else {
-                    Quote::put
-                };
-                quotes.push(if mid <= width {
-                    Quote::ask_only(kind, k, mid + width)
-                } else {
-                    make(k, mid - width, mid + width)
-                });
+                quotes.push(quote_mid(kind, k, mid, half, 0.));
             }
         }
         ExpiryQuotes::new(n as f64 * dt, quotes)
@@ -122,9 +93,9 @@ fn check_dividend_book(mut book: OptionChain, reference: &Surface) -> Result<()>
         let events = surface.carry().dividends().unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].estimated_time, 0.375);
-        assert_abs_diff_eq!(events[0].estimated_cash, 1.70, epsilon = 5. * book.tick);
+        assert_close(events[0].estimated_cash, 1.70, 5. * book.tick);
         for (a, b) in reference.expiries().zip(surface.expiries()) {
-            assert_abs_diff_eq!(a.forward(), b.forward(), epsilon = 5. * book.tick);
+            assert_close(a.forward(), b.forward(), 5. * book.tick);
         }
         for expiry in &mut book.expiries {
             expiry.quotes.reverse();
@@ -177,14 +148,14 @@ fn american_exercise_boundary_preserves_midpoint_continuity_and_the_control() ->
             };
             let fit = unfold_with(&chain, &config)?;
             let e = fit.surface.expiry(0).unwrap();
-            assert_abs_diff_eq!(e.forward(), 100., epsilon = 1e-6);
+            assert_close(e.forward(), 100., 1e-6);
             Ok((e.price(kind, k)?, e.price(Call, 100.)?))
         };
         let (at, control) = fit(2.)?;
         for bid in [1.999, 2.001] {
             let (price, atm) = fit(bid)?;
-            assert_abs_diff_eq!(price, at, epsilon = 0.01);
-            assert_abs_diff_eq!(atm, control, epsilon = 0.01);
+            assert_close(price, at, 0.01);
+            assert_close(atm, control, 0.01);
         }
         assert!(fit(3.)?.0 > at + 0.01);
     }
@@ -232,7 +203,7 @@ fn isolated_american_spot_respects_paired_asks_without_an_external_reference() -
     // This unpaired deep call contradicts every reasonable spot estimate.
     chain.expiries[0].quotes.push(Quote::call(80., 15.9, 16.));
     let changed = unfold(&chain)?.surface.carry().spot().unwrap();
-    assert_abs_diff_eq!(changed, spot, epsilon = chain.tick);
+    assert_close(changed, spot, chain.tick);
     Ok(())
 }
 
@@ -287,11 +258,7 @@ fn minute_american_spot_wings_preserve_time_value_and_calendar_order() -> Result
             .map(|i| (f64::from(i) * width / 10.).exp())
             .collect();
         let pdf = distribution.densities(&grid);
-        let peak = pdf.iter().copied().fold(0_f64, f64::max);
-        let modes = pdf
-            .windows(3)
-            .filter(|p| p[1] > p[0] && p[1] >= p[2] && p[1] > 1e-4 * peak)
-            .count();
+        let modes = density_peaks(&pdf, 1e-4);
         assert!(
             pdf.iter().all(|d| d.is_finite() && *d >= 0.),
             "T={}, {pdf:?}",
@@ -311,14 +278,13 @@ fn short_american_wings_keep_invertible_time_value_with_only_offers() -> Result<
         let k = f64::from(strike);
         let call = 100. * reference_call(k / 100., 0.2_f64.powi(2) * time);
         for (kind, mid) in [(Call, call), (Put, call + (k - 100.))] {
-            quotes.push(if mid <= tick {
-                Quote::ask_only(kind, k, tick)
-            } else {
-                match kind {
-                    Call => Quote::call(k, mid - tick, mid + tick),
-                    Put => Quote::put(k, mid - tick, mid + tick),
-                }
-            });
+            quotes.push(quote_mid(
+                kind,
+                k,
+                if mid <= tick { 0. } else { mid },
+                tick,
+                tick,
+            ));
         }
     }
     let chain = OptionChain::new(
@@ -366,9 +332,9 @@ fn american_isolated_spot_keeps_its_anchor_at_exercise() -> Result<()> {
         let other = fit(put)?;
         assert_eq!(other.surface.carry().spot(), Some(100.));
         let b = other.surface.expiry(0).unwrap();
-        assert_abs_diff_eq!(a.forward(), b.forward(), epsilon = 0.02);
-        assert_abs_diff_eq!(a.price(Put, 110.)?, b.price(Put, 110.)?, epsilon = 0.02);
-        assert_abs_diff_eq!(a.price(Put, 95.)?, b.price(Put, 95.)?, epsilon = 0.01);
+        assert_close(a.forward(), b.forward(), 0.02);
+        assert_close(a.price(Put, 110.)?, b.price(Put, 110.)?, 0.02);
+        assert_close(a.price(Put, 95.)?, b.price(Put, 95.)?, 0.01);
     }
     Ok(())
 }
@@ -432,7 +398,7 @@ fn american_publication_distinguishes_bounds_from_centres() -> Result<()> {
         quotes.reverse();
         let reversed = run(quotes)?;
         assert_eq!(result.0, reversed.0);
-        assert_abs_diff_eq!(result.1, reversed.1, epsilon = 0.01);
+        assert_close(result.1, reversed.1, 0.01);
         Ok(result)
     };
     let fit = |quotes, published| fit_style(American, quotes, published);
@@ -454,7 +420,7 @@ fn american_publication_distinguishes_bounds_from_centres() -> Result<()> {
     let centres: Vec<_> = (98..=102).flat_map(clean).collect();
     let (full, forward) = fit(centres.clone(), 100.)?;
     assert!(full > 0.);
-    assert_abs_diff_eq!(forward, 100., epsilon = 0.01);
+    assert_close(forward, 100., 0.01);
     // Two stale centres at 104 cannot overrule seven clean pairs at 100.
     let mut mixed: Vec<_> = (97..=103).flat_map(clean).collect();
     mixed.extend([104., 105.].into_iter().flat_map(|k| pair(k, 104., 0.01)));
@@ -466,7 +432,7 @@ fn american_publication_distinguishes_bounds_from_centres() -> Result<()> {
         quotes.extend((0..count).flat_map(|i| lower(92. + 0.5 * f64::from(i), 96.)));
         let (weight, forward) = fit(quotes, 105.)?;
         assert_eq!(weight, 0.);
-        assert_abs_diff_eq!(forward, 100., epsilon = 0.01);
+        assert_close(forward, 100., 0.01);
     }
     // Broad centres admit 96.5, but independent lower bounds require 100.
     let mut broad: Vec<_> = (98..=102)
@@ -591,22 +557,14 @@ fn stale_american_wing_quotes_need_support_from_adjacent_strikes() -> Result<()>
         let events = carry.dividends().unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].estimated_time, 0.375);
-        assert_abs_diff_eq!(events[0].estimated_cash, payment, epsilon = 0.10);
-        assert_abs_diff_eq!(carry.spot().unwrap(), 100., epsilon = tick);
+        assert_close(events[0].estimated_cash, payment, 0.10);
+        assert_close(carry.spot().unwrap(), 100., tick);
         let rate = -0.9875_f64.ln() / 0.375;
         for expiry in fit.surface.expiries() {
             let t = expiry.maturity();
             let pv = if t > 0.375 { payment * 0.9875 } else { 0. };
-            assert_abs_diff_eq!(
-                expiry.forward(),
-                (100. - pv) * (rate * t).exp(),
-                epsilon = 0.10
-            );
-            assert_abs_diff_eq!(
-                expiry.discount_factor().unwrap(),
-                (-rate * t).exp(),
-                epsilon = 0.006
-            );
+            assert_close(expiry.forward(), (100. - pv) * (rate * t).exp(), 0.10);
+            assert_close(expiry.discount_factor().unwrap(), (-rate * t).exp(), 0.006);
         }
         Ok(fit.surface)
     };
@@ -644,7 +602,7 @@ fn stale_american_wing_quotes_need_support_from_adjacent_strikes() -> Result<()>
                 assert!(surface.carry().dividends().unwrap().is_empty());
                 surface
             };
-            assert_abs_diff_eq!(center(&surface)?, reference, epsilon = 3. * tick);
+            assert_close(center(&surface)?, reference, 3. * tick);
             for expiry in &mut book.expiries {
                 expiry.quotes.reverse();
             }
@@ -654,7 +612,7 @@ fn stale_american_wing_quotes_need_support_from_adjacent_strikes() -> Result<()>
 }
 
 #[test]
-fn missing_otm_offers_preserve_american_exercise_evidence() -> Result<()> {
+fn missing_offers_and_uninformative_wings_preserve_american_exercise_evidence() -> Result<()> {
     let chain = dividend_book(1.70);
     let reference = unfold(&chain)?.surface;
     for (kind, strikes) in [(Put, 80. ..=90.), (Call, 110. ..=120.)] {
@@ -681,6 +639,41 @@ fn missing_otm_offers_preserve_american_exercise_evidence() -> Result<()> {
         other.bid = Some(chain.tick);
         let blocked = unfold(&book)?.surface;
         assert!(blocked.carry().dividends().unwrap().is_empty());
+    }
+    // Additional outer listings should likewise preserve the dividend.
+    check_dividend_book(chain.clone(), &reference)?;
+    let central = |s: &Surface| s.expiry(1).unwrap().price(Put, 98.);
+    for bid in [22.375, 22.70, 22.80, 22.90, 23.30] {
+        let mut book = chain.clone();
+        for (j, expiry) in book.expiries.iter_mut().enumerate() {
+            let lo = if j == 0 { 22.05 } else { bid };
+            expiry.quotes.extend([
+                Quote::call(78., lo, lo + 1.20),
+                Quote::ask_only(Put, 78., 0.10),
+            ]);
+        }
+        let surface = unfold(&book)?.surface;
+        assert_close(central(&surface)?, central(&reference)?, 3. * chain.tick);
+        if bid == 23.30 {
+            assert!(surface.carry().dividends().unwrap().is_empty());
+        } else {
+            check_dividend_book(book, &reference)?;
+        }
+    }
+    for (otm, strike) in [(Put, 78.), (Call, 122.)] {
+        let itm = if otm == Put { Quote::call } else { Quote::put };
+        // Completing the match, then nudging its bid above intrinsic,
+        // adds no meaningful evidence about the payment.
+        for (count, bid) in [(2, 22.), (3, 22.), (3, 22.0000001)] {
+            let mut book = chain.clone();
+            for (i, expiry) in book.expiries.iter_mut().take(count).enumerate() {
+                let bid = if i == 0 { 22. } else { bid };
+                expiry
+                    .quotes
+                    .extend([itm(strike, bid, 24.), Quote::ask_only(otm, strike, 0.10)]);
+            }
+            check_dividend_book(book, &reference)?;
+        }
     }
     Ok(())
 }
@@ -715,54 +708,9 @@ fn exercise_onset_is_continuous_across_the_later_bid() -> Result<()> {
         assert_eq!(events.len(), 1);
         events[0].estimated_cash
     };
-    assert_abs_diff_eq!(cash(a), cash(b), epsilon = 1e-4);
+    assert_close(cash(a), cash(b), 1e-4);
     for (x, y) in a.forwards().iter().zip(b.forwards()) {
-        assert_abs_diff_eq!(x, y, epsilon = 1e-4);
-    }
-    Ok(())
-}
-
-#[test]
-fn uninformative_outer_listings_preserve_the_dividend() -> Result<()> {
-    let chain = dividend_book(1.70);
-    let reference = unfold(&chain)?.surface;
-    check_dividend_book(chain.clone(), &reference)?;
-    let central = |s: &Surface| s.expiry(1).unwrap().price(Put, 98.);
-    for bid in [22.375, 22.70, 22.80, 22.90, 23.30] {
-        let mut book = chain.clone();
-        for (j, expiry) in book.expiries.iter_mut().enumerate() {
-            let lo = if j == 0 { 22.05 } else { bid };
-            expiry.quotes.extend([
-                Quote::call(78., lo, lo + 1.20),
-                Quote::ask_only(Put, 78., 0.10),
-            ]);
-        }
-        let surface = unfold(&book)?.surface;
-        assert_abs_diff_eq!(
-            central(&surface)?,
-            central(&reference)?,
-            epsilon = 3. * chain.tick
-        );
-        if bid == 23.30 {
-            assert!(surface.carry().dividends().unwrap().is_empty());
-        } else {
-            check_dividend_book(book, &reference)?;
-        }
-    }
-    for (otm, strike) in [(Put, 78.), (Call, 122.)] {
-        let itm = if otm == Put { Quote::call } else { Quote::put };
-        // Completing the match, then nudging its bid above intrinsic,
-        // adds no meaningful evidence about the payment.
-        for (count, bid) in [(2, 22.), (3, 22.), (3, 22.0000001)] {
-            let mut book = chain.clone();
-            for (i, expiry) in book.expiries.iter_mut().take(count).enumerate() {
-                let bid = if i == 0 { 22. } else { bid };
-                expiry
-                    .quotes
-                    .extend([itm(strike, bid, 24.), Quote::ask_only(otm, strike, 0.10)]);
-            }
-            check_dividend_book(book, &reference)?;
-        }
+        assert_close(*x, *y, 1e-4);
     }
     Ok(())
 }
@@ -814,5 +762,62 @@ fn refined_american_surface_preserves_smooth_prices_across_step_parity_and_snaps
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn refuted_spot_matches_an_absent_reference_in_either_quote_order() -> Result<()> {
+    let mut chain = spot::spot_book(&[100, 200, 300], &[(150, 2.)], 0.);
+    let baseline = unfold(&chain)?;
+    assert_audit_passed(&baseline);
+    let expected = baseline.surface.carry();
+    assert_eq!(expected.dividends().unwrap().len(), 1);
+    for reversed in [false, true] {
+        if reversed {
+            for expiry in &mut chain.expiries {
+                expiry.quotes.reverse();
+            }
+        }
+        for spot in [99., 101.] {
+            chain.spot_ref = Some(spot);
+            let fit = unfold(&chain)?;
+            assert_audit_passed(&fit);
+            let carry = fit.surface.carry();
+            assert_eq!(carry.spot(), expected.spot());
+            assert_eq!(carry.forwards(), expected.forwards());
+            assert_eq!(carry.discount_factors(), expected.discount_factors());
+            assert_eq!(carry.dividends(), expected.dividends());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn one_bad_ask_preserves_the_spot_reference() -> Result<()> {
+    // A payment before the first expiry makes the spot reference informative.
+    let mut chain = spot::spot_book(&[100, 200, 300], &[(50, 2.)], 0.);
+    chain.expiries[0]
+        .quotes
+        .push(Quote::call(80., 19.95, 19.96));
+    let absent = unfold(&chain)?;
+    chain.spot_ref = Some(100.);
+    let fit = unfold(&chain)?;
+    assert_audit_passed(&fit);
+    let anchored = fit.surface.carry().spot().unwrap();
+    let unanchored = absent.surface.carry().spot().unwrap();
+    assert!(
+        (anchored - 100.).abs() < (unanchored - 100.).abs(),
+        "anchored spot {anchored}, unanchored spot {unanchored}"
+    );
+    Ok(())
+}
+
+#[test]
+fn single_expiry_keeps_a_shifted_spot_fixed() -> Result<()> {
+    let mut chain = spot::spot_book(&[100], &[], 0.);
+    chain.spot_ref = Some(101.);
+    let fit = unfold(&chain)?;
+    assert_audit_passed(&fit);
+    assert_eq!(fit.surface.carry().spot(), chain.spot_ref);
     Ok(())
 }

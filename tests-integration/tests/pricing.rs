@@ -18,6 +18,7 @@ use approx::abs_diff_eq;
 use approx::assert_abs_diff_eq;
 use approx::assert_abs_diff_ne;
 use tests_integration::assert_audit_passed;
+use tests_integration::assert_close;
 use tests_integration::assert_invalid_query;
 use tests_integration::load_fixture;
 use tests_integration::reference_call;
@@ -155,11 +156,7 @@ fn pricer_inherits_fit_steps_and_overrides_only_its_own_tree() -> Result<()> {
     let refined_log = expiry.pricer().log_moneyness().with_min_tree_steps(300)?;
     let (kind, k) = contracts[0];
     let x = k / expiry.forward();
-    assert_abs_diff_eq!(
-        norm.price(kind, x)?,
-        log.price(kind, x.ln())?,
-        epsilon = VIEW_TOL
-    );
+    assert_close(norm.price(kind, x)?, log.price(kind, x.ln())?, VIEW_TOL);
     let repriced = pricer.prices(&contracts)?;
     // Refitting also adjusts the spline, so allow a tenth of a tick.
     assert_abs_diff_eq!(repriced, reference, epsilon = chain.tick / 10.0);
@@ -190,7 +187,7 @@ fn pricer_inherits_fit_steps_and_overrides_only_its_own_tree() -> Result<()> {
             Put => call + x - 1.0,
         };
         let black = scale * normalized;
-        assert_abs_diff_eq!(european, black, epsilon = 1e-8);
+        assert_close(european, black, 1e-8);
     }
     assert_eq!(expiry.prices(&contracts)?, original);
     expiry.pricer().with_min_tree_steps(4_096)?;
@@ -221,6 +218,20 @@ fn normalized_pricing_uses_contract_specific_premium_units() -> Result<()> {
                 f * expiry.discount_factor().expect("upfront linear discount")
             };
             let p = expiry.pricer();
+            if !chain.spec.is_american() {
+                let contracts = [(Call, f), (Put, f)];
+                assert_eq!(
+                    expiry
+                        .pricer()
+                        .with_min_tree_steps(300)?
+                        .prices(&contracts)?,
+                    expiry.prices(&contracts)?
+                );
+                for (kind, k) in contracts {
+                    assert_eq!(expiry.price(kind, k)?, expiry.european_price(kind, k)?);
+                    assert_eq!(expiry.early_exercise_premium(kind, k)?, 0.);
+                }
+            }
             let norm = p.normalized();
             let log = p.log_moneyness();
             let switched = log.normalized();
@@ -235,16 +246,8 @@ fn normalized_pricing_uses_contract_specific_premium_units() -> Result<()> {
                         abs_diff_eq!(view.price(kind, value)?, price, epsilon = 1e-10),
                         "{name}"
                     );
-                    assert_abs_diff_eq!(
-                        view.european_price(kind, value)?,
-                        european,
-                        epsilon = 1e-10
-                    );
-                    assert_abs_diff_eq!(
-                        view.early_exercise_premium(kind, value)?,
-                        premium,
-                        epsilon = 1e-10
-                    );
+                    assert_close(view.european_price(kind, value)?, european, 1e-10);
+                    assert_close(view.early_exercise_premium(kind, value)?, premium, 1e-10);
                 }
             }
         }
@@ -276,77 +279,13 @@ fn normalized_batches_preserve_tree_overrides_and_contract_order() -> Result<()>
     let original_call = original[1] / scale;
     assert!(expected[1].is_finite() && original_call.is_finite());
     assert_abs_diff_ne!(expected[1], original_call, epsilon = VIEW_TOL);
-    assert_abs_diff_eq!(
+    for batch in [
         coarse.normalized().prices(&ratios)?,
-        expected,
-        epsilon = VIEW_TOL
-    );
-    assert_abs_diff_eq!(
         coarse.log_moneyness().prices(&logs)?,
-        expected,
-        epsilon = VIEW_TOL
-    );
-    assert_eq!(expiry.prices(&contracts)?, original);
-    Ok(())
-}
-
-#[test]
-fn european_contracts_have_zero_exercise_premium() -> Result<()> {
-    for name in [
-        "ext_bimodal_event",
-        "syn_crypto_inverse_pure",
-        "syn_futures_style_margin",
     ] {
-        let fit = unfold(&load_fixture(name))?;
-        for expiry in fit.surface.expiries() {
-            let k = expiry.forward();
-            let contracts = [(Call, k), (Put, k)];
-            let pricer = expiry.pricer().with_min_tree_steps(300)?;
-            assert_eq!(pricer.prices(&contracts)?, expiry.prices(&contracts)?);
-            for (kind, k) in contracts {
-                assert_eq!(expiry.price(kind, k)?, expiry.european_price(kind, k)?);
-                assert_eq!(expiry.early_exercise_premium(kind, k)?, 0.0);
-            }
-        }
+        assert_abs_diff_eq!(batch, expected, epsilon = VIEW_TOL);
     }
-    Ok(())
-}
-
-#[test]
-fn expiry_iv_strictly_inverts_fitted_prices() -> Result<()> {
-    let chain = load_fixture("ext_bimodal_event");
-    let out = unfold(&chain)?;
-    let expiry = out.surface.expiry(0).expect("first fitted expiry");
-    let pricer = expiry.pricer().normalized();
-    let f0 = expiry.forward();
-    let t0 = expiry.maturity();
-    assert_eq!(expiry.atm_iv(), expiry.iv(f0)?);
-
-    let mut round_trips = 0;
-    for mult in [0.75, 0.85, 0.95, 1.0, 1.05, 1.15, 1.30] {
-        let k = f0 * mult;
-        let c_surf = pricer.european_price(Call, mult)?;
-        let iv = expiry.iv(k)?;
-        if (0.85..=1.15).contains(&mult) {
-            assert!(iv.is_some(), "missing IV at active strike K={k}");
-        }
-        if let Some(iv) = iv {
-            assert!(iv.is_finite() && iv > 0.0, "invalid IV {iv} at K={k}");
-            let c_rt = reference_call(mult, iv * iv * t0);
-            assert!(
-                abs_diff_eq!(c_rt, c_surf, epsilon = 1e-9),
-                "mult={mult}: round-trip mismatch c_rt={c_rt} vs c_surf={c_surf}"
-            );
-            round_trips += 1;
-        }
-        // Smoothed IV always remains finite and positive
-        let iv_sm = expiry.iv_smoothed(k)?;
-        assert!(iv_sm.is_finite() && iv_sm > 0.0);
-    }
-    assert!(
-        round_trips >= 5,
-        "expected at least five Black-76 round trips, got {round_trips}"
-    );
+    assert_eq!(expiry.prices(&contracts)?, original);
     Ok(())
 }
 
@@ -362,16 +301,26 @@ fn total_variance_reprices_european_equivalents_across_expiries() -> Result<()> 
             let f = expiry.forward();
             let pricer = expiry.pricer().normalized();
             assert_eq!(expiry.atm_total_variance(), expiry.total_variance(f)?);
-            for x in [0.95, 1.0, 1.05] {
+            assert_eq!(expiry.atm_iv(), expiry.iv(f)?);
+            let first = name == "ext_bimodal_event" && expiry.maturity() == surface.maturities()[0];
+            let grid: &[_] = if first {
+                &[0.75, 0.85, 0.95, 1., 1.05, 1.15, 1.30]
+            } else {
+                &[0.95, 1., 1.05]
+            };
+            for &x in grid {
                 let k = f * x;
-                let iv = expiry.iv(k)?.expect("active strike IV");
-                let w = expiry.total_variance(k)?.expect("active strike variance");
-                assert_eq!(w, iv * iv * expiry.maturity());
-                let price = reference_call(x, w);
-                assert!(
-                    abs_diff_eq!(price, pricer.european_price(Call, x)?, epsilon = 1e-9),
-                    "{name}, K={k}"
-                );
+                let smooth = expiry.iv_smoothed(k)?;
+                assert!(smooth.is_finite() && smooth > 0.);
+                let price = pricer.european_price(Call, x)?;
+                let Some(iv) = expiry.iv(k)? else {
+                    assert!(!(0.85..=1.15).contains(&x), "{name} K={k}");
+                    continue;
+                };
+                assert!(iv.is_finite() && iv > 0.);
+                let w = iv * iv * expiry.maturity();
+                assert_eq!(expiry.total_variance(k)?, Some(w));
+                assert_close(reference_call(x, w), price, 1e-9);
             }
         }
     }
@@ -401,7 +350,7 @@ fn subnormal_maturity_preserves_total_variance_through_snapshot_restore() -> Res
         let view = surface.interpolate_expiry(expiry.maturity())?;
         assert_eq!(view.atm_total_variance()?, Some(w));
         let call = expiry.pricer().normalized().european_price(Call, 1.)?;
-        assert_abs_diff_eq!(reference_call(1., w), call, epsilon = 1e-9);
+        assert_close(reference_call(1., w), call, 1e-9);
     }
     Ok(())
 }
@@ -413,10 +362,14 @@ fn volatility_queries_distinguish_invalid_strikes_from_unavailable_iv() -> Resul
         .surface
         .expiry_by_label("2027-01-29")
         .expect("listed expiry");
+    let listed = fit.surface.interpolate_expiry(expiry.maturity())?;
+    assert_invalid_query(listed.total_variance(f64::from_bits(1)));
+    assert_invalid_query(expiry.total_variance(f64::from_bits(1)));
     for strike in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         assert_invalid_query(expiry.iv(strike));
         assert_invalid_query(expiry.iv_smoothed(strike));
         assert_invalid_query(expiry.total_variance(strike));
+        assert_invalid_query(listed.total_variance(strike));
     }
 
     // The remote wing has zero time value but still admits a smoothed IV.
@@ -424,5 +377,6 @@ fn volatility_queries_distinguish_invalid_strikes_from_unavailable_iv() -> Resul
     assert!(expiry.iv_smoothed(far)?.is_finite());
     assert_eq!(expiry.iv(far)?, None);
     assert_eq!(expiry.total_variance(far)?, None);
+    assert_eq!(listed.total_variance(far)?, None);
     Ok(())
 }

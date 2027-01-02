@@ -21,13 +21,15 @@ use std::ops::Bound::Excluded;
 use std::ops::Bound::Included;
 use std::ops::Bound::Unbounded;
 
-use approx::assert_abs_diff_eq;
 use approx::assert_relative_eq;
 use serde_json::Value;
 use serde_json::json;
-use tests_integration::TestResult;
+use tests_integration::assert_close;
+use tests_integration::assert_invalid_query;
 use tests_integration::load_fixture;
 use tests_integration::reference_call;
+use tests_integration::scale_chain;
+use tests_integration::snapshot::power_triangle;
 use tests_integration::snapshot::restore;
 use tests_integration::snapshot::triangle_snapshot;
 use tests_integration::spot::spot_book;
@@ -46,6 +48,7 @@ use unfold_core::OptionKind::Call;
 use unfold_core::OptionKind::Put;
 use unfold_core::PremiumStyle::FuturesStyle;
 use unfold_core::Quote;
+use unfold_core::Result;
 use unfold_core::Surface;
 use unfold_core::VarianceBreakdown;
 use unfold_core::unfold;
@@ -53,27 +56,6 @@ use unfold_core::unfold_with;
 
 fn triangle(forward: f64) -> Value {
     triangle_snapshot(forward, 1., forward, [0.8 * forward, 1.2 * forward])
-}
-
-fn triangle_with_power_wing(join: f64) -> TestResult<Surface> {
-    // Density min(x, 2-x) on [0, 2]. The put x³/6 joins the spline
-    // with mass join²/2. Above one the call is (2-x)³/6.
-    let mut wire = triangle(1.);
-    let row = &mut wire["expiries"][0];
-    let put = join.powi(3) / 6.;
-    row["breakpoints"] = json!([join, 1., 1.25, 1.5, 2.]);
-    row["controls"] = json!([
-        1. - join + put,
-        (2. - join).powi(2) / 6.,
-        (2. - join) / 8.,
-        1. / 16.,
-        0.,
-        0.,
-        0.
-    ]);
-    row["left_tail_alpha"] = json!(3.);
-    row["left_tail_put"] = json!(put);
-    Ok(restore(&wire)?)
 }
 
 // Integrating the triangular density against (K-X)+ and (X-K)+ gives
@@ -89,27 +71,19 @@ fn triangle_strip(a: f64, b: f64) -> f64 {
 }
 
 #[test]
-fn triangular_density_matches_exact_strips_and_partitions_at_knots() -> TestResult {
+fn triangular_density_matches_exact_strips_and_partitions_at_knots() -> Result<()> {
     let surface = restore(&triangle(1.))?;
     let e = surface.expiry(0).unwrap();
     let full = e.model_free_variance()?;
-    assert_abs_diff_eq!(
+    assert_close(
         full.variance,
         2. / e.maturity() * triangle_strip(0., 2.),
-        epsilon = 1e-12
+        1e-12,
     );
-    assert_abs_diff_eq!(
-        e.model_free_variance_in(..)?,
-        full.variance,
-        epsilon = 1e-14
-    );
+    assert_close(e.model_free_variance_in(..)?, full.variance, 1e-14);
     for (a, b) in [(0.61, 0.91), (1.08, 1.41), (0.63, 1.2), (0.1, 1.8)] {
         let actual = e.model_free_variance_in(a..b)?;
-        assert_abs_diff_eq!(
-            actual,
-            2. / e.maturity() * triangle_strip(a, b),
-            epsilon = 1e-12
-        );
+        assert_close(actual, 2. / e.maturity() * triangle_strip(a, b), 1e-12);
     }
     let mut sum = 0.;
     let mut last = 0.;
@@ -117,18 +91,18 @@ fn triangular_density_matches_exact_strips_and_partitions_at_knots() -> TestResu
         let part = e.model_free_variance_in(last..k)?;
         assert!(part >= 0., "negative contribution {part} on {last}..{k}");
         sum += part;
-        assert_abs_diff_eq!(e.model_free_variance_in(..k)?, sum, epsilon = 1e-14);
+        assert_close(e.model_free_variance_in(..k)?, sum, 1e-14);
         last = k;
     }
     sum += e.model_free_variance_in(last..)?;
-    assert_abs_diff_eq!(sum, full.variance, epsilon = 1e-14);
+    assert_close(sum, full.variance, 1e-14);
     assert_eq!(e.model_free_variance_in(..0.25)?, 0.);
     assert_eq!(e.model_free_variance_in(1.75..)?, 0.);
     Ok(())
 }
 
 #[test]
-fn strip_beyond_the_last_unsplit_quadrature_node_remains_visible() -> TestResult {
+fn strip_beyond_the_last_unsplit_quadrature_node_remains_visible() -> Result<()> {
     let surface = restore(&triangle(1.))?;
     let e = surface.expiry(0).unwrap();
     let actual = e.model_free_variance_in(1.499..)?;
@@ -145,7 +119,7 @@ fn strip_beyond_the_last_unsplit_quadrature_node_remains_visible() -> TestResult
 }
 
 #[test]
-fn quoted_boundaries_can_lie_on_either_side_or_coincide() -> TestResult {
+fn quoted_boundaries_can_lie_on_either_side_or_coincide() -> Result<()> {
     for (lo, hi) in [(60., 90.), (110., 140.), (95., 95.), (85., 126.)] {
         let mut wire = triangle(100.);
         wire["expiries"][0]["quoted_strike_range"] = json!([lo, hi]);
@@ -177,7 +151,7 @@ fn quoted_boundaries_can_lie_on_either_side_or_coincide() -> TestResult {
 }
 
 #[test]
-fn unavailable_or_unrepresentable_metadata_preserves_full_variance() -> TestResult {
+fn unavailable_or_unrepresentable_metadata_preserves_full_variance() -> Result<()> {
     for (forward, span) in [
         (1., Value::Null),
         (1e10, json!([1e-320, 1.])),
@@ -197,12 +171,13 @@ fn unavailable_or_unrepresentable_metadata_preserves_full_variance() -> TestResu
     Ok(())
 }
 
+// f64::next_up is unstable on Rust 1.85. All arguments here are positive.
 fn next_up(x: f64) -> f64 {
     f64::from_bits(x.to_bits() + 1)
 }
 
 #[test]
-fn range_validation_precedes_empty_interval_handling() -> TestResult {
+fn range_validation_precedes_empty_interval_handling() -> Result<()> {
     let surface = restore(&triangle(100.))?;
     let e = surface.expiry(0).unwrap();
     let listed = surface.interpolate_expiry(e.maturity())?;
@@ -229,10 +204,7 @@ fn range_validation_precedes_empty_interval_handling() -> TestResult {
             (Unbounded, Included(k)),
             (Included(k), Included(k)),
         ] {
-            assert_eq!(
-                e.model_free_variance_in(range).unwrap_err().kind(),
-                ErrorKind::InvalidInput
-            );
+            assert_invalid_query(e.model_free_variance_in(range));
         }
     }
     for (f, a, b) in [
@@ -245,15 +217,9 @@ fn range_validation_precedes_empty_interval_handling() -> TestResult {
     ] {
         let surface = restore(&triangle(f))?;
         let e = surface.expiry(0).unwrap();
-        assert_eq!(
-            e.model_free_variance_in(a..b).unwrap_err().kind(),
-            ErrorKind::InvalidInput
-        );
+        assert_invalid_query(e.model_free_variance_in(a..b));
         let listed = surface.interpolate_expiry(e.maturity())?;
-        assert_eq!(
-            listed.model_free_variance_in(a..=b).unwrap_err().kind(),
-            ErrorKind::InvalidInput
-        );
+        assert_invalid_query(listed.model_free_variance_in(a..=b));
     }
     let surface = restore(&triangle(1.))?;
     for k in [0.8, 1., 1.2] {
@@ -270,7 +236,7 @@ fn range_validation_precedes_empty_interval_handling() -> TestResult {
 }
 
 #[test]
-fn power_wings_match_closed_form_even_near_the_log_singularity() -> TestResult {
+fn power_wings_match_closed_form_even_near_the_log_singularity() -> Result<()> {
     for alpha in [1.0001_f64, 1.5, 2., 50.] {
         let k = alpha - 1.;
         let premium = (2e-6 / (alpha * k)).min(5e-7);
@@ -313,7 +279,7 @@ fn with_right_wing(rate: f64, premium: f64) -> Value {
 }
 
 #[test]
-fn exponential_wings_cover_slow_and_fast_decay_without_overflow() -> TestResult {
+fn exponential_wings_cover_slow_and_fast_decay_without_overflow() -> Result<()> {
     // Independent 70-digit values of H(1.75) - H(b), where
     // H(x) = exp(-k(x-1.75))/x - k exp(1.75k) E1(kx).
     for (k, infinite, finite) in [
@@ -341,22 +307,22 @@ fn exponential_wings_cover_slow_and_fast_decay_without_overflow() -> TestResult 
         // For strikes below the join, integrate the affine call premium
         // C(K) = premium * (1 + k * (1.75 - K)).
         let below = (1. + 1.75 * k) * (1. / 1.5 - 1. / 1.75) - k * (1.75_f64 / 1.5).ln();
-        assert_abs_diff_eq!(
+        assert_close(
             e.model_free_variance_in(1.5..)?,
             scale * (below + infinite),
-            epsilon = 1e-15
+            1e-15,
         );
-        assert_abs_diff_eq!(
+        assert_close(
             e.model_free_variance()?.variance,
             e.model_free_variance_in(..)?,
-            epsilon = 1e-14
+            1e-14,
         );
     }
     Ok(())
 }
 
 #[test]
-fn positive_premium_with_unrepresentable_mass_fails_explicitly() -> TestResult {
+fn positive_premium_with_unrepresentable_mass_fails_explicitly() -> Result<()> {
     let surface = restore(&with_right_wing(1e-320, 1e-7))?;
     let e = surface.expiry(0).unwrap();
     assert_eq!(
@@ -376,7 +342,7 @@ fn positive_premium_with_unrepresentable_mass_fails_explicitly() -> TestResult {
 }
 
 #[test]
-fn blending_normalizes_unequal_component_masses_before_weighting() -> TestResult {
+fn blending_normalizes_unequal_component_masses_before_weighting() -> Result<()> {
     let mut wire = triangle(1.);
     let mut second = wire["expiries"][0].clone();
     // Widen the second triangle to separate the ATM variance clock values.
@@ -403,25 +369,25 @@ fn blending_normalizes_unequal_component_masses_before_weighting() -> TestResult
     // Only the second component has mass below the left join.
     let weight =
         mid.distribution().normalized().cdf(0.25) / last.distribution().normalized().cdf(0.25);
-    assert_abs_diff_eq!(weight, 0.5, epsilon = 1e-13);
+    assert_close(weight, 0.5, 1e-13);
     let mass = 1. + 1.0001 * 8e-7 / 0.25;
     let raw = (lo + mass * hi) / (1. + mass);
     assert!(
         (raw - expected).abs() > 1e-9,
         "raw mixture {raw} too close to {expected}"
     );
-    assert_abs_diff_eq!(mid.maturity() * value.variance, expected, epsilon = 1e-12);
-    let band = |e: Expiry<'_>| -> TestResult<f64> {
+    assert_close(mid.maturity() * value.variance, expected, 1e-12);
+    let band = |e: Expiry<'_>| -> Result<f64> {
         Ok(e.maturity() * e.model_free_variance_in(0.7 * e.forward()..1.1 * e.forward())?)
     };
     let actual =
         mid.maturity() * mid.model_free_variance_in(0.7 * mid.forward()..1.1 * mid.forward())?;
-    assert_abs_diff_eq!(actual, 0.5 * (band(first)? + band(last)?), epsilon = 1e-12);
+    assert_close(actual, 0.5 * (band(first)? + band(last)?), 1e-12);
     Ok(())
 }
 
 #[test]
-fn contracting_log_returns_approach_the_log_variance_limit() -> TestResult {
+fn contracting_log_returns_approach_the_log_variance_limit() -> Result<()> {
     let fit = unfold(&load_fixture("ext_bimodal_event"))?;
     let first = fit.surface.expiry(0).unwrap();
     let t = first.maturity();
@@ -453,7 +419,7 @@ fn contracting_log_returns_approach_the_log_variance_limit() -> TestResult {
     check_forward_split(&fit.surface.interpolate_expiry(t * 1e-17 * 1e-17)?)
 }
 
-fn check_forward_split(short: &InterpolatedExpiry<'_>) -> TestResult {
+fn check_forward_split(short: &InterpolatedExpiry<'_>) -> Result<()> {
     let f = short.forward();
     let left = short.model_free_variance_in(..f)?;
     let right = short.model_free_variance_in(f..)?;
@@ -464,10 +430,10 @@ fn check_forward_split(short: &InterpolatedExpiry<'_>) -> TestResult {
 }
 
 #[test]
-fn contracted_variance_retains_power_mass_when_the_join_rounds_to_one() -> TestResult {
-    let surface = triangle_with_power_wing(0.25)?;
+fn contracted_variance_retains_power_mass_when_the_join_rounds_to_one() -> Result<()> {
+    let surface = power_triangle(0.25, 0., 0.5)?;
     let first = surface.expiry(0).unwrap();
-    assert_abs_diff_eq!(first.distribution().cdf(0.25), 1. / 32., epsilon = 1e-14);
+    assert_close(first.distribution().cdf(0.25), 1. / 32., 1e-14);
     let t = first.maturity();
     let limit = first.distribution().log_returns().moments()?.variance / t;
     let mut error = f64::INFINITY;
@@ -488,9 +454,9 @@ fn contracted_variance_retains_power_mass_when_the_join_rounds_to_one() -> TestR
 }
 
 #[test]
-fn contracted_power_wing_above_the_forward_matches_option_strips() -> TestResult {
+fn contracted_power_wing_above_the_forward_matches_option_strips() -> Result<()> {
     let join = 31. / 32.;
-    let surface = triangle_with_power_wing(join)?;
+    let surface = power_triangle(join, 0., 0.5)?;
     let t = surface.expiry(0).unwrap().maturity();
     let short = surface.interpolate_expiry(t / 4.)?;
     // For s = 1/2 the contracted ratio is sqrt(X) / E[sqrt(X)].
@@ -521,7 +487,7 @@ fn contracted_power_wing_above_the_forward_matches_option_strips() -> TestResult
     // the join moved below the forward so the spline covers the call strip.
     let s = 1e-14;
     let short = surface.interpolate_expiry(t * s * s)?;
-    let other = triangle_with_power_wing(0.25)?;
+    let other = power_triangle(0.25, 0., 0.5)?;
     let spline = other.interpolate_expiry(t * s * s)?;
     let hi = next_up(1.);
     assert!(short.distribution().cdf(hi) < join.powi(2) / 2.);
@@ -534,7 +500,7 @@ fn contracted_power_wing_above_the_forward_matches_option_strips() -> TestResult
 
 // Composite eight-point Gauss-Legendre rule, independent of the core's
 // adaptive integration against terminal density.
-fn gauss(a: f64, b: f64, f: impl Fn(f64) -> TestResult<f64>) -> TestResult<f64> {
+fn gauss(a: f64, b: f64, f: impl Fn(f64) -> Result<f64>) -> Result<f64> {
     let h = (b - a) / 512.;
     let mut sum = 0.;
     for i in 0..512 {
@@ -552,7 +518,7 @@ fn gauss(a: f64, b: f64, f: impl Fn(f64) -> TestResult<f64>) -> TestResult<f64> 
     Ok(0.5 * h * sum)
 }
 
-fn price_strip(e: Expiry<'_>, scale: f64, a: f64, b: f64) -> TestResult<f64> {
+fn price_strip(e: Expiry<'_>, scale: f64, a: f64, b: f64) -> Result<f64> {
     let mut sum = 0.;
     if a < 1. {
         // x = u^4 resolves small put strikes.
@@ -564,7 +530,7 @@ fn price_strip(e: Expiry<'_>, scale: f64, a: f64, b: f64) -> TestResult<f64> {
     if b > 1. {
         // x = 1/u maps the full call wing to a finite interval.
         sum += gauss(b.recip(), a.max(1.).recip(), |u| {
-            Ok(e.european_price(Call, e.forward() / u)?)
+            e.european_price(Call, e.forward() / u)
         })?;
     }
     Ok(2. * sum / scale / e.maturity())
@@ -573,7 +539,7 @@ fn price_strip(e: Expiry<'_>, scale: f64, a: f64, b: f64) -> TestResult<f64> {
 const BANDS: [(f64, f64); 3] = [(0.72, 0.97), (1.025, 1.38), (0.89, 1.17)];
 
 #[test]
-fn european_price_strips_replicate_variance_across_contracts() -> TestResult {
+fn european_price_strips_replicate_variance_across_contracts() -> Result<()> {
     let margin = load_fixture("syn_futures_style_margin");
     let mut american = margin.clone();
     american.spec = ContractSpec::linear_futures(American, FuturesStyle);
@@ -594,11 +560,11 @@ fn european_price_strips_replicate_variance_across_contracts() -> TestResult {
             };
             let full = price_strip(e, scale, 0., f64::INFINITY)?;
             let actual = e.model_free_variance()?.variance;
-            assert_abs_diff_eq!(actual, full, epsilon = 5e-10);
+            assert_close(actual, full, 5e-10);
             for (a, b) in BANDS {
                 let oracle = price_strip(e, scale, a, b)?;
                 let value = e.model_free_variance_in(f * a..f * b)?;
-                assert_abs_diff_eq!(value, oracle, epsilon = 1e-11);
+                assert_close(value, oracle, 1e-11);
             }
         }
     }
@@ -625,7 +591,7 @@ fn black_strip(a: f64, b: f64, s: f64) -> f64 {
 }
 
 #[test]
-fn tight_black_scholes_quotes_recover_full_and_truncated_variance() -> TestResult {
+fn tight_black_scholes_quotes_recover_full_and_truncated_variance() -> Result<()> {
     let t = 0.5_f64;
     let sigma = 0.25;
     let s = sigma * t.sqrt();
@@ -645,18 +611,18 @@ fn tight_black_scholes_quotes_recover_full_and_truncated_variance() -> TestResul
     let fit = unfold(&chain)?;
     let e = fit.surface.expiry(0).unwrap();
     let expected = 2. / t * black_strip(0., f64::INFINITY, s);
-    assert_abs_diff_eq!(expected, sigma * sigma, epsilon = 1e-15);
-    assert_abs_diff_eq!(e.model_free_variance()?.variance, expected, epsilon = 3e-6);
+    assert_close(expected, sigma * sigma, 1e-15);
+    assert_close(e.model_free_variance()?.variance, expected, 3e-6);
     for (a, b) in BANDS {
         let value = e.model_free_variance_in(a * e.forward()..b * e.forward())?;
         let exact = 2. / t * black_strip(a, b, s);
-        assert_abs_diff_eq!(value, exact, epsilon = 1e-6);
+        assert_close(value, exact, 1e-6);
     }
     Ok(())
 }
 
 #[test]
-fn american_margin_fits_agree_across_tree_resolutions() -> TestResult {
+fn american_variance_survives_tree_refinement_and_snapshot_round_trips() -> Result<()> {
     // Daily margining removes the discount-driven exercise premium, so
     // even the calibration can be repeated with a different pricing floor.
     let mut chain = load_fixture("syn_futures_style_margin");
@@ -666,21 +632,17 @@ fn american_margin_fits_agree_across_tree_resolutions() -> TestResult {
     config.american.min_tree_steps = 300;
     let refined = unfold_with(&chain, &config)?;
     for (a, b) in base.surface.expiries().zip(refined.surface.expiries()) {
-        assert_abs_diff_eq!(
+        assert_close(
             a.model_free_variance()?.variance,
             b.model_free_variance()?.variance,
-            epsilon = 1e-12
+            1e-12,
         );
     }
-    Ok(())
-}
 
-#[test]
-fn fitted_american_variance_is_independent_of_pricing_tree_and_round_trips() -> TestResult {
     let fit = unfold(&load_fixture("syn_american_discrete_div"))?;
     let restored = Surface::from_snapshot(fit.surface.to_snapshot())?;
     // Keep calibration fixed and change only the pricing floor.
-    let mut wire = serde_json::to_value(fit.surface.to_snapshot())?;
+    let mut wire = json!(fit.surface.to_snapshot());
     wire["default_min_tree_steps"] = json!(400);
     let repriced = restore(&wire)?;
     for (i, e) in fit.surface.expiries().enumerate() {
@@ -704,7 +666,7 @@ fn fitted_american_variance_is_independent_of_pricing_tree_and_round_trips() -> 
 }
 
 #[test]
-fn total_variance_increases_with_maturity_at_matching_forward_ratios() -> TestResult {
+fn total_variance_increases_with_maturity_at_matching_forward_ratios() -> Result<()> {
     let mut chain = load_fixture("syn_futures_style_margin");
     for row in &mut chain.expiries {
         row.delivery = Some("shared".into());
@@ -730,7 +692,7 @@ fn total_variance_increases_with_maturity_at_matching_forward_ratios() -> TestRe
 }
 
 #[test]
-fn rescaling_a_fixed_surface_preserves_normalized_strips() -> TestResult {
+fn rescaling_a_fixed_surface_preserves_normalized_strips() -> Result<()> {
     let base = restore(&triangle(1.))?;
     let e = base.expiry(0).unwrap();
     for f in [0.001, 1000.] {
@@ -738,10 +700,10 @@ fn rescaling_a_fixed_surface_preserves_normalized_strips() -> TestResult {
         let other = scaled.expiry(0).unwrap();
         assert_eq!(e.model_free_variance()?, other.model_free_variance()?);
         for (a, b) in BANDS {
-            assert_abs_diff_eq!(
+            assert_close(
                 e.model_free_variance_in(a..b)?,
                 other.model_free_variance_in(a * f..b * f)?,
-                epsilon = 1e-14
+                1e-14,
             );
         }
     }
@@ -749,7 +711,7 @@ fn rescaling_a_fixed_surface_preserves_normalized_strips() -> TestResult {
 }
 
 #[test]
-fn changing_price_units_preserves_quoted_and_tail_contributions() -> TestResult {
+fn changing_price_units_preserves_quoted_and_tail_contributions() -> Result<()> {
     let mut chain = spot_book(&[800], &[(400, 1.)], 0.);
     chain.spot_ref = Some(100.);
     chain
@@ -758,27 +720,14 @@ fn changing_price_units_preserves_quoted_and_tail_contributions() -> TestResult 
     let base = unfold(&chain)?;
     let reference = base.surface.expiry(0).unwrap().model_free_variance()?;
     for scale in [1000., 0.001] {
-        let mut scaled = chain.clone();
-        scaled.spot_ref = scaled.spot_ref.map(|x| x * scale);
-        scaled.tick *= scale;
-        for event in &mut scaled.declared_dividends {
-            event.amount = event.amount.map(|x| x * scale);
-        }
-        for row in &mut scaled.expiries {
-            for q in &mut row.quotes {
-                q.strike *= scale;
-                q.bid = q.bid.map(|x| x * scale);
-                q.ask = q.ask.map(|x| x * scale);
-                q.tick = q.tick.map(|x| x * scale);
-            }
-        }
+        let scaled = scale_chain(chain.clone(), scale);
         let fit = unfold(&scaled)?;
         let other = fit.surface.expiry(0).unwrap().model_free_variance()?;
-        assert_abs_diff_eq!(reference.variance, other.variance, epsilon = 1e-11);
+        assert_close(reference.variance, other.variance, 1e-11);
         let (a, b) = (reference.breakdown.unwrap(), other.breakdown.unwrap());
-        assert_abs_diff_eq!(a.left_tail, b.left_tail, epsilon = 1e-11);
-        assert_abs_diff_eq!(a.quoted, b.quoted, epsilon = 1e-11);
-        assert_abs_diff_eq!(a.right_tail, b.right_tail, epsilon = 1e-11);
+        assert_close(a.left_tail, b.left_tail, 1e-11);
+        assert_close(a.quoted, b.quoted, 1e-11);
+        assert_close(a.right_tail, b.right_tail, 1e-11);
     }
     Ok(())
 }

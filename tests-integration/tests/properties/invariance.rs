@@ -24,7 +24,7 @@ use tests_integration::harness::anchor_book;
 use tests_integration::harness::assert_fit_invariants;
 use tests_integration::harness::assert_invalid;
 use tests_integration::harness::audit;
-use tests_integration::harness::build_synthetic_chain;
+use tests_integration::harness::build_deterministic_chain;
 use tests_integration::harness::checked;
 use tests_integration::harness::dividend_chain;
 use tests_integration::scale_chain;
@@ -111,7 +111,7 @@ fn paired_chain(rng: &mut Rng, comparison: Comparison) -> OptionChain {
         crr_steps: 140,
         ..SynthParams::new(spec, maturities)
     };
-    let mut chain = build_synthetic_chain(&params, rng).chain;
+    let mut chain = build_deterministic_chain(&params).chain;
     chain.declared_dividends = declared;
     if comparison != Comparison::Empty
         && !spec.is_futures_style_margin()
@@ -134,58 +134,28 @@ fn fit_surface(chain: &OptionChain, ctx: &str) -> unfold_core::Result<Surface> {
     Ok(fit.surface)
 }
 
-#[derive(Debug, Default)]
-struct Drift {
-    relative_forward: f64,
-    discount: f64,
-    atm_iv: f64,
-    wing_iv: f64,
-    price: f64,
-    exercise_premium: f64,
-    cdf: f64,
-    quantile: f64,
-}
-
-impl Drift {
-    fn within(&self, tolerance: f64) -> bool {
-        [
-            self.relative_forward,
-            self.discount,
-            self.atm_iv,
-            self.wing_iv,
-            self.price,
-            self.exercise_premium,
-            self.cdf,
-            self.quantile,
-        ]
-        .into_iter()
-        .all(|v| v <= tolerance)
-    }
-}
-
-fn drift(original: &Surface, changed: &Surface, scale: f64, ctx: &str) -> Drift {
+fn assert_drift(original: &Surface, changed: &Surface, scale: f64, tol: f64, ctx: &str) {
     let a = original.carry();
     let b = changed.carry();
     assert_eq!(a.maturities(), b.maturities(), "{ctx}");
-    let mut drift = Drift::default();
+    let check =
+        |what: &str, error: f64| assert!(error <= tol, "{ctx} {what} drift {error} exceeds {tol}");
+    let unit = if original.spec().is_inverse() {
+        1.
+    } else {
+        scale
+    };
+    let difference = |a: f64, b: f64| (a - b / unit).abs() / a.abs().max(1.);
     for (x, y) in original.expiries().zip(changed.expiries()) {
         let relative = (y.forward() / scale - x.forward()).abs() / x.forward();
-        drift.relative_forward = drift.relative_forward.max(relative);
+        check("relative_forward", relative);
         let iv = x.atm_iv().expect(ctx);
         let changed_iv = y.atm_iv().expect(ctx);
         assert!(
             iv.is_finite() && iv > 0.0 && changed_iv.is_finite() && changed_iv > 0.0,
             "{ctx} IV={iv} vs {changed_iv}"
         );
-        drift.atm_iv = drift.atm_iv.max((iv - changed_iv).abs());
-        // Undo the unit change first. Use relative error above one premium
-        // unit and absolute error for small prices and vanishing exercise premia.
-        let premium_scale = if original.spec().is_inverse() {
-            1.0
-        } else {
-            scale
-        };
-        let difference = |a: f64, b: f64| (a - b / premium_scale).abs() / a.abs().max(1.0);
+        check("atm_iv", (iv - changed_iv).abs());
         let (dx, dy) = (x.distribution(), y.distribution());
         let (px, py) = (x.pricer(), y.pricer());
         for ratio in [0.85, 0.95, 1.0, 1.05, 1.15] {
@@ -194,25 +164,25 @@ fn drift(original: &Surface, changed: &Surface, scale: f64, ctx: &str) -> Drift 
             for kind in [Call, Put] {
                 let a = checked(px.price(kind, k), ctx);
                 let b = checked(py.price(kind, ks), ctx);
-                drift.price = drift.price.max(difference(a, b));
+                check("price", difference(a, b));
                 if original.spec().is_american() {
                     let a = checked(px.early_exercise_premium(kind, k), ctx);
                     let b = checked(py.early_exercise_premium(kind, ks), ctx);
-                    drift.exercise_premium = drift.exercise_premium.max(difference(a, b));
+                    check("exercise_premium", difference(a, b));
                 }
             }
             let a = checked(x.iv(k), ctx);
             let b = checked(y.iv(ks), ctx);
             assert_eq!(a.is_some(), b.is_some(), "{ctx} K={k} {a:?} {b:?}");
             if let (Some(a), Some(b)) = (a, b) {
-                drift.wing_iv = drift.wing_iv.max((a - b).abs());
+                check("wing_iv", (a - b).abs());
             }
             let (p, q) = (dx.cdf(k), dy.cdf(ks));
             assert!(
                 (0.0..=1.0).contains(&p) && (0.0..=1.0).contains(&q),
                 "{ctx} K={k} {p} vs {q}"
             );
-            drift.cdf = drift.cdf.max((p - q).abs());
+            check("cdf", (p - q).abs());
         }
         for p in [0.1, 0.5, 0.9] {
             let a = dx.quantile(p).expect(ctx);
@@ -221,15 +191,14 @@ fn drift(original: &Surface, changed: &Surface, scale: f64, ctx: &str) -> Drift 
                 a.is_finite() && b.is_finite() && a > 0. && b > 0.,
                 "{ctx} p={p}"
             );
-            drift.quantile = drift.quantile.max((a - b).abs() / a);
+            check("quantile", (a - b).abs() / a);
         }
     }
     if let Some(discounts) = a.discount_factors() {
         for (x, y) in discounts.iter().zip(b.discount_factors().expect(ctx)) {
-            drift.discount = drift.discount.max((x - y).abs());
+            check("discount", (x - y).abs());
         }
     }
-    drift
 }
 
 fn permute<T: PartialEq + Clone>(rng: &mut Rng, items: &mut [T]) {
@@ -255,8 +224,7 @@ fn permutation_invariance_holds_across_randomized_chains() {
         permute(&mut rng, &mut chain.rate_curve);
         permute(&mut rng, &mut chain.declared_dividends);
         let changed = checked(fit_surface(&chain, &ctx), &ctx);
-        let diff = drift(&original, &changed, 1.0, &ctx);
-        assert!(diff.within(1e-6), "{ctx} {diff:?}");
+        assert_drift(&original, &changed, 1., 1e-6, &ctx);
         let before = original.carry().dividends();
         let after = changed.carry().dividends();
         assert_eq!(before.map(<[_]>::len), after.map(<[_]>::len), "{ctx}");
@@ -276,7 +244,6 @@ fn permutation_invariance_holds_across_randomized_chains() {
 
 #[test]
 fn scale_invariance_holds_across_randomized_chains() {
-    let mut failures = Vec::new();
     for i in 0..property_case_count(24) {
         let (mut rng, ctx) = case(Stream::Scale, i);
         let chain = paired_chain(&mut rng, Comparison::Scale);
@@ -285,16 +252,8 @@ fn scale_invariance_holds_across_randomized_chains() {
         let ctx = format!("{ctx} {:?} scale={scale}", chain.spec);
         let chain = scale_chain(chain, scale);
         let changed = checked(fit_surface(&chain, &ctx), &ctx);
-        let diff = drift(&original, &changed, scale, &ctx);
-        if !diff.within(1e-4) {
-            failures.push(format!("{ctx} {diff:?}"));
-        }
+        assert_drift(&original, &changed, scale, 1e-4, &ctx);
     }
-    assert!(
-        failures.is_empty(),
-        "scale drift exceeds 1e-4\n{}",
-        failures.join("\n")
-    );
 }
 
 #[test]
@@ -410,9 +369,9 @@ fn anchored_refits_preserve_invariants_across_perturbed_chains() {
     ];
     let count = property_case_count(50);
     for (i, spec) in specs.into_iter().enumerate().take(count) {
-        let (mut rng, ctx) = case(Stream::Anchors, i);
+        let (_, ctx) = case(Stream::Anchors, i);
         let mut params = anchor_book(spec, 100., 0.04);
-        let initial = build_synthetic_chain(&params, &mut rng).chain;
+        let initial = build_deterministic_chain(&params).chain;
         let engine = Engine::default();
         let anchor = checked(engine.fit(&initial), &ctx);
         assert_fit_invariants(&initial, engine.config(), &anchor, false, &ctx);
@@ -420,7 +379,7 @@ fn anchored_refits_preserve_invariants_across_perturbed_chains() {
         // Keep carry and maturities fixed and move the whole smile upward.
         if i == 0 {
             params.base_vol += 0.08;
-            let moved = build_synthetic_chain(&params, &mut rng).chain;
+            let moved = build_deterministic_chain(&params).chain;
             let distance = |weight| {
                 let mut cfg = FitConfig::default();
                 cfg.spline.anchor_weight = weight;
@@ -450,7 +409,7 @@ fn anchored_refits_preserve_invariants_across_perturbed_chains() {
             cfg.spline.anchor_weight = weight;
             let engine = checked(Engine::new(cfg), &ctx);
             let params = anchor_book(spec, rng.range_f64(50., 200.), rng.range_f64(0., 0.12));
-            let mut chain = build_synthetic_chain(&params, &mut rng).chain;
+            let mut chain = build_deterministic_chain(&params).chain;
             if j % 2 == 1 {
                 chain.expiries.remove(0);
             }

@@ -15,8 +15,10 @@
 //! Refitting after changes of units, input order and delivery grouping.
 
 use approx::assert_relative_eq;
-use tests_integration::TestResult;
+use tests_integration::assert_audit_passed;
 use tests_integration::load_fixture;
+use tests_integration::quote_mid;
+use tests_integration::reference_american_futures;
 use tests_integration::reference_call;
 use tests_integration::scale_chain;
 use tests_integration::spot::spot_book;
@@ -33,7 +35,7 @@ use unfold_core::OptionKind::Put;
 use unfold_core::PremiumStyle;
 use unfold_core::PremiumStyle::FuturesStyle;
 use unfold_core::PremiumStyle::Upfront;
-use unfold_core::Quote;
+use unfold_core::Result;
 use unfold_core::score_quotes;
 use unfold_core::unfold;
 use unfold_core::unfold_with;
@@ -50,7 +52,7 @@ const CASES: [(&str, Option<PremiumStyle>); 7] = [
     ("syn_futures_style_margin", Some(FuturesStyle)),
 ];
 
-fn fixture(name: &str, american_futures: Option<PremiumStyle>) -> TestResult<OptionChain> {
+fn fixture(name: &str, american_futures: Option<PremiumStyle>) -> OptionChain {
     let mut chain = load_fixture(name);
     assert!(
         chain.expiries.len() >= 3,
@@ -69,7 +71,7 @@ fn fixture(name: &str, american_futures: Option<PremiumStyle>) -> TestResult<Opt
     if chain.spec.is_inverse() {
         chain.expiries[0].public_forward = Some(50_120.0);
     }
-    Ok(chain)
+    chain
 }
 
 fn shuffle<T: PartialEq + Clone>(items: &mut [T]) {
@@ -89,7 +91,7 @@ fn shuffle<T: PartialEq + Clone>(items: &mut [T]) {
     );
 }
 
-fn check_price_units(chain: OptionChain) -> TestResult {
+fn check_price_units(chain: OptionChain) -> Result<()> {
     let base = unfold(&chain)?;
     for factor in [10.0, 0.01, 0.7] {
         let changed = unfold(&scale_chain(chain.clone(), factor))?;
@@ -104,9 +106,9 @@ fn check_price_units(chain: OptionChain) -> TestResult {
 }
 
 #[test]
-fn changing_price_units_preserves_the_fit() -> TestResult {
+fn changing_price_units_preserves_the_fit() -> Result<()> {
     for (name, american_futures) in CASES {
-        check_price_units(fixture(name, american_futures)?)?;
+        check_price_units(fixture(name, american_futures))?;
     }
     Ok(())
 }
@@ -132,12 +134,12 @@ fn binary_rescaling_preserves_the_american_fit_exactly() -> unfold_core::Result<
 }
 
 #[test]
-fn american_spot_fit_is_scale_invariant_across_the_first_dividend() -> TestResult {
-    check_price_units(spot_book(&[100, 200, 300], &[(150, 1.5)], 0.0))
+fn american_spot_fit_is_scale_invariant_across_the_first_dividend() {
+    check_price_units(spot_book(&[100, 200, 300], &[(150, 1.5)], 0.0)).unwrap();
 }
 
 #[test]
-fn american_spot_fit_is_scale_invariant_with_tied_strike_neighbors() -> TestResult {
+fn american_spot_fit_is_scale_invariant_with_tied_strike_neighbors() {
     let mut chain = spot_book(&[100, 200, 300], &[(150, 1.5)], 0.0);
     // Omitting 100 ties 84 and 108 for the fourth neighbor of 96.
     for (i, expiry) in chain.expiries.iter_mut().enumerate() {
@@ -146,11 +148,11 @@ fn american_spot_fit_is_scale_invariant_with_tied_strike_neighbors() -> TestResu
             _ => q.strike % 4.0 == 0.0 && q.strike != 100.0,
         });
     }
-    check_price_units(chain)
+    check_price_units(chain).unwrap();
 }
 
 #[test]
-fn tied_parity_pairs_preserve_the_american_spot_fit_across_price_units() -> TestResult {
+fn tied_parity_pairs_preserve_the_american_spot_fit_across_price_units() {
     let mut chain = spot_book(&[200, 320], &[(250, 0.8)], 0.0);
     // Eight pairs have smaller |C - P|. Tie the next two on opposite wings.
     for pair in chain.expiries[0].quotes.chunks_exact_mut(2) {
@@ -162,13 +164,13 @@ fn tied_parity_pairs_preserve_the_american_spot_fit_across_price_units() -> Test
         pair[itm].bid = pair[otm].bid.map(|p| p + 8.9);
         pair[itm].ask = pair[otm].ask.map(|p| p + 8.9);
     }
-    check_price_units(chain)
+    check_price_units(chain).unwrap();
 }
 
 #[test]
-fn explicit_quote_ticks_make_the_chain_default_irrelevant() -> TestResult {
+fn explicit_quote_ticks_make_the_chain_default_irrelevant() -> Result<()> {
     for (name, american_futures) in CASES {
-        let mut chain = fixture(name, american_futures)?;
+        let mut chain = fixture(name, american_futures);
         let tick = chain.tick;
         for expiry in &mut chain.expiries {
             for (i, quote) in expiry.quotes.iter_mut().enumerate() {
@@ -218,10 +220,24 @@ fn explicit_quote_ticks_make_the_chain_default_irrelevant() -> TestResult {
 }
 
 #[test]
-fn permuting_expiries_and_quotes_preserves_the_fit() -> TestResult {
+fn permuting_expiries_and_quotes_preserves_the_fit() -> Result<()> {
     for (name, american_futures) in CASES {
-        let mut chain = fixture(name, american_futures)?;
+        let mut chain = fixture(name, american_futures);
         let base = unfold(&chain)?;
+        if name == "syn_american_discrete_div" {
+            let mut reverse = chain.clone();
+            reverse.expiries.reverse();
+            let other = unfold(&reverse)?.surface;
+            assert!(other.maturities().windows(2).all(|p| p[0] < p[1]));
+            assert_eq!(base.surface.maturities(), other.maturities());
+            assert_eq!(base.surface.carry().labels(), other.carry().labels());
+            for (a, b) in base.surface.expiries().zip(other.expiries()) {
+                assert!((a.forward() - b.forward()).abs() <= 1e-6);
+                for k in [0.9, 1., 1.1].map(|x| x * a.forward()) {
+                    assert_eq!(a.european_price(Call, k)?, b.european_price(Call, k)?);
+                }
+            }
+        }
         shuffle(&mut chain.expiries);
         for e in &mut chain.expiries {
             shuffle(&mut e.quotes);
@@ -270,41 +286,29 @@ impl Comparison {
     }
 }
 
-fn compare_fit(base: &Fit, changed: &Fit, n: usize, check: Comparison) -> TestResult {
+fn compare_fit(base: &Fit, changed: &Fit, n: usize, check: Comparison) -> Result<()> {
     let spec = base.surface.spec();
     let factor = check.factor();
-    for fit in [base, changed] {
-        assert!(
-            fit.audit.as_ref().ok_or("missing audit")?.passed,
-            "audit failed for {spec:?}"
-        );
-        assert_eq!(fit.surface.expiries().len(), n);
-        assert!(fit.surface.expiries().map(|e| e.maturity()).is_sorted());
+    let calendar = |fit: &Fit| {
+        assert_audit_passed(fit);
+        assert_eq!(fit.surface.n_expiries(), n);
         let carry = fit.surface.carry();
+        assert!(fit.surface.expiries().map(|e| e.maturity()).is_sorted());
         assert_eq!(carry.spot().is_some(), !spec.is_futures());
         assert_eq!(
             carry.dividends().is_some(),
             !spec.is_futures() && !spec.is_inverse()
         );
-    }
-    let calendar = |fit: &Fit| {
         fit.audit
-            .as_ref()?
-            .calendar
             .as_ref()
+            .unwrap()
+            .calendar
             .map(|c| (c.passed, c.checked_pairs, c.skipped_pairs))
     };
     let coverage = calendar(base);
-    assert_eq!(
-        coverage,
-        calendar(changed),
-        "calendar audit changed for {spec:?}"
-    );
+    assert_eq!(coverage, calendar(changed));
     if n > 1 && !spec.is_futures() {
-        assert!(
-            coverage.is_some_and(|(_, checked, _)| checked > 0),
-            "no calendar pairs checked for {spec:?}"
-        );
+        assert!(coverage.unwrap().1 > 0);
     }
     let a = base.surface.carry();
     let b = changed.surface.carry();
@@ -347,7 +351,7 @@ fn compare_curve(
     b: Expiry<'_>,
     spec: ContractSpec,
     check: Comparison,
-) -> TestResult {
+) -> Result<()> {
     let factor = check.factor();
     assert_eq!(a.maturity(), b.maturity());
     assert_eq!(a.delivery(), b.delivery());
@@ -359,104 +363,55 @@ fn compare_curve(
     if let Some(d) = a.discount_factor() {
         check.close(d, b.discount_factor().unwrap());
     }
-    let premium = if spec.is_inverse() { 1.0 } else { factor };
+    let premium = if spec.is_inverse() { 1. } else { factor };
+    let (left, right) = (a.distribution(), b.distribution());
     if matches!(check, Comparison::Exact | Comparison::Regroup) {
-        for p in [0.02, 0.05, 0.50, 0.95, 0.98] {
-            check.close(
-                a.distribution()
-                    .quantile(p)
-                    .ok_or("missing base quantile")?,
-                b.distribution()
-                    .quantile(p)
-                    .ok_or("missing refit quantile")?,
-            );
+        for p in [0.02, 0.05, 0.5, 0.95, 0.98] {
+            check.close(left.quantile(p).unwrap(), right.quantile(p).unwrap());
         }
     }
+    let (pa, pb) = (a.pricer().normalized(), b.pricer().normalized());
     let mut ivs = Vec::new();
     for x in GRID {
         let k = x * a.forward();
         let scaled = factor * k;
-        let left = a.distribution().normalized().density(x);
-        let right = b.distribution().normalized().density(x);
-        // A second derivative amplifies solver noise when the problem size changes.
-        match check {
-            Comparison::Regroup => {
-                assert_relative_eq!(left, right, epsilon = 1e-6, max_relative = 1e-6)
-            }
-            _ => check.close(left, right),
+        let (l, r) = (left.normalized().density(x), right.normalized().density(x));
+        if matches!(check, Comparison::Regroup) {
+            assert_relative_eq!(l, r, epsilon = 1e-6, max_relative = 1e-6);
+        } else {
+            check.close(l, r);
         }
         for kind in [Call, Put] {
-            check.close(
-                a.pricer().normalized().european_price(kind, x)?,
-                b.pricer().normalized().european_price(kind, x)?,
-            );
+            check.close(pa.european_price(kind, x)?, pb.european_price(kind, x)?);
             check.close(
                 a.european_price(kind, k)?,
                 b.european_price(kind, scaled)? / premium,
             );
             if spec.is_american() {
                 check.close(a.price(kind, k)?, b.price(kind, scaled)? / premium);
-                check.close(
-                    a.early_exercise_premium(kind, k)?,
-                    b.early_exercise_premium(kind, scaled)? / premium,
-                );
+                let exercise = a.early_exercise_premium(kind, k)?;
+                check.close(exercise, b.early_exercise_premium(kind, scaled)? / premium);
             }
         }
-        match (a.iv(k)?, b.iv(scaled)?) {
-            (Some(left), Some(right)) => {
-                check.close(left, right);
-                ivs.push(x);
-            }
-            (None, None) => {}
-            pair => panic!("IV availability changed at K={k}: {pair:?}"),
+        let pair = (a.iv(k)?, b.iv(scaled)?);
+        assert_eq!(pair.0.is_some(), pair.1.is_some(), "K={k}");
+        if let (Some(l), Some(r)) = pair {
+            check.close(l, r);
+            ivs.push(x);
         }
     }
     assert!(
-        ivs.iter().any(|&x| x < 1.0) && ivs.contains(&1.0) && ivs.iter().any(|&x| x > 1.0),
-        "expected IVs on both wings and at ATM at maturity {}, got {ivs:?}",
-        a.maturity()
+        ivs.contains(&1.) && ivs[0] < 1. && *ivs.last().unwrap() > 1.,
+        "{ivs:?}"
     );
     if matches!(check, Comparison::Regroup) {
-        assert_eq!(
-            ivs.len(),
-            GRID.len(),
-            "incomplete IV grid for {:?}",
-            a.label()
-        );
+        assert_eq!(ivs, GRID);
     }
     Ok(())
 }
 
 const DELIVERY_TICK: f64 = 5e-6;
 const PAIRED_RATIO: f64 = 1.025;
-
-fn american_futures_prices(
-    forward: f64,
-    strike: f64,
-    vol: f64,
-    t: f64,
-    discount: f64,
-) -> (f64, f64) {
-    const STEPS: usize = 512;
-    let up = (vol * (t / STEPS as f64).sqrt()).exp();
-    // Zero futures drift, with reciprocal up/down moves.
-    let p = 1. / (1. + up);
-    let df = discount.powf(1. / STEPS as f64);
-    let payoff = |n: usize, i: usize| forward * up.powi(2 * i as i32 - n as i32) - strike;
-    let price = |sign: f64| {
-        let mut values: Vec<_> = (0..=STEPS)
-            .map(|i| (sign * payoff(STEPS, i)).max(0.))
-            .collect();
-        for n in (0..STEPS).rev() {
-            for i in 0..=n {
-                let hold = df * ((1. - p) * values[i] + p * values[i + 1]);
-                values[i] = hold.max(sign * payoff(n, i));
-            }
-        }
-        values[0]
-    };
-    (price(1.), price(-1.))
-}
 
 fn futures_expiry(
     rate: f64,
@@ -494,27 +449,24 @@ fn futures_expiry(
     };
     for x in strikes {
         let k = x * forward;
-        let (call, put) = if early_exercise {
-            american_futures_prices(forward, k, vol, t, discount)
-        } else {
-            let call = discount * forward * reference_call(x, vol * vol * t);
-            (call, call + discount * (k - forward))
-        };
-        assert!(
-            call.min(put) > half_spread,
-            "nonpositive bid for {delivery} at K={k}"
-        );
-        for mut quote in [
-            Quote::call(k, call - half_spread, call + half_spread),
-            Quote::put(k, put - half_spread, put + half_spread),
-        ] {
-            let outside_pair = match quote.kind {
-                Call => x < 1. / PAIRED_RATIO,
-                Put => x > PAIRED_RATIO,
+        for kind in [Call, Put] {
+            let mid = if early_exercise {
+                reference_american_futures(kind, forward, k, -discount.ln() / t, vol, t / 512., 512)
+            } else {
+                let call = discount * forward * reference_call(x, vol * vol * t);
+                if kind == Call {
+                    call
+                } else {
+                    call + discount * (k - forward)
+                }
             };
-            if early_exercise && outside_pair {
+            assert!(mid > half_spread, "{delivery} K={k}");
+            if early_exercise
+                && ((kind == Call && x < 1. / PAIRED_RATIO) || (kind == Put && x > PAIRED_RATIO))
+            {
                 continue;
             }
+            let mut quote = quote_mid(kind, k, mid, half_spread, 0.);
             quote.tick = Some(tick);
             e.quotes.push(quote);
         }
@@ -523,7 +475,7 @@ fn futures_expiry(
 }
 
 #[test]
-fn widely_separated_futures_prices_preserve_each_delivery() -> TestResult {
+fn widely_separated_futures_prices_preserve_each_delivery() -> Result<()> {
     // Futures-style margin settles daily, so the pricing discount is always one.
     for (exercise, style, rate, borrow_forward) in [
         (European, FuturesStyle, 0., false),
@@ -550,18 +502,18 @@ fn widely_separated_futures_prices_preserve_each_delivery() -> TestResult {
         let mut input = small.clone();
         input.expiries.extend_from_slice(&large.expiries);
         let joint = unfold(&input)?;
-        assert!(joint.audit.as_ref().ok_or("missing audit")?.passed);
+        assert!(joint.audit.as_ref().unwrap().passed);
         assert_eq!(joint.surface.expiries().len(), 4);
         let mut count = 0;
         for single in [small, large] {
             let separate = unfold(&single)?;
-            assert!(separate.audit.as_ref().ok_or("missing audit")?.passed);
+            assert!(separate.audit.as_ref().unwrap().passed);
             assert_eq!(separate.surface.expiries().len(), 2);
             for expiry in separate.surface.expiries() {
                 let combined = joint
                     .surface
-                    .expiry_by_label(expiry.label().ok_or("missing label")?)
-                    .ok_or("missing joint expiry")?;
+                    .expiry_by_label(expiry.label().unwrap())
+                    .unwrap();
                 compare_curve(expiry, combined, spec, Comparison::Regroup)?;
             }
             let a = separate.diagnostics.quote_fit;
@@ -589,7 +541,7 @@ fn widely_separated_futures_prices_preserve_each_delivery() -> TestResult {
 }
 
 #[test]
-fn interleaved_deliveries_match_separate_fits() -> TestResult {
+fn interleaved_deliveries_match_separate_fits() -> Result<()> {
     for (exercise, style, rate) in [
         (European, Upfront, 0.02),
         (European, FuturesStyle, 0.),
@@ -615,9 +567,9 @@ fn interleaved_deliveries_match_separate_fits() -> TestResult {
         if spec.is_american() {
             assert!(joint.diagnostics.american_iterations > 0);
         }
-        let audit = joint.audit.ok_or("missing audit")?;
+        let audit = joint.audit.unwrap();
         assert!(audit.passed, "joint audit failed for {style:?}");
-        let calendar = audit.calendar.ok_or("missing calendar")?;
+        let calendar = audit.calendar.unwrap();
         assert_eq!((calendar.checked_pairs, calendar.skipped_pairs), (2, 3));
         assert_eq!(calendar.passed, Some(true));
         assert_eq!(joint.surface.expiries().len(), 4);
@@ -635,19 +587,16 @@ fn interleaved_deliveries_match_separate_fits() -> TestResult {
                 assert!(separate.diagnostics.american_iterations > 0);
             }
             assert!(
-                separate.audit.ok_or("missing audit")?.passed,
+                separate.audit.unwrap().passed,
                 "audit failed for {style:?} delivery {id}"
             );
             assert_eq!(separate.surface.expiries().len(), 2);
             for (e, book) in separate.surface.expiries().zip(&single.expiries) {
-                let label = e.label().ok_or("missing label")?;
-                let combined = joint
-                    .surface
-                    .expiry_by_label(label)
-                    .ok_or("missing joint expiry")?;
+                let label = e.label().unwrap();
+                let combined = joint.surface.expiry_by_label(label).unwrap();
                 compare_curve(e, combined, spec, Comparison::Regroup)?;
                 if exercise == American && rate > 0. {
-                    let forward = book.public_forward.ok_or("missing forward")?;
+                    let forward = book.public_forward.unwrap();
                     for &mut (kind, ratio, ref mut values) in &mut premiums {
                         let strike = ratio * forward;
                         let premium = e.early_exercise_premium(kind, strike)?;

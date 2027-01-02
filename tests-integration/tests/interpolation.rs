@@ -14,11 +14,12 @@
 
 //! Expiry interpolation, carry curve columns and implied discrete dividends.
 
-use approx::assert_abs_diff_eq;
-use serde_json::json;
+use tests_integration::assert_close;
+use tests_integration::assert_invalid_query;
 use tests_integration::audited_surface;
 use tests_integration::load_fixture;
 use tests_integration::reference_call;
+use tests_integration::snapshot::power_triangle;
 use tests_integration::spot;
 use unfold_core::CarryCurve;
 use unfold_core::CarryPoint;
@@ -149,56 +150,21 @@ fn interpolated_variance_tracks_strict_iv_across_maturities() -> Result<()> {
         let w = view.total_variance(k)?.expect("active strike variance");
         assert_eq!(w, iv * iv * t);
         // Inverse premiums are already in normalized units.
-        assert_abs_diff_eq!(
+        assert_close(
             reference_call(k / f, w),
             view.european_price(Call, k)?,
-            epsilon = 1e-9
+            1e-9,
         );
     }
     Ok(())
-}
-
-#[test]
-fn interpolated_variance_distinguishes_invalid_strikes_from_unavailable_iv() -> Result<()> {
-    let surface = unfold(&load_fixture("syn_american_discrete_div"))?.surface;
-    let listed = surface.expiry_by_label("2027-01-29").unwrap();
-    let view = surface.interpolate_expiry(listed.maturity())?;
-    let far = 1e6 * listed.forward();
-    assert_eq!(listed.total_variance(far)?, None);
-    assert_eq!(view.total_variance(far)?, listed.total_variance(far)?);
-    // The smallest positive strike underflows when divided by this forward.
-    for k in [0., -1., f64::NAN, f64::INFINITY, f64::from_bits(1)] {
-        let expected = listed.total_variance(k).unwrap_err().kind();
-        assert_eq!(expected, ErrorKind::InvalidInput);
-        assert_eq!(
-            view.total_variance(k).unwrap_err().kind(),
-            expected,
-            "strike={k}"
-        );
-    }
-    Ok(())
-}
-
-fn triangular_surface(surface: &Surface) -> Result<Surface> {
-    let mut snapshot = serde_json::to_value(surface.to_snapshot()).unwrap();
-    snapshot["expiries"].as_array_mut().unwrap().truncate(1);
-    let row = &mut snapshot["expiries"][0];
-    // Density min(x, 2-x) on [0, 2]. The put x^3/6 joins the spline at 1/4
-    // with mass 1/32 and matches the call (2-x)^3/6 at the forward.
-    row["breakpoints"] = json!([0.25, 0.5, 1., 1.5, 2.]);
-    row["controls"] = json!([289. / 384., 43. / 64., 7. / 16., 1. / 8., 0., 0., 0.]);
-    row["left_tail_alpha"] = json!(3.);
-    row["left_tail_put"] = json!(0.25_f64.powi(3) / 6.);
-    row["right_tail_lambda"] = json!(4.);
-    Surface::from_snapshot(serde_json::from_value(snapshot).unwrap())
 }
 
 #[test]
 fn short_expiries_recenter_log_returns_at_tiny_maturities() -> Result<()> {
     let event = audited_surface(&load_fixture("ext_bimodal_event"))?;
-    let triangle = triangular_surface(&event)?;
+    let triangle = power_triangle(0.25, 0., event.maturities()[0])?;
     let fitted = triangle.expiry(0).unwrap().distribution().normalized();
-    assert_abs_diff_eq!(fitted.cdf(0.25), 1. / 32., epsilon = 1e-14);
+    assert_close(fitted.cdf(0.25), 1. / 32., 1e-14);
     for surface in [triangle, event] {
         let first = surface.expiry(0).unwrap();
         let t0 = first.maturity();
@@ -212,8 +178,8 @@ fn short_expiries_recenter_log_returns_at_tiny_maturities() -> Result<()> {
             let rate = returns.moments()?.variance / t;
             let cdf = dist.cdf(short.forward());
             // The linear term in log E[Z^s] cancels, leaving half the log variance at second order.
-            assert_abs_diff_eq!(mean, -0.5 * s * variance, epsilon = s * s + 1e-12);
-            assert_abs_diff_eq!(rate, variance / t0, epsilon = 1e-10);
+            assert_close(mean, -0.5 * s * variance, s * s + 1e-12);
+            assert_close(rate, variance / t0, 1e-10);
             assert!(0.3 < cdf && cdf < 0.7, "s={s}, cdf={cdf}");
         }
     }
@@ -222,7 +188,7 @@ fn short_expiries_recenter_log_returns_at_tiny_maturities() -> Result<()> {
 
 #[test]
 fn contracted_triangle_preserves_the_downside_across_the_wing_join() -> Result<()> {
-    let surface = triangular_surface(&audited_surface(&load_fixture("ext_bimodal_event"))?)?;
+    let surface = power_triangle(0.25, 0., 0.0082191781)?;
     let first = surface.expiry(0).unwrap();
     let variance = first.distribution().log_returns().moments()?.variance;
     let s = 1e-17;
@@ -233,32 +199,24 @@ fn contracted_triangle_preserves_the_downside_across_the_wing_join() -> Result<(
     // Below the forward the original CDF is x^2/2, including the entire
     // power wing. After contraction the conditional log CDF is exp(2y/s).
     let downside = dist.condition(..f)?.log_returns();
-    assert_abs_diff_eq!(downside.mean()? / s, -0.5, epsilon = 1e-12);
+    assert_close(downside.mean()? / s, -0.5, 1e-12);
     let p = 0.01_f64;
-    assert_abs_diff_eq!(
-        downside.quantile(p).unwrap() / s,
-        p.ln() / 2.,
-        epsilon = 1e-12
-    );
-    assert_abs_diff_eq!(
+    assert_close(downside.quantile(p).unwrap() / s, p.ln() / 2., 1e-12);
+    assert_close(
         dist.log_returns().quantile(p * cdf).unwrap() / s,
         p.ln() / 2.,
-        epsilon = 1e-12
+        1e-12,
     );
-    assert_abs_diff_eq!(
-        dist.log_returns().density(0.) * s,
-        2. * cdf,
-        epsilon = 1e-12
-    );
-    assert_abs_diff_eq!(
+    assert_close(dist.log_returns().density(0.) * s, 2. * cdf, 1e-12);
+    assert_close(
         short.european_price(Put, f)? / short.prepaid_forward().unwrap() / s,
         cdf / (2. + s),
-        epsilon = 1e-12
+        1e-12,
     );
-    assert_abs_diff_eq!(
+    assert_close(
         dist.normalized().moments()?.variance / (s * s),
         variance,
-        epsilon = 1e-12
+        1e-12,
     );
     Ok(())
 }
@@ -297,23 +255,17 @@ fn single_inverse_expiry_contracts_only_with_supplied_spot() -> Result<()> {
     let short = surface.interpolate_expiry(t / 2.)?;
     let f = short.forward();
     assert!(short.european_price(Call, f)? > 0.);
-    assert_abs_diff_eq!(
+    assert_close(
         short.european_price(Call, 0.9 * f)? - short.european_price(Put, 0.9 * f)?,
         0.1,
-        epsilon = 1e-14
+        1e-14,
     );
-    assert_eq!(
-        surface.interpolate_expiry(t + 1e-13).unwrap_err().kind(),
-        ErrorKind::InvalidInput
-    );
+    assert_invalid_query(surface.interpolate_expiry(t + 1e-13));
     chain.spot_ref = None;
     let surface = unfold(&chain)?.surface;
     surface.interpolate_expiry(t)?;
     for maturity in [t - 1e-13, t / 2.] {
-        assert_eq!(
-            surface.interpolate_expiry(maturity).unwrap_err().kind(),
-            ErrorKind::InvalidInput
-        );
+        assert_invalid_query(surface.interpolate_expiry(maturity));
     }
     Ok(())
 }
@@ -329,10 +281,10 @@ fn inverse_blend_keeps_coin_premiums_at_fixed_moneyness() -> Result<()> {
     for kind in [Call, Put] {
         let a = lo.european_price(kind, 0.97 * lo.forward())?;
         let b = hi.european_price(kind, 0.97 * hi.forward())?;
-        assert_abs_diff_eq!(
+        assert_close(
             mid.european_price(kind, 0.97 * mid.forward())?,
             (a + b) / 2.,
-            epsilon = 1e-12
+            1e-12,
         );
     }
     Ok(())
@@ -346,23 +298,16 @@ fn inverse_interpolation_needs_spot_only_before_first_expiry() -> Result<()> {
     let t = curve.maturities()[0];
     let first = curve.forwards()[0];
     let short = curve.interpolate(t / 2.0)?;
-    assert_abs_diff_eq!(
-        short.forward,
-        (curve.spot().unwrap() * first).sqrt(),
-        epsilon = 1e-9
-    );
+    assert_close(short.forward, (curve.spot().unwrap() * first).sqrt(), 1e-9);
     chain.spot_ref = None;
     let fit = unfold(&chain)?;
     let curve = fit.surface.carry();
-    assert_eq!(
-        curve.interpolate(t / 2.0).unwrap_err().kind(),
-        ErrorKind::InvalidInput
-    );
+    assert_invalid_query(curve.interpolate(t / 2.0));
     let mid = (t + curve.maturities()[1]) / 2.0;
-    assert_abs_diff_eq!(
+    assert_close(
         curve.interpolate(mid)?.forward,
         (curve.forwards()[0] * curve.forwards()[1]).sqrt(),
-        epsilon = 1e-9
+        1e-9,
     );
     Ok(())
 }
@@ -380,37 +325,28 @@ fn spot_interpolation_anchors_at_spot_and_steps_only_at_the_dividend_midpoint() 
         0.0,
         last + 0.01,
     ] {
-        assert_eq!(
-            fit.surface.interpolate_expiry(t).unwrap_err().kind(),
-            ErrorKind::InvalidInput
-        );
-        assert_eq!(
-            curve.interpolate(t).unwrap_err().kind(),
-            ErrorKind::InvalidInput
-        );
+        assert_invalid_query(fit.surface.interpolate_expiry(t));
+        assert_invalid_query(curve.interpolate(t));
     }
     let named = CarryQuery {
         delivery: Some("A"),
         ..Default::default()
     };
-    assert_eq!(
-        curve.interpolate_with(last, named).unwrap_err().kind(),
-        ErrorKind::InvalidInput
-    );
+    assert_invalid_query(curve.interpolate_with(last, named));
     let spot = curve.spot().unwrap();
     let short = curve.interpolate(1e-18)?;
-    assert_abs_diff_eq!(
+    assert_close(
         short.zero_rate.unwrap(),
         curve.zero_rates().unwrap()[0],
-        epsilon = 1e-14
+        1e-14,
     );
-    assert_abs_diff_eq!(
+    assert_close(
         short.implied_yield.unwrap(),
         curve.implied_yields().unwrap()[0],
-        epsilon = 1e-14
+        1e-14,
     );
-    assert_abs_diff_eq!(short.forward, spot, epsilon = 1e-7);
-    assert_abs_diff_eq!(short.discount_factor.unwrap(), 1.0, epsilon = 1e-9);
+    assert_close(short.forward, spot, 1e-7);
+    assert_close(short.discount_factor.unwrap(), 1.0, 1e-9);
 
     let event = curve.dividends().unwrap()[0];
     let mid = event.estimated_time;
@@ -419,17 +355,13 @@ fn spot_interpolation_anchors_at_spot_and_steps_only_at_the_dividend_midpoint() 
     let smooth = curve.interpolate(mid)?;
     let prepaid = (a[0] * a[1]).sqrt();
     let discount = (d[0] * d[1]).sqrt();
-    assert_abs_diff_eq!(smooth.prepaid_forward.unwrap(), prepaid, epsilon = 1e-10);
-    assert_abs_diff_eq!(smooth.forward, prepaid / discount, epsilon = 1e-10);
-    assert_abs_diff_eq!(
-        smooth.zero_rate.unwrap(),
-        -discount.ln() / mid,
-        epsilon = 1e-12
-    );
-    assert_abs_diff_eq!(
+    assert_close(smooth.prepaid_forward.unwrap(), prepaid, 1e-10);
+    assert_close(smooth.forward, prepaid / discount, 1e-10);
+    assert_close(smooth.zero_rate.unwrap(), -discount.ln() / mid, 1e-12);
+    assert_close(
         smooth.implied_yield.unwrap(),
         -(prepaid / spot).ln() / mid,
-        epsilon = 1e-12
+        1e-12,
     );
 
     let query = CarryQuery {
@@ -458,10 +390,10 @@ fn spot_interpolation_anchors_at_spot_and_steps_only_at_the_dividend_midpoint() 
     let before = discrete(mid - 1e-12);
     let after = discrete(mid);
     assert!(after > 0.0);
-    assert_abs_diff_eq!(before - after, event.present_value, epsilon = 1e-8);
-    assert_abs_diff_eq!(before / a[0], a[1] / after, epsilon = 1e-10);
-    assert_abs_diff_eq!(discrete(event.earliest + 1e-12), a[0], epsilon = 1e-8);
-    assert_abs_diff_eq!(discrete(event.latest - 1e-12), a[1], epsilon = 1e-8);
+    assert_close(before - after, event.present_value, 1e-8);
+    assert_close(before / a[0], a[1] / after, 1e-10);
+    assert_close(discrete(event.earliest + 1e-12), a[0], 1e-8);
+    assert_close(discrete(event.latest - 1e-12), a[1], 1e-8);
     Ok(())
 }
 
@@ -494,7 +426,7 @@ fn assert_expiry_matches_carry(
         );
         if let Some(q) = curve.implied_yields() {
             let ratio = (-q[j] * expected.maturity).exp();
-            assert_abs_diff_eq!(ratio, a / curve.spot().unwrap(), epsilon = 1e-14);
+            assert_close(ratio, a / curve.spot().unwrap(), 1e-14);
         }
     }
 }
@@ -521,7 +453,7 @@ fn carry_columns_follow_contract_and_maturity_order() {
         assert_eq!(curve.prepaid_forwards().is_some(), has_discount);
         assert_eq!(curve.zero_rates().is_some(), has_discount);
         assert_eq!(curve.implied_yields().is_some(), has_yield);
-        assert_eq!(curve.dividends().is_some(), has_yield);
+        assert_eq!(curve.dividends().map(<[_]>::len), has_yield.then_some(0));
         for (j, e) in chain.expiries.iter().rev().enumerate() {
             assert_expiry_matches_carry(fit.surface.expiry(j).unwrap(), e, curve, j);
         }
@@ -539,16 +471,16 @@ fn implied_dividends_are_events_within_maturity_windows() {
     assert_eq!(event.earliest, carry.maturities()[0]);
     assert_eq!(event.latest, carry.maturities()[1]);
     let midpoint = 0.5 * (event.earliest + event.latest);
-    assert_abs_diff_eq!(event.estimated_time, midpoint, epsilon = 1e-12);
+    assert_close(event.estimated_time, midpoint, 1e-12);
     let prepaid = carry.prepaid_forwards().unwrap();
     assert!(event.present_value > 0.0);
     assert!(event.present_value < prepaid[0]);
     let d = carry.discount_factors().unwrap();
     let midpoint_discount = (d[0] * d[1]).sqrt();
-    assert_abs_diff_eq!(
+    assert_close(
         event.estimated_cash * midpoint_discount,
         event.present_value,
-        epsilon = 1e-12
+        1e-12,
     );
 }
 
@@ -595,17 +527,9 @@ fn discrete_interpolation_tracks_first_and_separated_payments() -> Result<()> {
             let mid = event.estimated_time;
             let before = discrete(mid - 1e-12);
             let after = discrete(mid);
-            assert_abs_diff_eq!(before - after, event.present_value, epsilon = 1e-8);
-            assert_abs_diff_eq!(
-                discrete((start + mid) / 2.),
-                (left * before).sqrt(),
-                epsilon = 1e-8
-            );
-            assert_abs_diff_eq!(
-                discrete((mid + end) / 2.),
-                (after * right).sqrt(),
-                epsilon = 1e-8
-            );
+            assert_close(before - after, event.present_value, 1e-8);
+            assert_close(discrete((start + mid) / 2.), (left * before).sqrt(), 1e-8);
+            assert_close(discrete((mid + end) / 2.), (after * right).sqrt(), 1e-8);
         }
     }
     Ok(())
@@ -635,28 +559,8 @@ fn european_spot_parity_recovers_known_dividend_pv() -> Result<()> {
             panic!("expected one discrete dividend");
         };
         assert_eq!((event.earliest, event.latest), (t0, t1));
-        assert_abs_diff_eq!(event.present_value, div_pv, epsilon = tick);
+        assert_close(event.present_value, div_pv, tick);
         assert!(fit(0.0)?.carry().dividends().unwrap().is_empty());
     }
     Ok(())
-}
-
-#[test]
-fn empty_dividend_schedule_is_distinct_from_an_inapplicable_one() {
-    let spot = unfold(&load_fixture("ext_bimodal_event")).unwrap();
-    assert!(spot.surface.carry().dividends().unwrap().is_empty());
-    for name in [
-        "ext_limit_up_fut",
-        "syn_futures_style_margin",
-        "syn_crypto_inverse_pure",
-    ] {
-        assert!(
-            unfold(&load_fixture(name))
-                .unwrap()
-                .surface
-                .carry()
-                .dividends()
-                .is_none()
-        );
-    }
 }

@@ -14,17 +14,18 @@
 
 //! Check independent identities on the same fitted nodes, blend and short-end contraction.
 
-use std::f64::consts::SQRT_2;
-
 use serde_json::Value;
 use serde_json::json;
+use tests_integration::black_delta;
 use tests_integration::harness::Rng;
 use tests_integration::harness::Stream;
 use tests_integration::harness::SynthParams;
 use tests_integration::harness::assert_invalid;
 use tests_integration::harness::black76;
-use tests_integration::harness::build_synthetic_chain;
+use tests_integration::harness::build_deterministic_chain;
 use tests_integration::harness::checked;
+use tests_integration::snapshot::restore;
+use tests_integration::snapshot::rows;
 use unfold_core::ContractSpec;
 use unfold_core::DeltaBasis;
 use unfold_core::DeltaBasis::DiscountedForward;
@@ -74,7 +75,7 @@ fn surface(i: usize, rng: &mut Rng, ctx: &str) -> Surface {
             vec![rng.range_f64(0.18, 0.3), rng.range_f64(0.55, 0.9)],
         )
     };
-    let chain = build_synthetic_chain(&params, rng).chain;
+    let chain = build_deterministic_chain(&params).chain;
     checked(unfold(&chain), ctx).surface
 }
 
@@ -100,7 +101,7 @@ fn scaled(s: &Surface, factor: f64, ctx: &str) -> Surface {
         }
     };
     scale(&mut wire["spot"]);
-    for row in wire["expiries"].as_array_mut().expect(ctx) {
+    for row in rows(&mut wire) {
         for field in ["forward", "prepaid_forward", "dividend_pv_step"] {
             scale(&mut row[field]);
         }
@@ -108,10 +109,7 @@ fn scaled(s: &Surface, factor: f64, ctx: &str) -> Surface {
             scale(bound);
         }
     }
-    checked(
-        Surface::from_snapshot(checked(serde_json::from_value(wire), ctx)),
-        ctx,
-    )
+    checked(restore(&wire), ctx)
 }
 
 fn premium_unit(s: &Surface, e: InterpolatedExpiry<'_>) -> f64 {
@@ -338,11 +336,7 @@ impl Probe<'_> {
         };
         let m = d * f / u;
         let sign = if kind == Call { 1. } else { -1. };
-        let delta = |strike: f64, iv: f64| {
-            let vol = iv * t.sqrt();
-            let d1 = (f / strike).ln() / vol + vol / 2.;
-            sign * m * 0.5 * libm::erfc(-sign * d1 / SQRT_2)
-        };
+        let delta = |strike: f64, iv: f64| m * black_delta(kind, strike / f, iv * t.sqrt());
         let target = delta(k, self.iv);
         // These nearly flat smiles have interior, well-conditioned roots.
         let point = checked(e.smile_at_delta_with(kind, target, basis), ctx).expect(ctx);

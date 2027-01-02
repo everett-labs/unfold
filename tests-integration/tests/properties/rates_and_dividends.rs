@@ -18,7 +18,7 @@ use tests_integration::harness::Rng;
 use tests_integration::harness::Stream;
 use tests_integration::harness::SynthParams;
 use tests_integration::harness::assert_invalid;
-use tests_integration::harness::build_synthetic_chain;
+use tests_integration::harness::build_deterministic_chain;
 use tests_integration::harness::check_adversarial_fit;
 use unfold_core::ContractSpec;
 use unfold_core::DeclaredDividend;
@@ -94,7 +94,7 @@ fn rate_book(rng: &mut Rng, index: usize) -> OptionChain {
         crr_steps: 150,
         ..SynthParams::new(spec, times)
     };
-    let mut chain = build_synthetic_chain(&params, rng).chain;
+    let mut chain = build_deterministic_chain(&params).chain;
     chain.rate_curve = rate_curve(rng, r);
     chain
 }
@@ -107,9 +107,7 @@ fn adversarial_rate_curves_preserve_invariants() {
         let mut chain = rate_book(&mut rng, i);
         let mut config = FitConfig::default();
         config.carry.allow_negative_rates = rng.bool_p(0.45);
-        if check_adversarial_fit(&chain, &config, &ctx) {
-            ok_count += 1;
-        }
+        ok_count += usize::from(check_adversarial_fit(&chain, &config, &ctx));
 
         // Pair every valid curve with one invalid input, even in a one-case run.
         match i % 7 {
@@ -210,7 +208,7 @@ fn dividend_book(rng: &mut Rng, index: usize) -> OptionChain {
     }
     params.base_vol = rng.range_f64(0.18, 0.35);
     params.include_spot_ref = rng.bool_p(0.75);
-    let mut chain = build_synthetic_chain(&params, rng).chain;
+    let mut chain = build_deterministic_chain(&params).chain;
     chain.declared_dividends = declarations;
     chain.rate_curve = curve;
     chain
@@ -223,9 +221,7 @@ fn adversarial_dividends_preserve_invariants() {
     for i in 0..property_case_count(25) {
         let (mut rng, ctx) = case(Stream::Dividends, i);
         let mut chain = dividend_book(&mut rng, i);
-        if check_adversarial_fit(&chain, &config, &ctx) {
-            ok_count += 1;
-        }
+        ok_count += usize::from(check_adversarial_fit(&chain, &config, &ctx));
 
         match i % 10 {
             0 => {

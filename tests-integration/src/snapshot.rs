@@ -16,11 +16,12 @@
 
 use serde_json::Value;
 use serde_json::json;
+use unfold_core::Distribution;
 use unfold_core::OptionChain;
 use unfold_core::Surface;
 use unfold_core::unfold;
 
-use crate::load_fixture;
+use crate::harness::assert_invalid;
 
 pub fn wire(chain: OptionChain) -> Value {
     let snapshot = unfold(&chain).unwrap().surface.to_snapshot();
@@ -48,7 +49,8 @@ pub fn triangle_snapshot(forward: f64, discount: f64, spot: f64, strike_range: [
         "expiries": [{
             "maturity": 0.5, "quote_selection": "all", "forward": forward,
             "prepaid_forward": discount * forward, "discount_factor": discount,
-            "dividend_pv_step": 0., "carry_source": {"kind":"joint_fit", "parity_pairs": 3},
+            "dividend_pv_step": 0., "carry_source": {"kind":"joint_fit", "parity_pairs": 3, "public_forward_weight":null},
+            "label":null, "delivery":null,
             "width": 0.2, "quoted_strike_range": strike_range,
             "breakpoints": [0.25, 0.5, 1., 1.5, 1.75],
             "controls": [0.75, 2. / 3., 5. / 12., 0., 0., 0., 0.],
@@ -58,16 +60,25 @@ pub fn triangle_snapshot(forward: f64, discount: f64, spot: f64, strike_range: [
 }
 
 pub fn triangle() -> Value {
-    let mut value = wire(load_fixture("ext_bimodal_event"));
-    value["expiries"].as_array_mut().unwrap().truncate(1);
-    // A triangular density on [0.5, 1.5], with flat zero-density outer spans.
-    let row = &mut value["expiries"][0];
-    row["breakpoints"] = json!([0.25, 0.5, 1., 1.5, 1.75]);
-    row["controls"] = json!([0.75, 2. / 3., 5. / 12., 0., 0., 0., 0.]);
-    row["left_tail_alpha"] = json!(2.);
-    row["right_tail_lambda"] = json!(4.);
-    row["left_tail_put"] = json!(0.);
-    value
+    triangle_snapshot(100., 1., 100., [80., 120.])
+}
+
+pub fn triangle_at(f: f64, d: f64, spot: f64) -> unfold_core::Result<Surface> {
+    restore(&triangle_snapshot(f, d, spot, [0.8, 1.2]))
+}
+
+/// Density `min(x, 2-x)` on `[0, 2]`. A gap perturbs the cubic put at its join.
+pub fn power_triangle(j: f64, gap: f64, t: f64) -> unfold_core::Result<Surface> {
+    let mut wire = triangle_snapshot(1., 1., 1., [0.8, 1.2]);
+    let row = &mut rows(&mut wire)[0];
+    row["maturity"] = json!(t);
+    let put = j.powi(3) / 6.;
+    let w = 2. - j;
+    row["breakpoints"] = json!([j, 1., 1.25, 1.5, 2.]);
+    row["controls"] = json!([1. - j + put, w * w / 6., w / 8., 1. / 16., 0., 0., 0.]);
+    row["left_tail_alpha"] = json!(3.);
+    row["left_tail_put"] = json!(put - gap);
+    restore(&wire)
 }
 
 pub fn power(k: f64) -> unfold_core::Result<Surface> {
@@ -93,4 +104,39 @@ pub fn triangle_pair() -> (Value, f64) {
     late["breakpoints"][4] = json!(2.);
     value["expiries"].as_array_mut().unwrap().push(late);
     (value, t)
+}
+
+pub fn rows(value: &mut Value) -> &mut [Value] {
+    value["expiries"].as_array_mut().unwrap()
+}
+
+pub fn normalized_at(surface: &Surface, t: f64) -> unfold_core::Result<Distribution<'_>> {
+    Ok(surface.interpolate_expiry(t)?.distribution().normalized())
+}
+
+pub fn tiny_inverse() -> Value {
+    let mut wire = triangle_snapshot(1e-200, 1., 1e-200, [0.8, 1.2]);
+    wire["spec"]["settlement"] = json!("inverse");
+    let row = &mut wire["expiries"][0];
+    row["carry_source"] = json!({"kind":"inverse_parity"});
+    row["quote_selection"] = json!("otm_only");
+    for field in ["prepaid_forward", "discount_factor", "dividend_pv_step"] {
+        row[field] = Value::Null;
+    }
+    wire
+}
+
+pub fn reject_fields(valid: &Value, changes: &[(&str, Value)]) {
+    for (path, value) in changes {
+        let mut bad = valid.clone();
+        *bad.pointer_mut(path).unwrap() = value.clone();
+        assert_invalid(restore(&bad), path);
+        let snapshot = serde_json::from_str(&bad.to_string()).unwrap();
+        assert_invalid(Surface::from_snapshot(snapshot), path);
+    }
+}
+
+#[track_caller]
+pub fn reject(value: &Value) {
+    crate::assert_invalid_query(restore(value));
 }
