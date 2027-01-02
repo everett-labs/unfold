@@ -207,19 +207,21 @@ fn run_test(bin: &Path, name: &str, seed: u64, cases: usize) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn extracts_only_properties_test_executable() {
-        let messages = r#"
+    const NOISE: &str = r#"
 not JSON
 {"reason":"build-finished","success":true}
-{"reason":"compiler-artifact","target":{"kind":["test"],"name":"properties"},"executable":null}
-{"reason":"compiler-artifact","target":{"kind":["test"],"name":"properties"}}
 {"reason":"compiler-artifact","target":{"kind":["bin"],"name":"properties"},"executable":"/tmp/wrong-bin"}
 {"reason":"compiler-artifact","target":{"kind":["test"],"name":"other"},"executable":"/tmp/wrong-test"}
-{"reason":"compiler-artifact","target":{"kind":["test"],"name":"properties"},"executable":"C:\\build, \"dir\"\\caf\u00e9-\uD83D\uDE00\\properties-123.exe"}
+{"reason":"compiler-artifact","target":{"kind":["test"],"name":"properties"},"executable":null}
+{"reason":"compiler-artifact","target":{"kind":["test"],"name":"properties"}}"#;
+
+    #[test]
+    fn extracts_only_properties_test_executable() {
+        let artifact = r#"{"reason":"compiler-artifact","target":{"kind":["test"],"name":"properties"},"executable":"C:\\build, \"dir\"\\caf\u00e9-\uD83D\uDE00\\properties-123.exe"}
 {"reason":"build-finished","success":true}"#;
+        let messages = [NOISE, artifact].join("\n");
         assert_eq!(
-            cargo_executable(messages),
+            cargo_executable(&messages),
             Some(PathBuf::from(
                 "C:\\build, \"dir\"\\café-😀\\properties-123.exe"
             ))
@@ -228,14 +230,7 @@ not JSON
 
     #[test]
     fn ignores_non_matching_or_missing_executables() {
-        let messages = r#"
-not JSON
-{"reason":"build-finished","success":true}
-{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"properties"},"executable":"/tmp/wrong-bin"}
-{"reason":"compiler-artifact","target":{"kind":["test"],"name":"other"},"executable":"/tmp/wrong-test"}
-{"reason":"compiler-artifact","target":{"kind":["test"],"name":"properties"},"executable":null}
-{"reason":"compiler-artifact","target":{"kind":["test"],"name":"properties"}}"#;
-        assert_eq!(cargo_executable(messages), None);
+        assert_eq!(cargo_executable(NOISE), None);
     }
 
     #[test]
