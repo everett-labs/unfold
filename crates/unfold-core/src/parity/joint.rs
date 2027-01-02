@@ -17,6 +17,7 @@
 //! Discounts are unitless.
 //! A = D F is the prepaid forward and H is cumulative dividend PV.
 
+use unfold_math::log_ratio;
 use unfold_math::smoothstep;
 
 use crate::contract::ContractSpec;
@@ -183,7 +184,11 @@ struct ScaledPair {
 fn scaled_pairs(data: &ParityData, chain: &PreparedChain<'_>) -> Result<Vec<ScaledPair>> {
     let mut pairs = Vec::with_capacity(data.slices.iter().map(|s| s.pairs.len()).sum());
     for (j, slice) in data.slices.iter().enumerate() {
-        let scale = data.prepaid_scale(j);
+        let slice_scale = slice.scale;
+        let qp_scale = data.prepaid_scale(j);
+        let to_qp = |v: f64| slice_scale.div_by(v, qp_scale);
+        let reference_raw = slice.reference.price();
+        let ref_qp = reference_raw / qp_scale;
         // Phase in the precision cap over one tick of widening per leg.
         let conflict = slice
             .measure_conflict()
@@ -192,29 +197,51 @@ fn scaled_pairs(data: &ParityData, chain: &PreparedChain<'_>) -> Result<Vec<Scal
         // One-sided books count against the bound budget only.
         let active = active_pairs(&slice.pairs);
         let start = pairs.len();
-        let bound_support: f64 = active.clone().map(|p| p.reliability).sum();
+        let mut bound_support = 0.;
         let mut support = 0.;
         for pair in active {
             let weight = pair.reliability;
-            let distance = (pair.strike / slice.reference.price()).ln().abs();
-            let spread = pair.spread;
+            let distance = log_ratio(pair.raw_strike, reference_raw).abs();
+            let strike_qp = to_qp(pair.strike);
+            let lower = pair.lower.map(to_qp);
+            let upper = pair.upper.map(to_qp);
+            let midpoint = pair.midpoint.map(to_qp);
             let cap = slice.width_floor(pair.pair_tick);
             let width_floor = pair.pair_tick + blend * (cap - pair.pair_tick);
-            let noise = spread
-                .max(width_floor)
-                .hypot(pair.uncertainty * (pair.strike - slice.reference.price()));
-            let width = noise * 1.0_f64.hypot(pair.risk / pair.time_value.hypot(noise));
-            if pair.midpoint.is_some() {
-                support += weight * (noise / width).powi(2);
+            let spread_qp = to_qp(pair.spread.max(width_floor));
+            let noise_qp = if pair.uncertainty == 0.0 {
+                spread_qp
+            } else {
+                spread_qp.hypot(pair.uncertainty * (strike_qp - ref_qp))
+            };
+            let risk_qp = to_qp(pair.risk);
+            let denom_qp = to_qp(pair.time_value).hypot(noise_qp);
+            let width_qp = if denom_qp > 0.0 {
+                noise_qp * 1.0_f64.hypot(risk_qp / denom_qp)
+            } else {
+                noise_qp
+            };
+            if !(strike_qp.is_finite()
+                && lower.is_none_or(f64::is_finite)
+                && upper.is_none_or(f64::is_finite)
+                && midpoint.is_none_or(f64::is_finite)
+                && width_qp.is_finite()
+                && (width_qp * width_qp).is_normal())
+            {
+                continue;
+            }
+            bound_support += weight;
+            if midpoint.is_some() && noise_qp.is_finite() {
+                support += weight * (noise_qp / width_qp).powi(2);
             }
             let weight = (-0.5 * distance * distance).exp() * weight;
             pairs.push(ScaledPair {
                 expiry: j,
-                strike: pair.strike / scale,
-                lower: pair.lower.map(|v| v / scale),
-                upper: pair.upper.map(|v| v / scale),
-                midpoint: pair.midpoint.map(|v| (v / scale, weight)),
-                width: width / scale,
+                strike: strike_qp,
+                lower,
+                upper,
+                midpoint: midpoint.map(|v| (v, weight)),
+                width: width_qp,
                 weight,
             });
         }

@@ -24,6 +24,7 @@ use clarabel::solver::SupportedConeT;
 use exn::ResultExt;
 use exn::bail;
 use unfold_math::median;
+use unfold_math::scaled_product;
 
 use crate::parity::pairs::Interval;
 use crate::parity::pairs::ParitySlice;
@@ -149,9 +150,15 @@ fn minimax_conflict(pairs: &[Interval], bounds: DiscountBounds) -> Result<f64> {
 
     // Express epsilon in price units at a typical strike to keep the
     // coefficients near two even for contracts with very small ticks.
-    let tick = slice_tick(pairs).max(1e-12);
-    let mut strikes: Vec<_> = pairs.iter().map(|p| p.strike).collect();
-    let scale = median(&mut strikes).max(1e-8);
+    let mut strikes: Vec<_> = active_pairs(pairs).map(|p| p.strike).collect();
+    if strikes.is_empty() {
+        return Ok(0.0);
+    }
+    let tick = slice_tick(pairs);
+    let scale = median(&mut strikes);
+    if !(tick.is_finite() && tick > 0.0 && scale.is_finite() && scale > 0.0) {
+        return Ok(0.0);
+    }
     let mut constraints = Constraints::with_capacity(3, 2 * pairs.len() + 4, 6 * pairs.len() + 4);
     for pair in active_pairs(pairs) {
         // The joint fit weights squared residuals by reliability. This LP
@@ -179,7 +186,10 @@ fn minimax_conflict(pairs: &[Interval], bounds: DiscountBounds) -> Result<f64> {
 
     let lp = Program::new(CscMatrix::zeros((3, 3)), constraints);
     let solution = lp.solve("parity conflict LP", &[0.0, 0.0, 1.0])?;
-    Ok((solution[EPSILON].max(0.0) * scale) / tick)
+    Ok(scaled_product(
+        &[solution[EPSILON].max(0.0), scale],
+        &[tick],
+    ))
 }
 
 #[cfg(test)]
@@ -337,24 +347,29 @@ mod tests {
             check_conflict(&input, expected)?;
         }
 
-        // One tick per leg closes the 4.2e-12 gap between the first two
-        // strikes. The wide pair changes the median tick but not the gap.
-        let k = 1e-8;
-        let mut quotes = [
-            Quote::call(k, 1e-10, 1e-10),
-            Quote::put(k, 1e-10, 1e-10),
-            Quote::call(k + 4.2e-12, 1e-10, 1e-10),
-            Quote::put(k + 4.2e-12, 1e-10, 1e-10),
-            Quote::call(k + 2.1e-12, 1e-10, 2e-10),
-            Quote::put(k + 2.1e-12, 1e-10, 2e-10),
-        ];
-        for q in &mut quotes[2..4] {
-            q.tick = Some(2e-12);
-        }
-        for count in [4, 6] {
-            let expiry = ExpiryQuotes::new(1.0, quotes[..count].to_vec());
-            let input = OptionChain::new(spec, 1e-13, vec![expiry]);
-            check_conflict(&input, 1.0)?;
+        // One tick per leg closes the 4.2e-4 * k gap between the first two strikes
+        // across tiny and huge scales well beyond any fixed 1e-12/1e-8 floor.
+        for k in [1e-150, 1e-8, 1e150] {
+            let gap = 4.2e-4 * k;
+            let mid = 1e-2 * k;
+            let base_tick = 1e-5 * k;
+            let coarse_tick = 2e-4 * k;
+            let mut quotes = [
+                Quote::call(k, mid, mid),
+                Quote::put(k, mid, mid),
+                Quote::call(k + gap, mid, mid),
+                Quote::put(k + gap, mid, mid),
+                Quote::call(k + 0.5 * gap, mid, 2.0 * mid),
+                Quote::put(k + 0.5 * gap, mid, 2.0 * mid),
+            ];
+            for q in &mut quotes[2..4] {
+                q.tick = Some(coarse_tick);
+            }
+            for count in [4, 6] {
+                let expiry = ExpiryQuotes::new(1.0, quotes[..count].to_vec());
+                let input = OptionChain::new(spec, base_tick, vec![expiry]);
+                check_conflict(&input, 1.0)?;
+            }
         }
 
         // Each pair permits A > 0 alone. Together they imply D = 0.5 and

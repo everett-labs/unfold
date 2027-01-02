@@ -81,8 +81,18 @@ pub fn monotone_lerp(left: f64, right: f64, weight: f64) -> f64 {
     }
 }
 
-/// Smooth transition with zero slope at both ends.
+/// Smooth transition with zero slope at both ends. Requires `low <= high`.
 pub fn smoothstep(value: f64, low: f64, high: f64) -> f64 {
+    debug_assert!(low <= high || low.is_nan() || high.is_nan());
+    if value.is_nan() || low.is_nan() || high.is_nan() {
+        return f64::NAN;
+    }
+    if value <= low {
+        return 0.0;
+    }
+    if value >= high {
+        return 1.0;
+    }
     let u = ((value - low) / (high - low)).clamp(0.0, 1.0);
     u * u * (3.0 - 2.0 * u)
 }
@@ -281,6 +291,15 @@ mod tests {
     use approx::assert_abs_diff_eq;
 
     use super::*;
+
+    #[test]
+    fn smoothstep_handles_degenerate_edges_without_nan() {
+        assert_eq!(smoothstep(0.0, 0.0, 0.0), 0.0);
+        assert_eq!(smoothstep(-1.0, 0.0, 0.0), 0.0);
+        assert_eq!(smoothstep(1.0, 0.0, 0.0), 1.0);
+        assert_eq!(smoothstep(0.5, 0.0, 1.0), 0.5);
+        assert!(smoothstep(f64::NAN, 0.0, 1.0).is_nan());
+    }
 
     #[test]
     fn linear_interpolation_clamps_beyond_the_endpoints() {
