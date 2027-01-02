@@ -221,6 +221,38 @@ fn refined_root_keeps_both_american_children_and_the_european_control() {
 }
 
 #[test]
+fn refinement_threshold_uses_effective_steps() {
+    // Only the refined grid includes the off-grid discount peak as an exercise date.
+    let strike = 180.0;
+    let prices = |maturity, min_steps| {
+        let times = [0.0, 0.49, maturity];
+        let schedule = TreeSchedule::zero_yield_for_test(&times, vec![0.0, 0.04, 0.0], 100.0);
+        let inputs = || TreeInputs {
+            drift: DriftModel::Spot(&schedule),
+            ..futures_inputs(100.0, maturity, 0.0, min_steps)
+        };
+        let price = |tree: ExerciseTree| tree.price(Put, strike, 0.01).american();
+        let peak = schedule.discount(times[1]) * strike - 100.0;
+        (
+            price(inputs().prepare()),
+            price(inputs().prepare_refined()),
+            peak,
+        )
+    };
+
+    let (uniform, fallback, peak) = prices(1.0, FINE - 1);
+    assert!(uniform < peak);
+    assert_eq!(fallback, uniform);
+
+    // Long spot maturities raise the effective budget even below the requested threshold.
+    for (maturity, steps) in [(1.0, FINE), (2.0, FINE - 1)] {
+        let (uniform, refined, peak) = prices(maturity, steps);
+        assert!(uniform < peak);
+        assert_abs_diff_eq!(refined, peak, epsilon = 1e-8);
+    }
+}
+
+#[test]
 fn cash_at_a_front_substep_or_join_is_paid_exactly_once() {
     let rate = 0.05_f64;
     let t_join = FINE as f64 / 300.0;
